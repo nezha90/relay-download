@@ -514,8 +514,14 @@ func (a *Agent) Start(ctx context.Context) error {
 		_ = a.store.Close()
 	}()
 
-	// Resume any downloads persisted before a process restart.
-	a.resumePersistedDownloads(runCtx)
+	// Sync latest Center directives (storage_dirs, projects, disk_projects, concurrency override)
+	// before resuming persisted downloads so Center-managed/await_disk receivers don't falsely NACK
+	// valid in-flight files after an OTA restart.
+	if strings.TrimSpace(a.cfg.CenterURL) != "" {
+		initHBCtx, initHBCancel := context.WithTimeout(runCtx, 5*time.Second)
+		a.sendHeartbeat(initHBCtx)
+		initHBCancel()
+	}
 
 	launchBG := func(fn func(context.Context)) {
 		a.bgWG.Add(1)
@@ -527,11 +533,16 @@ func (a *Agent) Start(ctx context.Context) error {
 	launchBG(a.heartbeatLoop)
 	launchBG(a.ackFlushLoop)
 	launchBG(a.sseLoop)
-	launchBG(a.dispatchLoop)
 	launchBG(a.adaptiveLoop)
 	if a.cfg.StreamConnMaxAgeSec > 0 {
 		launchBG(a.streamRotateLoop)
 	}
+	launchBG(func(c context.Context) {
+		// Resume persisted downloads with ackFlushLoop & heartbeatLoop already active so
+		// large in-flight batches can never block startup loops on workGate.
+		a.resumePersistedDownloads(c)
+		a.dispatchLoop(c)
+	})
 
 	<-runCtx.Done()
 	return nil
@@ -1281,6 +1292,44 @@ func (a *Agent) adaptiveLoop(ctx context.Context) {
 	}
 }
 
+func (a *Agent) shouldResumePersisted(dl ActiveDownload) (bool, string) {
+	if only := strings.TrimSpace(a.cfg.OnlyProject); only != "" && only != dl.ProjectID {
+		return false, "project no longer subscribed on receiver"
+	}
+	a.dirMu.RLock()
+	synced := a.directiveMode != ""
+	a.dirMu.RUnlock()
+
+	// When Center-managed await_disk node restarts while Center is temporarily unreachable,
+	// avoid falsely NACKing already-claimed persisted downloads before the first directive arrives.
+	if a.cfg.AwaitDiskSelection && !synced {
+		if strings.TrimSpace(dl.DestDir) == "" {
+			return false, "project no longer subscribed on receiver"
+		}
+		return true, ""
+	}
+	if !a.isProjectAllowed(dl.ProjectID) {
+		return false, "project no longer subscribed on receiver"
+	}
+	dirs := a.destDirsFor(dl.ProjectID)
+	if len(dirs) == 0 {
+		return false, "project no longer subscribed on receiver"
+	}
+	if cleanDest := filepath.Clean(strings.TrimSpace(dl.DestDir)); cleanDest != "" && cleanDest != "." {
+		allowed := false
+		for _, d := range dirs {
+			if filepath.Clean(d) == cleanDest {
+				allowed = true
+				break
+			}
+		}
+		if !allowed {
+			return false, "destination disk no longer assigned to project"
+		}
+	}
+	return true, ""
+}
+
 func (a *Agent) resumePersistedDownloads(ctx context.Context) {
 	active, err := a.store.ListActive()
 	if err != nil {
@@ -1288,13 +1337,13 @@ func (a *Agent) resumePersistedDownloads(ctx context.Context) {
 		return
 	}
 	for _, dl := range active {
-		if len(a.cfg.DestDirsFor(dl.ProjectID)) == 0 {
-			// Skip and release downloads belonging to projects excluded by only_project / updated config.
-			a.logger.Info("skipping persisted download excluded by project filter", "file_id", dl.FileID, "project", dl.ProjectID)
+		if ok, reason := a.shouldResumePersisted(dl); !ok {
+			// Skip and release downloads belonging to projects/disks excluded by updated config or directive.
+			a.logger.Info("skipping persisted download excluded by project/disk filter", "file_id", dl.FileID, "project", dl.ProjectID, "dest_dir", dl.DestDir, "reason", reason)
 			_ = os.Remove(dl.PartPath)
 			_ = os.Remove(dl.PartPath + ".bitmap")
 			_ = a.store.DeleteActive(dl.FileID)
-			_ = a.sendNack(ctx, dl, "project no longer subscribed on receiver")
+			_ = a.sendNack(ctx, dl, reason)
 			continue
 		}
 		dlCopy := dl

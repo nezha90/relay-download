@@ -180,3 +180,85 @@ func TestClaimBatchUsedForSingleSlotAndExactWorkGateAccounting(t *testing.T) {
 		t.Fatalf("expected InFlight=0 after external worker releases, got %d", got)
 	}
 }
+
+func TestShouldResumePersistedWithCenterDirectives(t *testing.T) {
+	diskA := filepath.Join(t.TempDir(), "diskA")
+	diskB := filepath.Join(t.TempDir(), "diskB")
+
+	cfg := Config{
+		NodeID:             "nas2sf-test",
+		CenterURL:          "https://127.0.0.1:8440",
+		CenterToken:        "tok",
+		AwaitDiskSelection: true, // Center-managed node with empty local StorageDirs
+	}
+	cfg.ApplyDefaults()
+
+	ag := &Agent{
+		cfg:             &cfg,
+		logger:          slog.Default(),
+		discCache:       make(map[string]cachedDiscover),
+		wakeupCh:        make(chan string, 16),
+		projectSchedule: protocol.ScheduleFIFO,
+		diskPolicy:      protocol.DiskPolicyRoundRobin,
+		maxDiskUsagePct: 95.0,
+		diskHealth:      transfer.NewDiskHealthTracker(),
+	}
+
+	dlValid := ActiveDownload{
+		FileID:    "f1",
+		ProjectID: "proj-th",
+		DestDir:   filepath.Join(diskA, "proj-th"),
+	}
+
+	// 1. Before Center responds (transient startup unreachable), await_disk node must NOT falsely NACK valid persisted downloads.
+	if ok, reason := ag.shouldResumePersisted(dlValid); !ok {
+		t.Fatalf("expected persisted download to resume when await_disk node has not yet synced Center, got reason=%q", reason)
+	}
+
+	// 2. After Center heartbeat syncs storage_dirs + exclusive disk_projects for proj-th:
+	ag.applyDirective(&protocol.ReceiverDirective{
+		ProjectMode:     "selected",
+		AllowedProjects: []string{"proj-th"},
+		StorageDirs:     []string{diskA, diskB},
+		DiskProjects:    map[string]string{diskA: "proj-th"},
+	}, nil)
+
+	// Valid persisted download on assigned exclusive disk resumes cleanly (fixes nas2sf OTA restart NACK bug).
+	if ok, reason := ag.shouldResumePersisted(dlValid); !ok {
+		t.Fatalf("expected proj-th on diskA to resume after directive sync, got reason=%q", reason)
+	}
+
+	// Persisted download whose old disk is no longer allowed for proj-th (now exclusive to diskA) is cleanly rejected.
+	dlWrongDisk := ActiveDownload{
+		FileID:    "f2",
+		ProjectID: "proj-th",
+		DestDir:   filepath.Join(diskB, "proj-th"),
+	}
+	if ok, _ := ag.shouldResumePersisted(dlWrongDisk); ok {
+		t.Fatalf("expected proj-th download on non-exclusive diskB to be rejected after exclusive directive")
+	}
+
+	// Unsubscribed project is cleanly rejected.
+	dlUnsub := ActiveDownload{
+		FileID:    "f3",
+		ProjectID: "proj-other",
+		DestDir:   filepath.Join(diskB, "proj-other"),
+	}
+	if ok, _ := ag.shouldResumePersisted(dlUnsub); ok {
+		t.Fatalf("expected unsubscribed project to be rejected")
+	}
+
+	// 3. Static local OnlyProject always blocks other projects even before directive sync.
+	agOnly := &Agent{
+		cfg: &Config{
+			NodeID:             "rx-only",
+			OnlyProject:        "proj-only",
+			AwaitDiskSelection: true,
+		},
+		logger:     slog.Default(),
+		diskHealth: transfer.NewDiskHealthTracker(),
+	}
+	if ok, _ := agOnly.shouldResumePersisted(dlValid); ok {
+		t.Fatalf("expected static OnlyProject to reject other project")
+	}
+}
