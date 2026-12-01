@@ -45,6 +45,7 @@ let authRole = 'admin';
 let authAccountID = '';
 let authAccountName = '';
 let authProjects = [];
+let cachedOverview = null;
 let cachedReleases = [];
 let cachedProjects = [];
 let cachedNodes = [];
@@ -423,6 +424,7 @@ async function refreshAll() {
       snapEl.textContent = `统计截至 ${fmtTimeShort(overview.generated_at, false)}`;
     }
 
+    cachedOverview = overview || null;
     cachedProjects = overview.projects || [];
     cachedNodes = nodes || [];
     cachedReleases = releases || [];
@@ -3628,7 +3630,11 @@ function setupEvents() {
       dismissFailWarn(dismissWarnBtn.dataset.dismissWarn, dismissWarnBtn.dataset.warnTs);
       if (cachedOverview) {
         renderDashboard(cachedOverview);
-        renderProjects(cachedOverview);
+        renderProjects(cachedProjects, lastProjectsWinHours);
+        renderNodes(cachedNodes, lastProjectsWinHours);
+        if (activeProjectDetailId && !document.getElementById('project-detail-modal')?.classList.contains('hidden')) {
+          renderProjectDetailModal(activeProjectDetailId, lastProjectsWinHours);
+        }
       }
       return;
     }
