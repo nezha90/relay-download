@@ -115,12 +115,19 @@ func TestMidDownloadProjectDirDeletionDoesNotFailCommit(t *testing.T) {
 			close(firstHalfSent)
 			<-resumeStream
 			_, _ = w.Write(payload[half:])
-		case strings.HasSuffix(r.URL.Path, "/ack"):
-			var req protocol.AckReq
+		case r.URL.Path == "/api/v1/files/batch-ack":
+			var req protocol.BatchAckReq
 			_ = json.NewDecoder(r.Body).Decode(&req)
-			ackedSHA.Store(req.SHA256)
-			ackCount.Add(1)
-			protocol.WriteJSON(w, http.StatusOK, map[string]string{"status": "deleted"})
+			results := make([]protocol.BatchAckItemResult, 0, len(req.Items))
+			for _, it := range req.Items {
+				ackedSHA.Store(it.SHA256)
+				ackCount.Add(1)
+				results = append(results, protocol.BatchAckItemResult{FileID: it.FileID, Status: "deleted"})
+			}
+			protocol.WriteJSON(w, http.StatusOK, protocol.BatchAckResp{Results: results})
+		case strings.HasSuffix(r.URL.Path, "/ack"):
+			t.Errorf("unexpected per-file /ack request: %s", r.URL.Path)
+			w.WriteHeader(http.StatusNotFound)
 		case strings.HasSuffix(r.URL.Path, "/nack"):
 			nackCount.Add(1)
 			protocol.WriteJSON(w, http.StatusOK, map[string]string{"status": "requeued"})
@@ -204,6 +211,9 @@ func TestMidDownloadProjectDirDeletionDoesNotFailCommit(t *testing.T) {
 	case <-time.After(10 * time.Second):
 		t.Fatal("timed out waiting for download completion")
 	}
+
+	// Flush the queued batched ACK (runs SyncFS + /api/v1/files/batch-ack).
+	ag.flushPendingAcks(context.Background())
 
 	if nackCount.Load() != 0 {
 		t.Fatalf("expected 0 NACKs when project dir is deleted mid-download, got %d", nackCount.Load())

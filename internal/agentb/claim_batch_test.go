@@ -32,6 +32,15 @@ func TestDefaultMaxConcurrentAndStreamConns(t *testing.T) {
 	if cfg.StreamConns != 8 {
 		t.Fatalf("expected default StreamConns=8, got %d", cfg.StreamConns)
 	}
+	if cfg.ClaimBatchSize != 32 {
+		t.Fatalf("expected default ClaimBatchSize=32, got %d", cfg.ClaimBatchSize)
+	}
+	if cfg.AckBatchIntervalMs != 2000 {
+		t.Fatalf("expected default AckBatchIntervalMs=2000, got %d", cfg.AckBatchIntervalMs)
+	}
+	if cfg.AckBatchSize != 64 {
+		t.Fatalf("expected default AckBatchSize=64, got %d", cfg.AckBatchSize)
+	}
 
 	// Explicit h2 override stays respected.
 	h2Cfg := Config{

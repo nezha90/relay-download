@@ -2462,20 +2462,8 @@ func (a *Agent) runDownload(ctx context.Context, dl ActiveDownload) {
 		CreatedAt:  time.Now().UTC(),
 	}
 	_ = a.store.CompleteActiveAndQueueAck(dl.FileID, ack)
-	if a.cfg.AckBatchIntervalMs <= 0 {
-		if !skipCommit {
-			_ = transfer.SyncDir(filepath.Dir(targetPath))
-		}
-		if err := a.sendAck(ctx, ack); err == nil {
-			_ = a.store.DeletePendingAck(ack.FileID)
-		} else {
-			a.logger.Warn("immediate ACK failed, queued for retry", "file_id", dl.FileID, "err", err)
-			a.triggerAckFlush()
-		}
-	} else {
-		if a.pendingAckCount.Add(1) >= int64(a.cfg.AckBatchSize) {
-			a.triggerAckFlush()
-		}
+	if a.pendingAckCount.Add(1) >= int64(a.cfg.AckBatchSize) {
+		a.triggerAckFlush()
 	}
 
 	a.adaptive.RecordCompleted()
@@ -2620,10 +2608,6 @@ func (a *Agent) downloadChunked(ctx context.Context, dl ActiveDownload) (string,
 		a.logger.Info("resuming chunked download from bitmap", "file_id", dl.FileID, "done_bytes", completedBytes, "total_bytes", dl.Size, "pending_chunks", pendingCount)
 	}
 	if pendingCount == 0 {
-		if err := f.Sync(); err != nil {
-			_ = f.Close()
-			return "", 0, err
-		}
 		if err := f.Close(); err != nil {
 			return "", 0, err
 		}
@@ -2794,20 +2778,11 @@ func (a *Agent) downloadChunked(ctx context.Context, dl ActiveDownload) (string,
 	}
 
 	if firstErr != nil {
-		if a.cfg.AckBatchIntervalMs <= 0 {
-			_ = f.Sync()
-		}
 		_ = f.Close()
 		return "", firstStatus, firstErr
 	}
-	// When AckBatchIntervalMs > 0, durability is guaranteed by a batched filesystem-level SyncFS
-	// right before sending batch-ack, avoiding 20-30x/sec per-file fsync barriers on HDDs.
-	if a.cfg.AckBatchIntervalMs <= 0 {
-		if err := f.Sync(); err != nil {
-			_ = f.Close()
-			return "", 0, err
-		}
-	}
+	// Durability is guaranteed by a batched filesystem-level SyncFS in flushPendingAcks
+	// right before sending batch-ack, avoiding per-file fsync barriers on HDDs.
 	if err := f.Close(); err != nil {
 		return "", 0, err
 	}
@@ -3081,15 +3056,8 @@ func (a *Agent) streamOnce(ctx context.Context, dl ActiveDownload, offset int64)
 		hasher = h
 	}
 
-	syncPartOnErr := func() {
-		if a.cfg.AckBatchIntervalMs <= 0 {
-			_ = f.Sync()
-		}
-	}
-
 	for {
 		if err := reqCtx.Err(); err != nil {
-			syncPartOnErr()
 			return written, "", resp.StatusCode, err
 		}
 		nr, rErr := resp.Body.Read(buf)
@@ -3097,7 +3065,6 @@ func (a *Agent) streamOnce(ctx context.Context, dl ActiveDownload, offset int64)
 			lastActivity.Store(time.Now().UnixNano())
 			if a.limiter != nil {
 				if err := a.limiter.Wait(reqCtx, nr); err != nil {
-					syncPartOnErr()
 					return written, "", resp.StatusCode, err
 				}
 			}
@@ -3111,20 +3078,13 @@ func (a *Agent) streamOnce(ctx context.Context, dl ActiveDownload, offset int64)
 				a.adaptive.RecordBytes(int64(nw))
 			}
 			if wErr != nil {
-				syncPartOnErr()
 				return written, "", resp.StatusCode, wErr
 			}
 			if nw != nr {
-				syncPartOnErr()
 				return written, "", resp.StatusCode, io.ErrShortWrite
 			}
 		}
 		if rErr == io.EOF {
-			if a.cfg.AckBatchIntervalMs <= 0 {
-				if err := f.Sync(); err != nil {
-					return written, "", resp.StatusCode, err
-				}
-			}
 			if offset+written < dl.Size {
 				return written, "", resp.StatusCode, io.ErrUnexpectedEOF
 			}
@@ -3134,7 +3094,6 @@ func (a *Agent) streamOnce(ctx context.Context, dl ActiveDownload, offset int64)
 			return written, shaFromZero, resp.StatusCode, nil
 		}
 		if rErr != nil {
-			_ = f.Sync()
 			return written, "", resp.StatusCode, rErr
 		}
 	}

@@ -35,16 +35,16 @@ type Config struct {
 	ProjectDirs          map[string][]string `yaml:"project_dirs,omitempty"`         // project_id -> multiple local dest directories for balanced multi-disk placement
 	StateDir             string              `yaml:"state_dir"`
 	MaxConcurrent        int                 `yaml:"max_concurrent"`
-	StreamProtocol       string              `yaml:"stream_protocol,omitempty"`       // "h2" (default, TLS 1.3 HTTP/2) or "h1" (TLS 1.3 HTTP/1.1, removes 4MiB H2 flow-control cap for 10Gbps)
+	StreamProtocol       string              `yaml:"stream_protocol,omitempty"`       // "h1" (default, TLS 1.3 HTTP/1.1) or "h2" (TLS 1.3 HTTP/2)
 	StreamConns          int                 `yaml:"stream_conns,omitempty"`          // independent TLS 1.3 TCP sockets for h2 pool (or idle pool floor for h1)
 	StreamConnMaxAgeSec  int                 `yaml:"stream_conn_max_age_sec,omitempty"` // if >0, staggered rotation of stream transports every N seconds (evades ISP long-flow QoS throttling; 0 = keepalive forever)
 	MaxTotalStreams      int                 `yaml:"max_total_streams,omitempty"`     // global cap on simultaneous active HTTP range streams across all workers
 	ChunkConcurrency     int                 `yaml:"chunk_concurrency,omitempty"`     // parallel range streams per large file (<=1 disables chunking)
 	ChunkSizeMB          int                 `yaml:"chunk_size_mb,omitempty"`         // range chunk size in MiB (default 4; auto-scales to 16/32MiB for large files)
 	ChunkThresholdMB     int                 `yaml:"chunk_threshold_mb,omitempty"`    // minimum file size in MiB to activate parallel range chunking (default 4)
-	ClaimBatchSize       int                 `yaml:"claim_batch_size,omitempty"`      // max files claimed per RPC
-	AckBatchIntervalMs   int                 `yaml:"ack_batch_interval_ms,omitempty"` // ms to buffer verified on-disk ACKs before batch-ack (<=0 = immediate)
-	AckBatchSize         int                 `yaml:"ack_batch_size,omitempty"`        // flush early once pending ACKs hit this count
+	ClaimBatchSize       int                 `yaml:"claim_batch_size,omitempty"`      // max files claimed per RPC (default 32)
+	AckBatchIntervalMs   int                 `yaml:"ack_batch_interval_ms,omitempty"` // ms to buffer verified on-disk ACKs before SyncFS + batch-ack (default 2000)
+	AckBatchSize         int                 `yaml:"ack_batch_size,omitempty"`        // flush early once pending ACKs hit this count (default 64)
 	MaxDiskUsagePct      float64             `yaml:"max_disk_usage_pct,omitempty"`    // mandatory per-disk watermark ceiling [1..99] (default 85.0%)
 	MinFreeDiskBytes     uint64              `yaml:"min_free_disk_bytes"`
 	RateLimitMBps        float64             `yaml:"rate_limit_mbps"`
@@ -160,13 +160,16 @@ func (c *Config) ApplyDefaults() {
 		c.MaxTotalStreams = 1024
 	}
 	if c.ClaimBatchSize <= 0 {
-		c.ClaimBatchSize = 16
+		c.ClaimBatchSize = 32
 	}
 	if c.ClaimBatchSize > 256 {
 		c.ClaimBatchSize = 256
 	}
+	if c.AckBatchIntervalMs <= 0 {
+		c.AckBatchIntervalMs = 2000
+	}
 	if c.AckBatchSize <= 0 {
-		c.AckBatchSize = 50
+		c.AckBatchSize = 64
 	}
 	c.MaxDiskUsagePct = transfer.NormalizeMaxDiskUsagePct(c.MaxDiskUsagePct)
 	if c.PollIntervalSec <= 0 {

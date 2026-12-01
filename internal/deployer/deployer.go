@@ -983,6 +983,10 @@ func RenderAgentBInstallScript(centerPublicURL string, caCertPEM []byte, node pr
 		bMaxDiskPct = node.MaxDiskUsagePct
 	}
 	bMaxDiskPct = transfer.NormalizeMaxDiskUsagePct(bMaxDiskPct)
+	ackBatchMs := req.AckBatchIntervalMs
+	if ackBatchMs <= 0 {
+		ackBatchMs = 2000
+	}
 	bCfg := agentb.Config{
 		NodeID:               node.ID,
 		NodeName:             node.Name,
@@ -999,7 +1003,7 @@ func RenderAgentBInstallScript(centerPublicURL string, caCertPEM []byte, node pr
 		StateDir:             stateDir,
 		MaxConcurrent:        maxConc,
 		StreamProtocol:       "h1",
-		AckBatchIntervalMs:   req.AckBatchIntervalMs,
+		AckBatchIntervalMs:   ackBatchMs,
 		MaxDiskUsagePct:      bMaxDiskPct,
 		MinFreeDiskBytes:     req.MinFreeDiskBytes,
 		PollIntervalSec:      10,
