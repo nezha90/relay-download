@@ -346,7 +346,7 @@ func (s *Store) CountFilesInRoot(root, defaultReadyDir string) int {
 // ClaimNext atomically picks the oldest READY file for projectID that fits availDiskBytes
 // and transitions it to CLAIMED with a fresh lease.
 func (s *Store) ClaimNext(projectID, bNodeID string, availDiskBytes uint64, leaseTTL time.Duration) (*FileRecord, error) {
-	recs, err := s.ClaimBatch(projectID, bNodeID, availDiskBytes, leaseTTL, 1)
+	recs, err := s.claimBatch(projectID, bNodeID, availDiskBytes, leaseTTL, 1, true)
 	if err != nil {
 		return nil, err
 	}
@@ -360,6 +360,10 @@ func (s *Store) ClaimNext(projectID, bNodeID string, availDiskBytes uint64, leas
 // (e.g. <video_id>.m4a + <video_id>.info.json) are claimed atomically together and routed to the
 // same receiver node via sticky affinity + cross-node HRW rendezvous hashing with automatic failover.
 func (s *Store) ClaimBatch(projectID, bNodeID string, availDiskBytes uint64, leaseTTL time.Duration, maxCount int) ([]FileRecord, error) {
+	return s.claimBatch(projectID, bNodeID, availDiskBytes, leaseTTL, maxCount, false)
+}
+
+func (s *Store) claimBatch(projectID, bNodeID string, availDiskBytes uint64, leaseTTL time.Duration, maxCount int, strictMax bool) ([]FileRecord, error) {
 	if maxCount <= 0 {
 		maxCount = 1
 	}
@@ -568,6 +572,23 @@ func (s *Store) ClaimBatch(projectID, bNodeID string, availDiskBytes uint64, lea
 			}
 			if len(readyFiles) == 0 {
 				continue
+			}
+
+			// Never exceed maxCount when strictMax is set (e.g. single-file ClaimNext): claiming
+			// extra siblings here would discard recs[1:] and orphan their leases until leaseTTL.
+			// Sticky groupAffinity still pins the group to bNodeID so siblings follow immediately.
+			if strictMax && len(chosen)+len(readyFiles) > maxCount {
+				rem := maxCount - len(chosen)
+				if rem <= 0 {
+					break
+				}
+				readyFiles = readyFiles[:rem]
+				grpBytes = 0
+				for _, rec := range readyFiles {
+					if rec.Size > 0 {
+						grpBytes += uint64(rec.Size)
+					}
+				}
 			}
 
 			// Preserve atomic whole-group claiming: never split a ready group across batches.

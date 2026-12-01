@@ -968,7 +968,7 @@ func RenderAgentBInstallScript(centerPublicURL string, caCertPEM []byte, node pr
 	}
 	maxConc := req.MaxConcurrent
 	if maxConc <= 0 {
-		maxConc = 3
+		maxConc = 128
 	}
 	if maxConc > 1024 {
 		maxConc = 1024

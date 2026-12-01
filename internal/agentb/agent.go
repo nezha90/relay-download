@@ -1855,17 +1855,26 @@ func (a *Agent) scanProjectWithLimit(ctx context.Context, projectID string, maxS
 				break // JWT expired; next scan will refresh.
 			}
 
-			// Return any unused pre-reserved slots immediately.
-			if len(claimed) < reserved {
-				releaseSlots(reserved - len(claimed))
+			// Track exact pre-reserved workGate slots so every TryAcquire has a 1:1 Release,
+			// even when whole-group bundling returns more items than reserved or some items are skipped.
+			slotsHeld := reserved
+			if len(claimed) < slotsHeld {
+				releaseSlots(slotsHeld - len(claimed))
+				slotsHeld = len(claimed)
 			}
 
 			dls := make([]ActiveDownload, 0, len(claimed))
-			var skippedSlots int
 			for _, cr := range claimed {
 				destDir := a.chooseDestDir(projectID, cr.Filename, cr.Size)
 				if destDir == "" {
-					skippedSlots++
+					_ = a.sendNack(ctx, ActiveDownload{
+						FileID:     cr.FileID,
+						ProjectID:  projectID,
+						ANodeID:    cand.ANodeID,
+						PublicAddr: cand.PublicAddr,
+						LeaseID:    cr.LeaseID,
+						LeaseToken: cr.LeaseToken,
+					}, "no writable destination disk available")
 					continue
 				}
 				_ = a.ensureDestDirReady(destDir, projectID)
@@ -1888,15 +1897,16 @@ func (a *Agent) scanProjectWithLimit(ctx context.Context, projectID string, maxS
 					StartedAt:      time.Now().UTC(),
 				})
 			}
-			if skippedSlots > 0 {
-				releaseSlots(skippedSlots)
+			if len(dls) < slotsHeld {
+				releaseSlots(slotsHeld - len(dls))
+				slotsHeld = len(dls)
 			}
 			if len(dls) == 0 {
 				break
 			}
 
 			if err := a.store.PutActiveBatch(dls); err != nil {
-				releaseSlots(len(dls))
+				releaseSlots(slotsHeld)
 				a.logger.Error("persist active batch failed", "count", len(dls), "err", err)
 				for _, dl := range dls {
 					_ = a.sendNack(ctx, dl, "local state persist failed")
@@ -1905,11 +1915,19 @@ func (a *Agent) scanProjectWithLimit(ctx context.Context, projectID string, maxS
 			}
 
 			totalClaimed += len(dls)
-			for _, dl := range dls {
+			for i, dl := range dls {
+				holdsSlot := i < slotsHeld
+				if !holdsSlot {
+					// Rare whole-group overflow (e.g. paired metadata file when reserved==1):
+					// acquire an extra slot if free; otherwise run unslotted without over-releasing.
+					holdsSlot = a.workGate.TryAcquire()
+				}
 				a.wg.Add(1)
-				go func(item ActiveDownload) {
+				go func(item ActiveDownload, releaseSlot bool) {
 					defer func() {
-						a.workGate.Release()
+						if releaseSlot {
+							a.workGate.Release()
+						}
 						a.wg.Done()
 						// Immediately check for more queued files on completion.
 						if a.effectiveProjectSchedule() == protocol.ScheduleRandom {
@@ -1919,7 +1937,7 @@ func (a *Agent) scanProjectWithLimit(ctx context.Context, projectID string, maxS
 						}
 					}()
 					a.runDownload(ctx, item)
-				}(dl)
+				}(dl, holdsSlot)
 			}
 
 			if len(claimed) < reserved {
@@ -1975,12 +1993,8 @@ func (a *Agent) discover(ctx context.Context, projectID string) (*protocol.Disco
 }
 
 func (a *Agent) claimBatchFromA(ctx context.Context, cand protocol.DiscoverCandidate, projectID string, availDisk uint64, leaseTTLSec, maxCount int) ([]protocol.ClaimResp, int, error) {
-	if maxCount <= 1 {
-		cr, status, err := a.claimFromA(ctx, cand, projectID, availDisk, leaseTTLSec)
-		if err != nil || cr == nil {
-			return nil, status, err
-		}
-		return []protocol.ClaimResp{*cr}, status, nil
+	if maxCount < 1 {
+		maxCount = 1
 	}
 	body, _ := json.Marshal(protocol.ClaimBatchReq{
 		ProjectID:          projectID,

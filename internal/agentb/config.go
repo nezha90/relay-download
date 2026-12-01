@@ -119,20 +119,16 @@ func (c *Config) ApplyDefaults() {
 		c.StateDir = "./data-b"
 	}
 	if c.MaxConcurrent <= 0 {
-		c.MaxConcurrent = 3
+		c.MaxConcurrent = 128
 	}
 	c.StreamProtocol = strings.ToLower(strings.TrimSpace(c.StreamProtocol))
 	if c.StreamProtocol == "" {
 		c.StreamProtocol = "h2"
 	}
 	if c.StreamConns <= 0 {
-		c.StreamConns = c.MaxConcurrent
-		if c.StreamConns > 8 {
-			c.StreamConns = 8
-		}
-		if c.StreamConns < 1 {
-			c.StreamConns = 1
-		}
+		// Default to 8 independent lazy TLS 1.3 HTTP/2 transports so even nodes whose
+		// local YAML had a smaller legacy max_concurrent can scale smoothly via Center override.
+		c.StreamConns = 8
 	}
 	if c.StreamConns > 512 {
 		c.StreamConns = 512

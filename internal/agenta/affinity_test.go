@@ -122,3 +122,47 @@ func TestClaimBatchHRWRendezvousAndFailoverWorkStealing(t *testing.T) {
 		t.Fatalf("expected nas-02 to work-steal past-grace pair atomically, got len=%d err=%v", len(stolen), err)
 	}
 }
+
+func TestClaimNextDoesNotOrphanPairedSiblingLease(t *testing.T) {
+	st, err := OpenStore(filepath.Join(t.TempDir(), "a.db"))
+	if err != nil {
+		t.Fatalf("OpenStore: %v", err)
+	}
+	defer st.Close()
+
+	st.SetRoutingState(map[string][]string{"p1": {"nas-01"}}, map[string]bool{"p1": true})
+
+	t0 := time.Now().UTC().Add(-10 * time.Second)
+	_ = st.PutReady(FileRecord{FileID: "f1", ProjectID: "p1", Filename: "vidA.opus", Size: 2048, SHA256: "h1", UploadedAt: t0}, nil)
+	_ = st.PutReady(FileRecord{FileID: "f2", ProjectID: "p1", Filename: "vidA.info.json", Size: 512, SHA256: "h2", UploadedAt: t0.Add(time.Millisecond)}, nil)
+
+	// ClaimNext returns only 1 file; it must NOT transition the sibling file to CLAIMED and orphan its lease.
+	first, err := st.ClaimNext("p1", "nas-01", 0, 5*time.Minute)
+	if err != nil {
+		t.Fatalf("ClaimNext #1: %v", err)
+	}
+	if first.FileID != "f1" {
+		t.Fatalf("expected f1 first, got %s", first.FileID)
+	}
+
+	readyCnt, claimedCnt, _, _, err := st.ComputeStats("p1")
+	if err != nil {
+		t.Fatalf("ComputeStats: %v", err)
+	}
+	if readyCnt != 1 || claimedCnt != 1 {
+		t.Fatalf("expected exactly 1 ready + 1 claimed (no orphaned sibling), got ready=%d claimed=%d", readyCnt, claimedCnt)
+	}
+
+	// Second ClaimNext immediately claims the sibling without waiting 5 minutes for lease expiry.
+	second, err := st.ClaimNext("p1", "nas-01", 0, 5*time.Minute)
+	if err != nil {
+		t.Fatalf("ClaimNext #2: %v", err)
+	}
+	if second.FileID != "f2" {
+		t.Fatalf("expected f2 second, got %s", second.FileID)
+	}
+	readyCnt2, claimedCnt2, _, _, err := st.ComputeStats("p1")
+	if err != nil || readyCnt2 != 0 || claimedCnt2 != 2 {
+		t.Fatalf("expected 0 ready + 2 claimed after second ClaimNext, got ready=%d claimed=%d err=%v", readyCnt2, claimedCnt2, err)
+	}
+}
