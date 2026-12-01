@@ -14,11 +14,16 @@
   <div id="login-overlay" class="overlay hidden">
     <div class="modal-card">
       <h2>Relay Center 登录</h2>
-      <p class="muted">请输入管理员或客户访问令牌（校验通过后自动缓存至本地浏览器，后续免输）</p>
+      <p class="muted">请输入管理员或客户访问令牌（各标签页会话独立，可同时打开管理员与客户页面互不挤出）</p>
       <form id="login-form" class="form-stack">
         <input id="login-token" type="password" placeholder="管理员 Token 或客户 Token" autocomplete="current-password" />
+        <label class="toggle">
+          <input id="login-remember-default" type="checkbox" />
+          <span>同时记住为新标签页默认账号（不勾选则仅对当前标签页生效）</span>
+        </label>
         <div id="login-err" class="err-msg"></div>
         <button id="login-btn" type="submit" class="btn primary full">连接控制台</button>
+        <button id="clear-default-token-btn" type="button" class="btn ghost sm full hidden">清除本机默认记住的令牌</button>
       </form>
     </div>
   </div>
@@ -110,7 +115,7 @@
       </button>
       <span id="role-badge" class="badge accent hidden"></span>
       <span id="trusted-badge" class="badge online pulse hidden" title="当前主机已配置为受信任免密访问">免密主机</span>
-      <button id="logout-btn" class="btn ghost hidden">退出</button>
+      <button id="logout-btn" class="btn ghost hidden" title="仅退出当前标签页以切换账号，不影响其他已打开的标签页">切换 / 退出</button>
     </div>
   </header>
 

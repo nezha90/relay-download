@@ -1,26 +1,72 @@
 const STORAGE_KEY = 'relay_admin_token';
+const TAB_STORAGE_KEY = 'relay_tab_token';
+const TAB_LOGGED_OUT_KEY = 'relay_tab_logged_out';
 const WINDOW_STORAGE_KEY = 'relay_window_spec';
 
-// Persist token in localStorage (migrating any legacy sessionStorage token).
+function hasDefaultStoredToken() {
+  try {
+    return !!localStorage.getItem(STORAGE_KEY);
+  } catch {
+    return false;
+  }
+}
+
+function isTabLoggedOut() {
+  try {
+    return sessionStorage.getItem(TAB_LOGGED_OUT_KEY) === '1';
+  } catch {
+    return false;
+  }
+}
+
+function readHashToken() {
+  try {
+    if (window.location.hash && window.location.hash.startsWith('#token=')) {
+      const fromHash = decodeURIComponent(window.location.hash.slice('#token='.length)).trim();
+      history.replaceState(null, '', window.location.pathname + window.location.search);
+      return fromHash;
+    }
+  } catch {
+    // Ignore history / URI decoding errors.
+  }
+  return '';
+}
+
+// Per-tab isolated session: each browser tab pins its active token in sessionStorage so
+// admin and customer tabs can stay logged in simultaneously without kicking each other out.
+// localStorage only holds an optional default token for newly opened tabs without #token=.
 function loadStoredToken() {
   let tok = '';
   try {
-    tok = localStorage.getItem(STORAGE_KEY) || '';
-    if (!tok) {
-      const legacy = sessionStorage.getItem(STORAGE_KEY) || '';
-      if (legacy) {
-        tok = legacy;
-        localStorage.setItem(STORAGE_KEY, legacy);
-        sessionStorage.removeItem(STORAGE_KEY);
-      }
-    }
-    if (window.location.hash && window.location.hash.startsWith('#token=')) {
-      const fromHash = decodeURIComponent(window.location.hash.slice('#token='.length)).trim();
-      if (fromHash) {
-        tok = fromHash;
+    const fromHash = readHashToken();
+    if (fromHash) {
+      tok = fromHash;
+      sessionStorage.setItem(TAB_STORAGE_KEY, tok);
+      sessionStorage.removeItem(TAB_LOGGED_OUT_KEY);
+      if (!localStorage.getItem(STORAGE_KEY)) {
         localStorage.setItem(STORAGE_KEY, tok);
-        history.replaceState(null, '', window.location.pathname + window.location.search);
       }
+      return tok;
+    }
+    if (sessionStorage.getItem(TAB_LOGGED_OUT_KEY) === '1') {
+      return '';
+    }
+    tok = sessionStorage.getItem(TAB_STORAGE_KEY) || '';
+    if (tok) return tok;
+
+    const legacySession = sessionStorage.getItem(STORAGE_KEY) || '';
+    if (legacySession) {
+      tok = legacySession;
+      sessionStorage.setItem(TAB_STORAGE_KEY, tok);
+      sessionStorage.removeItem(STORAGE_KEY);
+      return tok;
+    }
+
+    const savedDefault = localStorage.getItem(STORAGE_KEY) || '';
+    if (savedDefault) {
+      tok = savedDefault;
+      // Pin into this tab immediately so switching accounts in another tab never affects this tab.
+      sessionStorage.setItem(TAB_STORAGE_KEY, tok);
     }
   } catch {
     // Ignore storage quota / privacy mode exceptions.
@@ -28,12 +74,37 @@ function loadStoredToken() {
   return tok;
 }
 
-function saveStoredToken(tok) {
+function saveStoredToken(tok, opts = {}) {
+  const { persistDefault = false, clearDefaultIfMatching = false, markLoggedOut = false } = opts;
+  const prev = adminToken;
   adminToken = tok || '';
   try {
-    if (adminToken) localStorage.setItem(STORAGE_KEY, adminToken);
-    else localStorage.removeItem(STORAGE_KEY);
+    if (adminToken) {
+      sessionStorage.setItem(TAB_STORAGE_KEY, adminToken);
+      sessionStorage.removeItem(TAB_LOGGED_OUT_KEY);
+      if (persistDefault) {
+        localStorage.setItem(STORAGE_KEY, adminToken);
+      }
+    } else {
+      sessionStorage.removeItem(TAB_STORAGE_KEY);
+      if (markLoggedOut) {
+        sessionStorage.setItem(TAB_LOGGED_OUT_KEY, '1');
+      } else {
+        sessionStorage.removeItem(TAB_LOGGED_OUT_KEY);
+      }
+      if (clearDefaultIfMatching && prev && localStorage.getItem(STORAGE_KEY) === prev) {
+        localStorage.removeItem(STORAGE_KEY);
+      }
+    }
     sessionStorage.removeItem(STORAGE_KEY);
+  } catch {
+    // Ignore storage errors.
+  }
+}
+
+function clearDefaultStoredToken() {
+  try {
+    localStorage.removeItem(STORAGE_KEY);
   } catch {
     // Ignore storage errors.
   }
@@ -248,13 +319,12 @@ async function api(path, opts = {}) {
   const res = await fetch(path, { ...opts, headers });
   if (res.status === 401) {
     authTrustedIP = false;
-    updateAuthControls();
-    if (adminToken) {
-      saveStoredToken('');
-      showLogin('本地缓存的 Admin Token 已失效，请重新输入');
-    } else {
-      showLogin('');
+    const hadToken = !!adminToken;
+    if (hadToken) {
+      saveStoredToken('', { clearDefaultIfMatching: true, markLoggedOut: true });
     }
+    updateAuthControls();
+    showLogin(hadToken ? '当前标签页的访问令牌已失效，请重新输入' : '');
     throw new Error('unauthorized');
   }
   if (res.status === 204) return null;
@@ -290,7 +360,17 @@ function updateAuthControls() {
       roleBadge.classList.add('hidden');
     }
   }
-  if (logoutBtn) logoutBtn.classList.toggle('hidden', !adminToken);
+  if (logoutBtn) logoutBtn.classList.toggle('hidden', !adminToken && !authTrustedIP);
+  if (typeof document !== 'undefined') {
+    if (isCustomer()) {
+      const label = authAccountName || authAccountID || '客户账号';
+      document.title = `Relay Center · 客户: ${label}`;
+    } else if (adminToken || authTrustedIP) {
+      document.title = 'Relay Center · 管理员';
+    } else {
+      document.title = 'Relay Center · 流式文件传输控制台';
+    }
+  }
 }
 
 function applyRoleUI() {
@@ -333,6 +413,11 @@ function applyRoleUI() {
 
 function showLogin(msg = '') {
   document.getElementById('login-err').textContent = msg;
+  const hasDef = hasDefaultStoredToken();
+  const rememberChk = document.getElementById('login-remember-default');
+  if (rememberChk) rememberChk.checked = !hasDef;
+  const clearBtn = document.getElementById('clear-default-token-btn');
+  if (clearBtn) clearBtn.classList.toggle('hidden', !hasDef);
   document.getElementById('login-overlay').classList.remove('hidden');
 }
 
@@ -3737,27 +3822,48 @@ function setupEvents() {
     if (e) e.preventDefault();
     const v = document.getElementById('login-token').value.trim();
     if (!v) return;
+    const persistDefault = !!document.getElementById('login-remember-default')?.checked;
     adminToken = v;
     try {
       await api('/api/v1/admin/overview?hours=24&bucket_min=30');
-      saveStoredToken(v);
+      saveStoredToken(v, { persistDefault });
       hideLogin();
       updateAuthControls();
       refreshAll();
     } catch {
-      saveStoredToken('');
+      saveStoredToken('', { markLoggedOut: true });
+      const errEl = document.getElementById('login-err');
+      if (errEl) errEl.textContent = '访问令牌无效或已停用，请检查后重试';
     }
   };
   document.getElementById('login-form').addEventListener('submit', doLogin);
 
+  document.getElementById('clear-default-token-btn')?.addEventListener('click', () => {
+    clearDefaultStoredToken();
+    const rememberChk = document.getElementById('login-remember-default');
+    if (rememberChk) rememberChk.checked = true;
+    document.getElementById('clear-default-token-btn')?.classList.add('hidden');
+    showToast('已清除本机默认记住的令牌（其他已打开的标签页不受影响）', 'info');
+  });
+
   document.getElementById('logout-btn').addEventListener('click', () => {
-    saveStoredToken('');
+    saveStoredToken('', { markLoggedOut: true });
+    authTrustedIP = false;
     authRole = 'admin';
     authAccountID = '';
     authAccountName = '';
     authProjects = [];
     document.getElementById('login-token').value = '';
     applyRoleUI();
+    showLogin('');
+  });
+
+  window.addEventListener('hashchange', () => {
+    const fromHash = readHashToken();
+    if (!fromHash) return;
+    saveStoredToken(fromHash, { persistDefault: !hasDefaultStoredToken() });
+    hideLogin();
+    updateAuthControls();
     refreshAll();
   });
 
@@ -4562,4 +4668,8 @@ function setupEvents() {
 
 setupEvents();
 updateAuthControls();
-refreshAll();
+if (isTabLoggedOut()) {
+  showLogin('');
+} else {
+  refreshAll();
+}
