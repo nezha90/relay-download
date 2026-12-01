@@ -1958,6 +1958,7 @@ func (a *Agent) scanProjectWithLimit(ctx context.Context, projectID string, maxS
 				break
 			}
 			a.clearPeerDead(cand.ANodeID)
+			a.clearAckPeerBackoff(cand.PublicAddr)
 			if status == http.StatusNoContent || len(claimed) == 0 {
 				releaseSlots(reserved)
 				break // No more ready files on this A node; try next candidate.
@@ -2781,8 +2782,8 @@ func (a *Agent) downloadChunked(ctx context.Context, dl ActiveDownload) (string,
 		_ = f.Close()
 		return "", firstStatus, firstErr
 	}
-	// Durability is guaranteed by a batched filesystem-level SyncFS in flushPendingAcks
-	// right before sending batch-ack, avoiding per-file fsync barriers on HDDs.
+	// Rely on kernel background writeback after Close + SHA256 verify + atomic Rename
+	// so spinning HDDs are never stalled by per-file fsync or whole-mount SyncFS barriers.
 	if err := f.Close(); err != nil {
 		return "", 0, err
 	}
@@ -3247,11 +3248,25 @@ func (a *Agent) sendBatchAck(ctx context.Context, publicAddr string, acks []Pend
 		switch r.Status {
 		case "deleted", "already_deleted", "not_found":
 			doneIDs = append(doneIDs, r.FileID)
+		case "lease_invalid", "checksum_failed":
+			// Terminal rejection (e.g. lease already expired and reaped on Agent A):
+			// drop from pending_acks so stale entries never poison future batch-ack cycles.
+			a.logger.Warn("dropping terminal rejected batch-ack item", "file_id", r.FileID, "status", r.Status, "err", r.Error)
+			doneIDs = append(doneIDs, r.FileID)
 		default:
 			a.logger.Warn("batch-ack item not confirmed", "file_id", r.FileID, "status", r.Status, "err", r.Error)
 		}
 	}
 	return doneIDs, false, nil
+}
+
+func (a *Agent) clearAckPeerBackoff(pubAddr string) {
+	if pubAddr == "" {
+		return
+	}
+	a.peerMu.Lock()
+	delete(a.ackPeerBackoff, pubAddr)
+	a.peerMu.Unlock()
 }
 
 func (a *Agent) shouldRetryAckPeer(pubAddr string, now time.Time) bool {
@@ -3276,14 +3291,16 @@ func (a *Agent) recordAckPeerResult(pubAddr string, ok bool) {
 	}
 	st := a.ackPeerBackoff[pubAddr]
 	st.failures++
-	delay := 10 * time.Second
+	// Keep retry backoff well below the 300s lease TTL so transient WAN loss never
+	// causes dispatch nodes to reap already-landed files back to READY.
+	delay := 5 * time.Second
 	switch {
 	case st.failures == 2:
-		delay = 30 * time.Second
+		delay = 15 * time.Second
 	case st.failures == 3:
-		delay = 2 * time.Minute
+		delay = 30 * time.Second
 	case st.failures >= 4:
-		delay = 5 * time.Minute
+		delay = 60 * time.Second
 	}
 	st.nextRetry = time.Now().Add(delay)
 	a.ackPeerBackoff[pubAddr] = st
@@ -3321,57 +3338,10 @@ func (a *Agent) flushPendingAcks(ctx context.Context) {
 		return
 	}
 
-	// Ensure every destination filesystem containing newly landed files is durably flushed
-	// in parallel across mounts (SyncFS flushes ALL dirty data, inodes, and atomic renames
-	// on each mount in one barrier) BEFORE confirming batch-ack to Agent A ("没落盘的不准删").
-	uniqueDirs := make([]string, 0, 4)
-	seenDirs := make(map[string]struct{}, 4)
-	for _, ak := range dueAcks {
-		if ak.DestDir == "" {
-			continue
-		}
-		if _, ok := seenDirs[ak.DestDir]; !ok {
-			seenDirs[ak.DestDir] = struct{}{}
-			uniqueDirs = append(uniqueDirs, ak.DestDir)
-		}
-	}
-	failedDirs := make(map[string]bool)
-	if len(uniqueDirs) > 0 {
-		var (
-			syncWG sync.WaitGroup
-			failMu sync.Mutex
-		)
-		for _, dir := range uniqueDirs {
-			syncWG.Add(1)
-			go func(d string) {
-				defer syncWG.Done()
-				err := transfer.SyncFS(d)
-				if err != nil && errors.Is(err, os.ErrNotExist) {
-					// Project dir may have been moved/removed right after commit; flush the
-					// underlying storage root on the same mount so the filesystem is still synced.
-					if root := a.diskRootForDestDir(d); root != "" && filepath.Clean(root) != filepath.Clean(d) {
-						err = transfer.SyncFS(root)
-					}
-				}
-				if err != nil {
-					a.handleLocalDiskErr(a.diskRootForDestDir(d), err)
-					a.logger.Warn("syncfs dest dir failed, deferring ACK", "dir", d, "err", err)
-					failMu.Lock()
-					failedDirs[d] = true
-					failMu.Unlock()
-				}
-			}(dir)
-		}
-		syncWG.Wait()
-	}
-
-	// Group durable ACKs by dispatch node address and flush ALL peers in parallel so one
-	// powered-off or unreachable dispatch server NEVER blocks ACKs to healthy dispatch servers.
+	// Group verified & atomically renamed ACKs by dispatch node address and flush ALL peers
+	// in parallel (without whole-mount SyncFS barriers that stall busy spinning HDDs for 60-170s).
 	byAddr := make(map[string][]PendingAck)
 	for _, ak := range dueAcks {
-		if ak.DestDir != "" && failedDirs[ak.DestDir] {
-			continue
-		}
 		byAddr[ak.PublicAddr] = append(byAddr[ak.PublicAddr], ak)
 	}
 
@@ -3380,7 +3350,7 @@ func (a *Agent) flushPendingAcks(ctx context.Context) {
 		allDone   []string
 		peerWG    sync.WaitGroup
 	)
-	const maxChunk = 128
+	const maxChunk = 64
 	for pubAddr, group := range byAddr {
 		peerWG.Add(1)
 		go func(addr string, items []PendingAck) {
@@ -3396,7 +3366,7 @@ func (a *Agent) flushPendingAcks(ctx context.Context) {
 					end = len(items)
 				}
 				chunk := items[start:end]
-				reqCtx, cancel := context.WithTimeout(ctx, 10*time.Second)
+				reqCtx, cancel := context.WithTimeout(ctx, 20*time.Second)
 				doneIDs, fallback, err := a.sendBatchAck(reqCtx, addr, chunk)
 				cancel()
 				if err != nil {
@@ -3409,7 +3379,7 @@ func (a *Agent) flushPendingAcks(ctx context.Context) {
 						if ctx.Err() != nil {
 							break
 						}
-						sCtx, sCancel := context.WithTimeout(ctx, 10*time.Second)
+						sCtx, sCancel := context.WithTimeout(ctx, 20*time.Second)
 						sErr := a.sendAck(sCtx, ak)
 						sCancel()
 						if sErr == nil {

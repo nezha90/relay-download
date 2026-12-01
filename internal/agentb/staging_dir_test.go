@@ -277,9 +277,67 @@ func TestAckFlushSurvivesProjectDirDeletionBeforeSyncFS(t *testing.T) {
 	ag.flushPendingAcks(context.Background())
 
 	if acked.Load() != 1 {
-		t.Fatalf("expected pending ACK to flush via storage-root SyncFS fallback, got acked=%d", acked.Load())
+		t.Fatalf("expected pending ACK to flush after project dir deletion, got acked=%d", acked.Load())
 	}
 	if rem := ag.store.PendingAckCount(); rem != 0 {
 		t.Fatalf("expected 0 remaining pending ACKs, got %d", rem)
+	}
+}
+
+func TestBatchAckDropsTerminalRejectionsAndClearsBackoff(t *testing.T) {
+	ag, _ := newTestAgentBForIsolation(t)
+
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		var req protocol.BatchAckReq
+		_ = json.NewDecoder(r.Body).Decode(&req)
+		results := make([]protocol.BatchAckItemResult, len(req.Items))
+		for i, it := range req.Items {
+			switch it.FileID {
+			case "f-expired":
+				results[i] = protocol.BatchAckItemResult{FileID: it.FileID, Status: "lease_invalid", Error: "lease invalid or expired"}
+			case "f-badsha":
+				results[i] = protocol.BatchAckItemResult{FileID: it.FileID, Status: "checksum_failed", Error: "sha256 mismatch"}
+			default:
+				results[i] = protocol.BatchAckItemResult{FileID: it.FileID, Status: "deleted"}
+			}
+		}
+		protocol.WriteJSON(w, http.StatusOK, protocol.BatchAckResp{Results: results})
+	}))
+	defer srv.Close()
+	ag.apiClient = srv.Client()
+
+	for _, id := range []string{"f-expired", "f-badsha", "f-ok"} {
+		if err := ag.store.CompleteActiveAndQueueAck(id, PendingAck{
+			FileID:     id,
+			ANodeID:    "a-1",
+			PublicAddr: srv.URL,
+			LeaseID:    "lease-" + id,
+			LeaseToken: "tok-" + id,
+			SHA256:     "abc",
+			CreatedAt:  time.Now().UTC(),
+		}); err != nil {
+			t.Fatal(err)
+		}
+	}
+
+	// Simulate repeated ACK failures backing off the peer, then clear on successful claim.
+	for i := 0; i < 4; i++ {
+		ag.recordAckPeerResult(srv.URL, false)
+	}
+	if ag.shouldRetryAckPeer(srv.URL, time.Now()) {
+		t.Fatal("expected peer to be in ACK backoff after 4 failures")
+	}
+	ag.clearAckPeerBackoff(srv.URL)
+	if !ag.shouldRetryAckPeer(srv.URL, time.Now()) {
+		t.Fatal("expected clearAckPeerBackoff to re-enable ACK immediately")
+	}
+
+	ag.flushPendingAcks(context.Background())
+
+	if got := ag.store.PendingAckCount(); got != 0 {
+		t.Fatalf("expected terminal lease_invalid/checksum_failed ACKs to be pruned, got %d remaining", got)
+	}
+	if got := ag.pendingAckCount.Load(); got != 0 {
+		t.Fatalf("expected atomic pendingAckCount=0, got %d", got)
 	}
 }

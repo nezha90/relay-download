@@ -43,7 +43,7 @@ type Config struct {
 	ChunkSizeMB          int                 `yaml:"chunk_size_mb,omitempty"`         // range chunk size in MiB (default 4; auto-scales to 16/32MiB for large files)
 	ChunkThresholdMB     int                 `yaml:"chunk_threshold_mb,omitempty"`    // minimum file size in MiB to activate parallel range chunking (default 4)
 	ClaimBatchSize       int                 `yaml:"claim_batch_size,omitempty"`      // max files claimed per RPC (default 32)
-	AckBatchIntervalMs   int                 `yaml:"ack_batch_interval_ms,omitempty"` // ms to buffer verified on-disk ACKs before SyncFS + batch-ack (default 2000)
+	AckBatchIntervalMs   int                 `yaml:"ack_batch_interval_ms,omitempty"` // ms to buffer verified on-disk ACKs before batch-ack (default 2000)
 	AckBatchSize         int                 `yaml:"ack_batch_size,omitempty"`        // flush early once pending ACKs hit this count (default 64)
 	MaxDiskUsagePct      float64             `yaml:"max_disk_usage_pct,omitempty"`    // mandatory per-disk watermark ceiling [1..99] (default 85.0%)
 	MinFreeDiskBytes     uint64              `yaml:"min_free_disk_bytes"`
