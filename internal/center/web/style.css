@@ -677,6 +677,11 @@ body {
   border-color: rgba(59, 130, 246, 0.38);
   background: rgba(59, 130, 246, 0.14);
 }
+.badge.exclusive {
+  color: #e9d5ff;
+  border-color: rgba(168, 85, 247, 0.48);
+  background: rgba(168, 85, 247, 0.18);
+}
 
 @keyframes livePulse {
   0%   { box-shadow: 0 0 0 0 rgba(34, 197, 94, 0.65); }
@@ -1463,6 +1468,30 @@ input[type="checkbox"], input[type="radio"] {
 .disk-toggle-row.is-removed {
   opacity: 0.45;
   text-decoration: line-through;
+}
+.disk-toggle-row.is-exclusive {
+  border-color: rgba(168, 85, 247, 0.48);
+  background: rgba(168, 85, 247, 0.08);
+}
+.disk-owner-row {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  margin-top: 6px;
+  flex-wrap: wrap;
+}
+.disk-owner-row .disk-owner-label {
+  font-size: 11px;
+  color: var(--muted);
+  white-space: nowrap;
+}
+.disk-owner-select {
+  font-size: 12px !important;
+  padding: 4px 8px !important;
+  min-width: 220px;
+  max-width: 360px;
+  width: auto !important;
+  border-radius: 6px !important;
 }
 .disk-row-actions {
   display: flex;

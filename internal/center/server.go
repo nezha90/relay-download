@@ -12,6 +12,7 @@ import (
 	"net/http"
 	"net/netip"
 	"net/url"
+	"path"
 	"regexp"
 	"sort"
 	"strconv"
@@ -672,6 +673,7 @@ func (s *Server) handleBHeartbeat(w http.ResponseWriter, r *http.Request, node *
 		DiskAffinity:       &diskAff,
 		ActiveDiskWindow:   node.ActiveDiskWindow,
 		StorageDirs:        append([]string(nil), node.StorageDirs...),
+		DiskProjects:       cloneStringMap(node.DiskProjects),
 		DisabledDisks:      append([]string(nil), node.DisabledDisks...),
 		DiskGen:            node.DiskGen,
 		MaxDiskUsagePct:    transfer.NormalizeMaxDiskUsagePct(node.MaxDiskUsagePct),
@@ -1291,6 +1293,7 @@ func (s *Server) handleAdminListNodes(w http.ResponseWriter, r *http.Request) {
 			DiskAffinity:          &diskAff,
 			ActiveDiskWindow:      n.ActiveDiskWindow,
 			StorageDirs:           append([]string(nil), n.StorageDirs...),
+			DiskProjects:          cloneStringMap(n.DiskProjects),
 			DisabledDisks:         n.DisabledDisks,
 			UnplugLockedDisks:     n.UnplugLockedDisks,
 			DiskGen:               n.DiskGen,
@@ -1393,8 +1396,9 @@ type createNodeReq struct {
 	DiskPolicy            string   `json:"disk_policy,omitempty"`
 	DiskAffinity          *bool    `json:"disk_affinity,omitempty"`
 	ActiveDiskWindow      int      `json:"active_disk_window,omitempty"`
-	StorageDirs           []string `json:"storage_dirs,omitempty"`
-	DisabledDisks         []string `json:"disabled_disks,omitempty"`
+	StorageDirs           []string          `json:"storage_dirs,omitempty"`
+	DiskProjects          map[string]string `json:"disk_projects,omitempty"`
+	DisabledDisks         []string          `json:"disabled_disks,omitempty"`
 	MaxDiskUsagePct       float64  `json:"max_disk_usage_pct,omitempty"`
 	ConcurrencyMode       string   `json:"concurrency_mode,omitempty"`
 	MaxConcurrentOverride int      `json:"max_concurrent_override,omitempty"`
@@ -1431,6 +1435,7 @@ func (s *Server) handleAdminGetNodeDisks(w http.ResponseWriter, r *http.Request)
 		"active_disk_window":  node.ActiveDiskWindow,
 		"max_disk_usage_pct":  transfer.NormalizeMaxDiskUsagePct(node.MaxDiskUsagePct),
 		"storage_dirs":        node.StorageDirs,
+		"disk_projects":       node.DiskProjects,
 		"disabled_disks":      node.DisabledDisks,
 		"unplug_locked_disks": node.UnplugLockedDisks,
 		"disks":               []protocol.DiskStatus{},
@@ -1504,6 +1509,65 @@ func cleanDiskPathList(raw []string) ([]string, error) {
 		}
 	}
 	return out, nil
+}
+
+func cloneStringMap(m map[string]string) map[string]string {
+	if len(m) == 0 {
+		return nil
+	}
+	out := make(map[string]string, len(m))
+	for k, v := range m {
+		out[k] = v
+	}
+	return out
+}
+
+func cleanDiskProjectsMap(raw map[string]string) (map[string]string, error) {
+	if len(raw) == 0 {
+		return nil, nil
+	}
+	if len(raw) > 256 {
+		return nil, fmt.Errorf("disk_projects exceeds maximum of 256 entries")
+	}
+	out := make(map[string]string, len(raw))
+	for rawDir, rawProj := range raw {
+		dir := strings.TrimSpace(rawDir)
+		proj := strings.TrimSpace(rawProj)
+		if dir == "" || proj == "" {
+			continue
+		}
+		if err := deployer.ValidateAbsDir(dir); err != nil || !transfer.IsSafeStorageDir(dir) {
+			return nil, fmt.Errorf("invalid or forbidden disk_projects directory %q", dir)
+		}
+		if !validIDRe.MatchString(proj) {
+			return nil, fmt.Errorf("invalid project id in disk_projects: %s", proj)
+		}
+		out[path.Clean(dir)] = proj
+	}
+	if len(out) == 0 {
+		return nil, nil
+	}
+	return out, nil
+}
+
+func pruneDiskProjectsToStorageDirs(diskProjects map[string]string, storageDirs []string) map[string]string {
+	if len(diskProjects) == 0 || len(storageDirs) == 0 {
+		return diskProjects
+	}
+	allowed := make(map[string]struct{}, len(storageDirs))
+	for _, sd := range storageDirs {
+		allowed[path.Clean(strings.TrimSpace(sd))] = struct{}{}
+	}
+	out := make(map[string]string, len(diskProjects))
+	for dir, proj := range diskProjects {
+		if _, ok := allowed[path.Clean(dir)]; ok {
+			out[dir] = proj
+		}
+	}
+	if len(out) == 0 {
+		return nil
+	}
+	return out
 }
 
 func cleanProjectIDList(raw []string) ([]string, error) {
@@ -1587,6 +1651,34 @@ func (s *Server) handleAdminCreateNode(w http.ResponseWriter, r *http.Request) {
 		protocol.WriteError(w, http.StatusBadRequest, err.Error())
 		return
 	}
+	var cleanDiskProjects map[string]string
+	if req.Role == protocol.RoleAgentB && len(req.DiskProjects) > 0 {
+		cleanDiskProjects, err = cleanDiskProjectsMap(req.DiskProjects)
+		if err != nil {
+			protocol.WriteError(w, http.StatusBadRequest, err.Error())
+			return
+		}
+		if !principal.IsAdmin() {
+			for _, projID := range cleanDiskProjects {
+				if !principal.AllowsProject(projID) {
+					protocol.WriteError(w, http.StatusForbidden, "disk_projects project not authorized for this account")
+					return
+				}
+			}
+		}
+		if len(cleanStorageDirs) > 0 {
+			allowedDirs := make(map[string]struct{}, len(cleanStorageDirs))
+			for _, sd := range cleanStorageDirs {
+				allowedDirs[path.Clean(sd)] = struct{}{}
+			}
+			for dir := range cleanDiskProjects {
+				if _, ok := allowedDirs[path.Clean(dir)]; !ok {
+					protocol.WriteError(w, http.StatusBadRequest, fmt.Sprintf("disk_projects path %q is not in storage_dirs", dir))
+					return
+				}
+			}
+		}
+	}
 	cleanDisks, err := cleanDiskPathList(req.DisabledDisks)
 	if err != nil {
 		protocol.WriteError(w, http.StatusBadRequest, err.Error())
@@ -1653,6 +1745,7 @@ func (s *Server) handleAdminCreateNode(w http.ResponseWriter, r *http.Request) {
 		DiskAffinity:          &diskAff,
 		ActiveDiskWindow:      diskWin,
 		StorageDirs:           cleanStorageDirs,
+		DiskProjects:          cleanDiskProjects,
 		DisabledDisks:         cleanDisks,
 		MaxDiskUsagePct:       maxDiskPct,
 		ConcurrencyMode:       cm,
@@ -1681,8 +1774,9 @@ type updateNodeReq struct {
 	DiskPolicy            string    `json:"disk_policy,omitempty"`
 	DiskAffinity          *bool     `json:"disk_affinity,omitempty"`
 	ActiveDiskWindow      *int      `json:"active_disk_window,omitempty"`
-	StorageDirs           *[]string `json:"storage_dirs,omitempty"`
-	DisabledDisks         *[]string `json:"disabled_disks,omitempty"`
+	StorageDirs           *[]string          `json:"storage_dirs,omitempty"`
+	DiskProjects          *map[string]string `json:"disk_projects,omitempty"`
+	DisabledDisks         *[]string          `json:"disabled_disks,omitempty"`
 	MaxDiskUsagePct       *float64  `json:"max_disk_usage_pct,omitempty"`
 	ConcurrencyMode       string    `json:"concurrency_mode,omitempty"`
 	MaxConcurrentOverride *int      `json:"max_concurrent_override,omitempty"`
@@ -1781,6 +1875,36 @@ func (s *Server) handleAdminUpdateNode(w http.ResponseWriter, r *http.Request) {
 		}
 		rec.StorageDirs = cleanStorage
 		diskConfigTouched = true
+	}
+	if req.DiskProjects != nil && rec.Role == protocol.RoleAgentB {
+		cleanDP, err := cleanDiskProjectsMap(*req.DiskProjects)
+		if err != nil {
+			protocol.WriteError(w, http.StatusBadRequest, err.Error())
+			return
+		}
+		if !principal.IsAdmin() {
+			for _, projID := range cleanDP {
+				if !principal.AllowsProject(projID) {
+					protocol.WriteError(w, http.StatusForbidden, "disk_projects project not authorized for this account")
+					return
+				}
+			}
+		}
+		if len(rec.StorageDirs) > 0 {
+			allowedDirs := make(map[string]struct{}, len(rec.StorageDirs))
+			for _, sd := range rec.StorageDirs {
+				allowedDirs[path.Clean(sd)] = struct{}{}
+			}
+			for dir := range cleanDP {
+				if _, ok := allowedDirs[path.Clean(dir)]; !ok {
+					protocol.WriteError(w, http.StatusBadRequest, fmt.Sprintf("disk_projects path %q is not in storage_dirs", dir))
+					return
+				}
+			}
+		}
+		rec.DiskProjects = cleanDP
+	} else if req.StorageDirs != nil && rec.Role == protocol.RoleAgentB {
+		rec.DiskProjects = pruneDiskProjectsToStorageDirs(rec.DiskProjects, rec.StorageDirs)
 	}
 	if req.DisabledDisks != nil {
 		cleanDisks, err := cleanDiskPathList(*req.DisabledDisks)

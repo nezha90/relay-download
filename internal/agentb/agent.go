@@ -85,6 +85,7 @@ type Agent struct {
 	diskAffinitySet  bool                // distinguishes zero-value struct construction in unit tests from explicit false
 	activeDiskWindow int                 // concurrent active disk window for rolling_window policy
 	dirStorageDirs   []string            // Center-managed data disk pool roots (overrides cfg.StorageDirs when non-empty)
+	dirDiskProjects  map[string]string   // Center-managed exclusive disk ownership: cleaned storage root -> project_id (highest priority)
 	disabledDisks    map[string]struct{} // cleaned root paths disabled via Console or auto-locked on unplug
 	diskGen          int64               // monotonic Center disk-config generation
 	maxDiskUsagePct  float64             // Center-customizable mandatory disk watermark [1..99], default 85
@@ -567,6 +568,18 @@ func equalStringSet(a, b map[string]struct{}) bool {
 	return true
 }
 
+func equalStringMap(a, b map[string]string) bool {
+	if len(a) != len(b) {
+		return false
+	}
+	for k, v := range a {
+		if bv, ok := b[k]; !ok || bv != v {
+			return false
+		}
+	}
+	return true
+}
+
 func (a *Agent) effectiveProjectSchedule() string {
 	a.dirMu.RLock()
 	s := a.projectSchedule
@@ -701,13 +714,50 @@ func (a *Agent) effectiveStorageDirs() []string {
 func (a *Agent) destDirsFor(projectID string) []string {
 	a.dirMu.RLock()
 	dynStorage := append([]string(nil), a.dirStorageDirs...)
-	a.dirMu.RUnlock()
-	if len(dynStorage) == 0 {
-		return a.cfg.DestDirsFor(projectID)
+	var diskProjects map[string]string
+	if len(a.dirDiskProjects) > 0 {
+		diskProjects = make(map[string]string, len(a.dirDiskProjects))
+		for k, v := range a.dirDiskProjects {
+			diskProjects[k] = v
+		}
 	}
+	a.dirMu.RUnlock()
+
 	only := strings.TrimSpace(a.cfg.OnlyProject)
 	if only != "" && projectID != only {
 		return nil
+	}
+
+	pool := dynStorage
+	if len(pool) == 0 {
+		pool = a.cfg.StorageDirs
+	}
+	if len(pool) > 0 && len(diskProjects) > 0 {
+		if !SafeProjectSubdir(projectID) {
+			return nil
+		}
+		// Exclusive disk ownership has highest priority:
+		// 1. If one or more disks in the pool are exclusively owned by projectID,
+		//    projectID writes strictly to those disk(s) and never spills to other disks.
+		// 2. Otherwise, projectID can only use unowned (shared) disks in the pool.
+		owned := make([]string, 0, len(pool))
+		shared := make([]string, 0, len(pool))
+		for _, sd := range pool {
+			owner := diskProjects[filepath.Clean(sd)]
+			if owner == projectID {
+				owned = append(owned, filepath.Join(sd, projectID))
+			} else if owner == "" {
+				shared = append(shared, filepath.Join(sd, projectID))
+			}
+		}
+		if len(owned) > 0 {
+			return owned
+		}
+		return shared
+	}
+
+	if len(dynStorage) == 0 {
+		return a.cfg.DestDirsFor(projectID)
 	}
 	if !SafeProjectSubdir(projectID) {
 		return nil
@@ -904,6 +954,9 @@ func (a *Agent) activeProjectIDs() []string {
 			}
 		}
 		for _, p := range localIDs {
+			if len(a.destDirsFor(p)) == 0 {
+				continue
+			}
 			if _, dup := seen[p]; !dup {
 				seen[p] = struct{}{}
 				out = append(out, p)
@@ -1001,10 +1054,11 @@ func (a *Agent) applyDirective(dir *protocol.ReceiverDirective, legacyAllowed []
 		nextDiskPol     = a.cfg.DiskPolicy
 		nextDiskAff     = a.cfg.DiskAffinityEnabled()
 		nextDiskWin     = a.cfg.ActiveDiskWindow
-		nextMaxDiskPct  = transfer.NormalizeMaxDiskUsagePct(a.cfg.MaxDiskUsagePct)
-		nextStorageDirs []string
-		nextDisabled    map[string]struct{}
-		nextDiskGen     int64
+		nextMaxDiskPct   = transfer.NormalizeMaxDiskUsagePct(a.cfg.MaxDiskUsagePct)
+		nextStorageDirs  []string
+		nextDiskProjects map[string]string
+		nextDisabled     map[string]struct{}
+		nextDiskGen      int64
 	)
 
 	if dir != nil {
@@ -1088,6 +1142,20 @@ func (a *Agent) applyDirective(dir *protocol.ReceiverDirective, legacyAllowed []
 				}
 			}
 		}
+		if len(dir.DiskProjects) > 0 {
+			nextDiskProjects = make(map[string]string, len(dir.DiskProjects))
+			for rawDir, rawProj := range dir.DiskProjects {
+				d := strings.TrimSpace(rawDir)
+				p := strings.TrimSpace(rawProj)
+				if d == "" || p == "" || !IsSafeStorageDir(d) || !SafeProjectSubdir(p) {
+					continue
+				}
+				nextDiskProjects[filepath.Clean(d)] = p
+			}
+			if len(nextDiskProjects) == 0 {
+				nextDiskProjects = nil
+			}
+		}
 	} else if len(legacyAllowed) > 0 {
 		nextMode = "selected"
 		nextAllowSet = make(map[string]struct{}, len(legacyAllowed))
@@ -1116,6 +1184,7 @@ func (a *Agent) applyDirective(dir *protocol.ReceiverDirective, legacyAllowed []
 		a.activeDiskWindow != nextDiskWin ||
 		a.maxDiskUsagePct != nextMaxDiskPct ||
 		!equalStringSlices(a.dirStorageDirs, nextStorageDirs) ||
+		!equalStringMap(a.dirDiskProjects, nextDiskProjects) ||
 		!equalStringSet(a.disabledDisks, nextDisabled) ||
 		a.diskGen != nextDiskGen
 
@@ -1130,6 +1199,7 @@ func (a *Agent) applyDirective(dir *protocol.ReceiverDirective, legacyAllowed []
 	a.activeDiskWindow = nextDiskWin
 	a.maxDiskUsagePct = nextMaxDiskPct
 	a.dirStorageDirs = nextStorageDirs
+	a.dirDiskProjects = nextDiskProjects
 	a.disabledDisks = nextDisabled
 	if nextDiskGen > a.diskGen {
 		a.diskGen = nextDiskGen
@@ -1159,6 +1229,7 @@ func (a *Agent) applyDirective(dir *protocol.ReceiverDirective, legacyAllowed []
 				"mode", nextMode,
 				"schedule", nextSched,
 				"disk_policy", nextDiskPol,
+				"disk_projects", len(nextDiskProjects),
 				"disabled_disks", len(nextDisabled),
 				"effective_projects", nextActive,
 			)
@@ -3315,6 +3386,10 @@ func (a *Agent) sendHeartbeat(ctx context.Context) {
 	for _, root := range roots {
 		enabledByRoot[root] = !a.isDiskRootDisabledLocked(root)
 	}
+	diskOwners := make(map[string]string, len(a.dirDiskProjects))
+	for k, v := range a.dirDiskProjects {
+		diskOwners[k] = v
+	}
 	a.dirMu.RUnlock()
 
 	diskPol := a.effectiveDiskPolicy()
@@ -3324,6 +3399,7 @@ func (a *Agent) sendHeartbeat(ctx context.Context) {
 	maxPct := a.effectiveMaxDiskUsagePct()
 	for _, root := range roots {
 		enabled := enabledByRoot[root]
+		ownerProj := diskOwners[filepath.Clean(root)]
 		probe := a.diskHealth.ProbeRoot(root, enabled, maxPct, a.cfg.MinFreeDiskBytes, 0)
 		if probe.Detached || probe.UnplugLatched {
 			a.evictReadyDirsForRoot(root)
@@ -3344,6 +3420,9 @@ func (a *Agent) sendHeartbeat(ctx context.Context) {
 			} else {
 				reason = fmt.Sprintf("已写满水位（在途 %d 收尾中）", probe.InFlight)
 			}
+		case ownerProj != "":
+			role = "active"
+			reason = fmt.Sprintf("项目独占 (%s)", ownerProj)
 		default:
 			if diskPol == protocol.DiskPolicyRollingWindow {
 				activeWinUsed++

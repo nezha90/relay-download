@@ -114,8 +114,9 @@ type ReceiverDirective struct {
 	DiskPolicy         string   `json:"disk_policy,omitempty"`          // "rolling_window" | "round_robin" | "most_free" | "first" | legacy "affinity_hash"
 	DiskAffinity       *bool    `json:"disk_affinity,omitempty"`        // default true: keep paired media+metadata on the same disk across ALL disk policies
 	ActiveDiskWindow   int      `json:"active_disk_window,omitempty"`   // >0 concurrent active disk window size for rolling_window policy (default 10)
-	StorageDirs        []string `json:"storage_dirs,omitempty"`         // optional Center-managed data disk pool roots (overrides local storage_dirs when non-empty)
-	DisabledDisks      []string `json:"disabled_disks,omitempty"`       // storage root dirs disabled via console or auto-locked on unplug
+	StorageDirs        []string          `json:"storage_dirs,omitempty"`         // optional Center-managed data disk pool roots (overrides local storage_dirs when non-empty)
+	DiskProjects       map[string]string `json:"disk_projects,omitempty"`        // optional exclusive disk ownership: storage_dir -> project_id (highest priority)
+	DisabledDisks      []string          `json:"disabled_disks,omitempty"`       // storage root dirs disabled via console or auto-locked on unplug
 	DiskGen            int64    `json:"disk_gen,omitempty"`             // monotonic operator disk-config generation (clears prior unplug latch on re-enable)
 	MaxDiskUsagePct    float64  `json:"max_disk_usage_pct,omitempty"`   // customizable mandatory disk watermark ceiling [1..99], default 85
 	ConcurrencyMode    string   `json:"concurrency_mode,omitempty"`     // "auto" | "manual"
@@ -153,8 +154,9 @@ type NodeRecord struct {
 	DiskPolicy            string    `json:"disk_policy,omitempty"`
 	DiskAffinity          *bool     `json:"disk_affinity,omitempty"`
 	ActiveDiskWindow      int       `json:"active_disk_window,omitempty"`
-	StorageDirs           []string  `json:"storage_dirs,omitempty"`
-	DisabledDisks         []string  `json:"disabled_disks,omitempty"`
+	StorageDirs           []string          `json:"storage_dirs,omitempty"`
+	DiskProjects          map[string]string `json:"disk_projects,omitempty"`
+	DisabledDisks         []string          `json:"disabled_disks,omitempty"`
 	UnplugLockedDisks     []string  `json:"unplug_locked_disks,omitempty"`
 	DiskGen               int64     `json:"disk_gen,omitempty"`
 	MaxDiskUsagePct       float64   `json:"max_disk_usage_pct,omitempty"`
@@ -548,6 +550,7 @@ type LiveNodeView struct {
 	AdaptiveState         string                `json:"adaptive_state,omitempty"`
 	AdaptiveReason        string                `json:"adaptive_reason,omitempty"`
 	StorageDirs           []string              `json:"storage_dirs,omitempty"`
+	DiskProjects          map[string]string     `json:"disk_projects,omitempty"`
 	Disks                 []DiskStatus          `json:"disks,omitempty"`
 	HostDisks             []HostDisk            `json:"host_disks,omitempty"`
 	PublicAddr            string                `json:"public_addr,omitempty"`

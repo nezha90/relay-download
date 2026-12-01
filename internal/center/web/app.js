@@ -1924,7 +1924,7 @@ function renderNodeDiskAlertBadges(n) {
   return parts.join('');
 }
 
-function renderDiskMiniItem(d, disabledSet, lockedSet, watermarkPct) {
+function renderDiskMiniItem(d, disabledSet, lockedSet, watermarkPct, ownerProj = '') {
   const isLocked = !!(d.unplug_latched || lockedSet.has(d.path));
   const enabled = d.enabled !== false && !disabledSet.has(d.path) && !isLocked && !d.detached;
   const pct = Number(d.used_pct || 0);
@@ -1932,6 +1932,9 @@ function renderDiskMiniItem(d, disabledSet, lockedSet, watermarkPct) {
   let barCls = '';
   let stTag = '';
   let detailHtml = '';
+  const ownerBadge = ownerProj
+    ? `<span class="badge exclusive" title="项目独占此盘（最高优先级）：其他项目不可使用">🔒 独占: ${esc(getProjectMeta(ownerProj).name)}</span>`
+    : '';
 
   if (d.detached) {
     itemCls = ' detached';
@@ -1984,7 +1987,7 @@ function renderDiskMiniItem(d, disabledSet, lockedSet, watermarkPct) {
     <div class="disk-mini-item${itemCls}">
       <div class="disk-mini-head">
         <span class="mono" title="${esc(d.path)}">${esc(d.path)}</span>
-        ${stTag}
+        <span style="display:inline-flex;gap:4px;flex-wrap:wrap;justify-content:flex-end">${ownerBadge}${stTag}</span>
       </div>
       ${detailHtml}
     </div>
@@ -2076,6 +2079,10 @@ function renderReceiverDisks(n) {
     ? '<span class="badge accent">同源亲和</span>'
     : '<span class="badge standby">无亲和</span>';
   const wmBadge = `<span class="badge">水位 ≤${wm}%</span>`;
+  const exclCnt = Object.values(n.disk_projects || {}).filter(Boolean).length;
+  const exclBadge = exclCnt > 0
+    ? `<span class="badge exclusive" title="已配置项目独占磁盘（最高优先级）">🔒 项目独占 ${exclCnt} 盘</span>`
+    : '';
 
   if (n.awaiting_disk) {
     const foundCnt = (n.host_disks || []).length;
@@ -2111,7 +2118,7 @@ function renderReceiverDisks(n) {
 
   return `
     <div class="disk-overview-card">
-      <div class="disk-overview-badges">${polBadge}${affBadge}${wmBadge}</div>
+      <div class="disk-overview-badges">${polBadge}${affBadge}${wmBadge}${exclBadge}</div>
       <div class="disk-overview-cap">
         <div class="bar-wrap"><div class="bar-fill ${barCls}" style="width:${Math.min(100, s.usedPct).toFixed(1)}%"></div></div>
         <div class="muted">剩 ${fmtBytes(s.freeBytes)} / 共 ${fmtBytes(s.totalBytes)} (${s.usedPct.toFixed(1)}% 已用)</div>
@@ -2822,8 +2829,41 @@ function matchConfiguredDirForHostDisk(hd, configuredList, allHostDisks) {
   return '';
 }
 
+function renderDiskOwnerControl(targetPath, ownerProj, node) {
+  if (!node || node.role !== 'agent_b') return '';
+  const opts = [];
+  const seen = new Set();
+  for (const ps of cachedProjects) {
+    const p = ps && ps.project;
+    if (!p || !p.id || seen.has(p.id)) continue;
+    seen.add(p.id);
+    opts.push({ id: p.id, label: formatProjectOption(p) });
+  }
+  for (const pid of (node.projects || [])) {
+    if (!pid || seen.has(pid)) continue;
+    seen.add(pid);
+    opts.push({ id: pid, label: pid });
+  }
+  if (ownerProj && !seen.has(ownerProj)) {
+    seen.add(ownerProj);
+    opts.push({ id: ownerProj, label: ownerProj });
+  }
+  const optionsHtml = [
+    `<option value=""${ownerProj ? '' : ' selected'}>公共盘池（共享）</option>`,
+    ...opts.map(o => `<option value="${esc(o.id)}"${ownerProj === o.id ? ' selected' : ''}>🔒 独占 · ${esc(o.label)}</option>`),
+  ].join('');
+  return `
+    <div class="disk-owner-row">
+      <span class="disk-owner-label">磁盘归属（最高优先级）：</span>
+      <select class="disk-owner-select" data-dir="${esc(targetPath)}" aria-label="项目独占磁盘">${optionsHtml}</select>
+    </div>
+  `;
+}
+
 function renderHostDiskPicker(wrap, node, watermarkPct) {
   if (!wrap) return;
+  const isReceiver = !!(node && node.role === 'agent_b');
+  const diskProjects = (node && node.disk_projects) || {};
   const disabledSet = new Set(node.disabled_disks || []);
   const lockedSet = new Set(node.unplug_locked_disks || []);
   const diskByPath = new Map((node.disks || []).map(d => [d.path, d]));
@@ -2842,6 +2882,7 @@ function renderHostDiskPicker(wrap, node, watermarkPct) {
       const isLocked = !!(lockedSet.has(targetPath) || (dStat && dStat.unplug_latched));
       const isDisabled = disabledSet.has(targetPath) || isLocked;
       const checked = isConfigured && !isDisabled;
+      const ownerProj = isReceiver ? String(diskProjects[targetPath] || '').trim() : '';
 
       const pct = Number(hd.used_pct || 0);
       const overWM = pct >= watermarkPct;
@@ -2887,6 +2928,14 @@ function renderHostDiskPicker(wrap, node, watermarkPct) {
         }
         subText = '未启用 · 勾选并保存即可自动建目录加入并发池';
       }
+      if (ownerProj && !isLocked) {
+        rowCls += ' is-exclusive';
+      }
+
+      const ownerBadge = isReceiver
+        ? `<span class="badge exclusive${ownerProj ? '' : ' hidden'}" data-disk-owner-badge="1">${ownerProj ? `🔒 独占: ${esc(getProjectMeta(ownerProj).name)}` : ''}</span>`
+        : '';
+      const ownerCtrl = renderDiskOwnerControl(targetPath, ownerProj, node);
 
       const removeBtn = (isConfigured && isDisabled)
         ? `<button type="button" class="btn sm ghost" data-toggle-remove-disk="1">移出磁盘池</button>`
@@ -2901,22 +2950,25 @@ function renderHostDiskPicker(wrap, node, watermarkPct) {
         else diskStateTag = 'active';
       }
 
-      const searchHaystack = `${hd.mount_point} ${hd.device} ${hd.fs_type} ${targetPath}`.toLowerCase();
+      const ownerMetaName = ownerProj ? getProjectMeta(ownerProj).name : '';
+      const searchHaystack = `${hd.mount_point} ${hd.device} ${hd.fs_type} ${targetPath} ${ownerProj} ${ownerMetaName}`.toLowerCase();
       return `
         <div class="disk-toggle-row${rowCls}" data-disk-row="1" data-disk-state="${diskStateTag}" data-used-pct="${pct.toFixed(2)}" data-search="${esc(searchHaystack)}">
-          <label class="disk-toggle-left" style="cursor:pointer;flex:1">
-            <input type="checkbox" class="edit-disk-chk" data-source="host" data-is-system="${hd.is_system ? '1' : '0'}" data-writable="${hd.writable === false ? '0' : '1'}" data-configured="${isConfigured ? '1' : '0'}" data-dir="${esc(targetPath)}" value="${esc(targetPath)}" ${checked ? 'checked' : ''} />
-            <div>
+          <div class="disk-toggle-left" style="flex:1;align-items:flex-start">
+            <input type="checkbox" class="edit-disk-chk" style="margin-top:4px" data-source="host" data-is-system="${hd.is_system ? '1' : '0'}" data-writable="${hd.writable === false ? '0' : '1'}" data-configured="${isConfigured ? '1' : '0'}" data-dir="${esc(targetPath)}" value="${esc(targetPath)}" ${checked ? 'checked' : ''} />
+            <div style="flex:1;min-width:0">
               <div style="display:flex;align-items:center;gap:6px;flex-wrap:wrap">
                 <strong class="mono">${esc(hd.mount_point)}</strong>
                 <span class="muted mono">${esc(hd.device)} · ${esc(hd.fs_type)}</span>
                 ${kindBadge}
+                ${ownerBadge}
                 ${stateBadge}
                 <span class="badge offline${overWM ? '' : ' hidden'}" data-wm-over="1">接近/超水位</span>
               </div>
               <div class="muted disk-toggle-sub" style="margin-top:3px">目录: <span class="mono">${esc(targetPath)}</span> · ${esc(subText)}${hd.writable === false ? ' · 不可写' : ''}</div>
+              ${ownerCtrl}
             </div>
-          </label>
+          </div>
           <div class="disk-toggle-right">
             <div class="bar-wrap" style="width:150px"><div class="bar-fill ${barCls}" style="width:${Math.min(100, pct).toFixed(1)}%"></div></div>
             <div class="muted">剩余 ${fmtBytes(hd.free_bytes)} / ${fmtBytes(hd.total_bytes)} (${pct.toFixed(1)}%)</div>
@@ -2967,17 +3019,23 @@ function renderHostDiskPicker(wrap, node, watermarkPct) {
   wrap.innerHTML = disks.map(d => {
     const isLocked = !!(d.unplug_latched || lockedSet.has(d.path));
     const enabled = !disabledSet.has(d.path) && !isLocked && !d.detached;
+    const ownerProj = isReceiver ? String(diskProjects[d.path] || '').trim() : '';
+    const ownerBadge = isReceiver
+      ? `<span class="badge exclusive${ownerProj ? '' : ' hidden'}" data-disk-owner-badge="1">${ownerProj ? `🔒 独占: ${esc(getProjectMeta(ownerProj).name)}` : ''}</span>`
+      : '';
+    const ownerCtrl = d.detached ? '' : renderDiskOwnerControl(d.path, ownerProj, node);
     const pct = Number(d.used_pct || 0);
     const barCls = !enabled ? '' : (d.low_space || pct >= watermarkPct ? 'red' : 'green');
     return `
-      <div class="disk-toggle-row${d.detached ? ' is-detached' : (isLocked ? ' is-reinsert' : '')}" data-disk-row="1">
-        <label class="disk-toggle-left" style="cursor:pointer;flex:1">
-          <input type="checkbox" class="edit-disk-chk" data-source="legacy" data-configured="1" data-dir="${esc(d.path)}" value="${esc(d.path)}" ${enabled ? 'checked' : ''} ${d.detached ? 'disabled' : ''} />
-          <div>
-            <div class="mono"><strong>${esc(d.path)}</strong> ${d.detached ? '<span class="badge detached">⚠ 已拔出</span>' : (isLocked ? '<span class="badge reinsert">🔌 重插待确认</span>' : '')}</div>
+      <div class="disk-toggle-row${d.detached ? ' is-detached' : (isLocked ? ' is-reinsert' : (ownerProj ? ' is-exclusive' : ''))}" data-disk-row="1">
+        <div class="disk-toggle-left" style="flex:1;align-items:flex-start">
+          <input type="checkbox" class="edit-disk-chk" style="margin-top:4px" data-source="legacy" data-configured="1" data-dir="${esc(d.path)}" value="${esc(d.path)}" ${enabled ? 'checked' : ''} ${d.detached ? 'disabled' : ''} />
+          <div style="flex:1;min-width:0">
+            <div class="mono" style="display:flex;align-items:center;gap:6px;flex-wrap:wrap"><strong>${esc(d.path)}</strong> ${ownerBadge} ${d.detached ? '<span class="badge detached">⚠ 已拔出</span>' : (isLocked ? '<span class="badge reinsert">🔌 重插待确认</span>' : '')}</div>
             <div class="muted disk-toggle-sub">${esc(d.status_reason || (enabled ? '启用中 · 允许写入' : '已停用 · 不再写入新文件'))}${d.low_space ? ' · 触达安全水位' : ''}</div>
+            ${ownerCtrl}
           </div>
-        </label>
+        </div>
         <div class="disk-toggle-right">
           <div class="bar-wrap" style="width:150px"><div class="bar-fill ${barCls}" style="width:${Math.min(100, pct).toFixed(1)}%"></div></div>
           <div class="muted">剩余 ${fmtBytes(d.free_bytes)} / ${fmtBytes(d.total_bytes)} (${pct.toFixed(1)}%)</div>
@@ -2993,6 +3051,7 @@ function collectDiskSelectionFromPicker(listEl, node) {
   const isLegacyOnly = chks.every(el => el.dataset.source === 'legacy');
   const storageDirs = [];
   const disabledDisks = [];
+  const diskProjects = {};
   let enabledCount = 0;
 
   for (const el of chks) {
@@ -3002,14 +3061,18 @@ function collectDiskSelectionFromPicker(listEl, node) {
     }
     const dir = el.value;
     const wasConfigured = el.dataset.configured === '1';
+    const ownerSel = row && row.querySelector('select.disk-owner-select');
+    const ownerProj = ownerSel ? String(ownerSel.value || '').trim() : '';
     if (el.checked) {
       storageDirs.push(dir);
       enabledCount++;
+      if (ownerProj) diskProjects[dir] = ownerProj;
     } else if (wasConfigured) {
       // Preserve configured disks in storage_dirs while marking disabled so operator sees live
       // in-flight drain ("可安全拔盘") or detached status until explicitly removed from pool.
       storageDirs.push(dir);
       disabledDisks.push(dir);
+      if (ownerProj) diskProjects[dir] = ownerProj;
     }
   }
   return {
@@ -3017,6 +3080,7 @@ function collectDiskSelectionFromPicker(listEl, node) {
     isLegacyOnly,
     storageDirs,
     disabledDisks,
+    diskProjects,
     enabledCount,
     awaiting: !!(node && node.awaiting_disk),
   };
@@ -3071,6 +3135,7 @@ async function refreshNodeDisksInModal(nodeId, role, btnEl) {
     node.disk_gen = fresh.disk_gen || 0;
     if (fresh.max_disk_usage_pct) node.max_disk_usage_pct = fresh.max_disk_usage_pct;
     node.storage_dirs = fresh.storage_dirs || [];
+    node.disk_projects = fresh.disk_projects || {};
     node.disabled_disks = fresh.disabled_disks || [];
     node.unplug_locked_disks = fresh.unplug_locked_disks || [];
     node.disks = fresh.disks || [];
@@ -3132,9 +3197,12 @@ function renderNodeDisksViewModal(node) {
   document.getElementById('node-disks-view-sub').textContent = `节点 ${node.id} · ${node.online ? '在线' : '离线'} · 共 ${c.total} 块已配置盘`;
 
   const sumEl = document.getElementById('node-disks-view-summary');
+  const diskProjects = (node && node.disk_projects) || {};
+  const exclCnt = Object.values(diskProjects).filter(Boolean).length;
   const polHtml = isB
     ? `<span class="badge">${esc(diskPolicyLabel(node.disk_policy, node.active_disk_window))}</span>
-       ${nodeDiskAffinityEnabled(node) ? '<span class="badge accent">同源亲和</span>' : '<span class="badge standby">无亲和</span>'}`
+       ${nodeDiskAffinityEnabled(node) ? '<span class="badge accent">同源亲和</span>' : '<span class="badge standby">无亲和</span>'}
+       ${exclCnt > 0 ? `<span class="badge exclusive">🔒 项目独占 ${exclCnt} 盘</span>` : ''}`
     : '';
   sumEl.innerHTML = `
     <div style="display:flex;gap:6px;flex-wrap:wrap;align-items:center">
@@ -3166,7 +3234,9 @@ function renderNodeDisksViewModal(node) {
     else if (activeViewDisksState === 'alert') stateOk = st === 'detached' || st === 'locked';
     if (!stateOk) return false;
     if (!q) return true;
-    const hay = `${d.path || ''} ${d.status_reason || ''}`.toLowerCase();
+    const ownerProj = String(diskProjects[d.path] || '');
+    const ownerName = ownerProj ? getProjectMeta(ownerProj).name : '';
+    const hay = `${d.path || ''} ${d.status_reason || ''} ${ownerProj} ${ownerName}`.toLowerCase();
     return hay.includes(q);
   });
 
@@ -3177,7 +3247,7 @@ function renderNodeDisksViewModal(node) {
     grid.innerHTML = `<div class="empty" style="grid-column:1/-1;padding:24px">${disks.length ? '当前筛选条件下没有匹配的磁盘' : '该节点尚未激活或上报磁盘状态，请点右上角「勾选 / 管理数据盘」'}</div>`;
     return;
   }
-  grid.innerHTML = filtered.map(d => renderDiskMiniItem(d, s.disabledSet, s.lockedSet, wm)).join('');
+  grid.innerHTML = filtered.map(d => renderDiskMiniItem(d, s.disabledSet, s.lockedSet, wm, String(diskProjects[d.path] || ''))).join('');
 }
 
 async function openNodeDisksViewModal(nodeId) {
@@ -3203,6 +3273,7 @@ async function openNodeDisksViewModal(nodeId) {
       if (fresh.active_disk_window) node.active_disk_window = fresh.active_disk_window;
       node.disks = fresh.disks || [];
       node.host_disks = fresh.host_disks || [];
+      node.disk_projects = fresh.disk_projects || {};
       node.disabled_disks = fresh.disabled_disks || [];
       node.unplug_locked_disks = fresh.unplug_locked_disks || [];
       if (activeViewDisksNodeId === nodeId) renderNodeDisksViewModal(node);
@@ -3738,6 +3809,30 @@ function setupEvents() {
     const el = document.getElementById(listId);
     if (!el) return;
     el.addEventListener('change', (e) => {
+      const ownerSel = e.target.closest('select.disk-owner-select');
+      if (ownerSel) {
+        const row = ownerSel.closest('.disk-toggle-row');
+        const owner = String(ownerSel.value || '').trim();
+        const badge = row && row.querySelector('[data-disk-owner-badge]');
+        if (badge) {
+          badge.textContent = owner ? `🔒 独占: ${getProjectMeta(owner).name}` : '';
+          badge.classList.toggle('hidden', !owner);
+        }
+        if (row) {
+          row.classList.toggle('is-exclusive', !!owner);
+          const chk = row.querySelector('input.edit-disk-chk');
+          if (owner && chk && !chk.disabled && !chk.checked) {
+            chk.checked = true;
+            const sub = row.querySelector('.disk-toggle-sub');
+            const dir = chk.dataset.dir || chk.value || '';
+            if (sub) {
+              sub.innerHTML = `目录: <span class="mono">${esc(dir)}</span> · 已勾选启用 · 保存后立即生效（项目独占）`;
+            }
+            updateDiskPickerCounter(el);
+          }
+        }
+        return;
+      }
       const chk = e.target.closest('input.edit-disk-chk');
       if (!chk) return;
       const row = chk.closest('.disk-toggle-row');
@@ -4040,6 +4135,7 @@ function setupEvents() {
       if (!sel.isLegacyOnly) {
         body.storage_dirs = sel.storageDirs;
       }
+      body.disk_projects = sel.diskProjects || {};
       body.disabled_disks = sel.disabledDisks;
     }
 

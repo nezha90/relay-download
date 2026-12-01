@@ -213,6 +213,7 @@ CREATE TABLE IF NOT EXISTS accounts (
 		`ALTER TABLE nodes ADD COLUMN owner_account_id TEXT NOT NULL DEFAULT ''`,
 		`ALTER TABLE nodes ADD COLUMN max_disk_usage_pct REAL NOT NULL DEFAULT 85`,
 		`ALTER TABLE nodes ADD COLUMN disk_affinity INTEGER NOT NULL DEFAULT 1`,
+		`ALTER TABLE nodes ADD COLUMN disk_projects_json TEXT NOT NULL DEFAULT '{}'`,
 	}
 	for _, stmt := range migrations {
 		if _, err := db.Exec(stmt); err != nil && !strings.Contains(strings.ToLower(err.Error()), "duplicate column name") {
@@ -506,6 +507,10 @@ func (s *Store) UpsertNode(ctx context.Context, n protocol.NodeRecord, rawToken 
 	if n.StorageDirs == nil {
 		storageDirsJSON = []byte("[]")
 	}
+	diskProjectsJSON, _ := json.Marshal(n.DiskProjects)
+	if len(n.DiskProjects) == 0 {
+		diskProjectsJSON = []byte("{}")
+	}
 	disDisksJSON, _ := json.Marshal(n.DisabledDisks)
 	if n.DisabledDisks == nil {
 		disDisksJSON = []byte("[]")
@@ -524,8 +529,8 @@ func (s *Store) UpsertNode(ctx context.Context, n protocol.NodeRecord, rawToken 
 	}
 	tokHash := auth.HashToken(rawToken)
 	_, err := s.db.ExecContext(ctx, `
-INSERT INTO nodes (id, name, role, owner_account_id, projects_json, project_schedule, disk_policy, disk_affinity, active_disk_window, storage_dirs_json, disabled_disks_json, unplug_locked_disks_json, disk_gen, max_disk_usage_pct, concurrency_mode, max_concurrent_override, rate_limit_mbps, paused, public_addr, token_hash, created_at)
-VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+INSERT INTO nodes (id, name, role, owner_account_id, projects_json, project_schedule, disk_policy, disk_affinity, active_disk_window, storage_dirs_json, disk_projects_json, disabled_disks_json, unplug_locked_disks_json, disk_gen, max_disk_usage_pct, concurrency_mode, max_concurrent_override, rate_limit_mbps, paused, public_addr, token_hash, created_at)
+VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
 ON CONFLICT(id) DO UPDATE SET
 	name=excluded.name,
 	role=excluded.role,
@@ -536,6 +541,7 @@ ON CONFLICT(id) DO UPDATE SET
 	disk_affinity=excluded.disk_affinity,
 	active_disk_window=excluded.active_disk_window,
 	storage_dirs_json=excluded.storage_dirs_json,
+	disk_projects_json=excluded.disk_projects_json,
 	disabled_disks_json=excluded.disabled_disks_json,
 	unplug_locked_disks_json=excluded.unplug_locked_disks_json,
 	disk_gen=excluded.disk_gen,
@@ -546,7 +552,7 @@ ON CONFLICT(id) DO UPDATE SET
 	paused=excluded.paused,
 	public_addr=excluded.public_addr,
 	token_hash=CASE WHEN ? != '' THEN excluded.token_hash ELSE nodes.token_hash END
-`, n.ID, n.Name, n.Role, strings.TrimSpace(n.OwnerAccountID), string(projJSON), n.ProjectSchedule, n.DiskPolicy, diskAffInt, n.ActiveDiskWindow, string(storageDirsJSON), string(disDisksJSON), string(unplugLockedJSON), n.DiskGen, n.MaxDiskUsagePct, n.ConcurrencyMode, n.MaxConcurrentOverride, n.RateLimitMBps, pausedInt, n.PublicAddr, tokHash, n.CreatedAt, rawToken)
+`, n.ID, n.Name, n.Role, strings.TrimSpace(n.OwnerAccountID), string(projJSON), n.ProjectSchedule, n.DiskPolicy, diskAffInt, n.ActiveDiskWindow, string(storageDirsJSON), string(diskProjectsJSON), string(disDisksJSON), string(unplugLockedJSON), n.DiskGen, n.MaxDiskUsagePct, n.ConcurrencyMode, n.MaxConcurrentOverride, n.RateLimitMBps, pausedInt, n.PublicAddr, tokHash, n.CreatedAt, rawToken)
 	return err
 }
 
@@ -623,12 +629,12 @@ WHERE id = ? AND disk_gen = ?
 
 func (s *Store) AuthenticateNode(ctx context.Context, id, rawToken, expectedRole string) (*StoredNode, error) {
 	var sn StoredNode
-	var projJSON, storageDirsJSON, disDisksJSON, unplugLockedJSON string
+	var projJSON, storageDirsJSON, diskProjectsJSON, disDisksJSON, unplugLockedJSON string
 	var pausedInt, diskAffInt int
 	err := s.db.QueryRowContext(ctx, `
-SELECT id, name, role, owner_account_id, projects_json, project_schedule, disk_policy, disk_affinity, active_disk_window, storage_dirs_json, disabled_disks_json, unplug_locked_disks_json, disk_gen, max_disk_usage_pct, concurrency_mode, max_concurrent_override, rate_limit_mbps, paused, public_addr, token_hash, created_at
+SELECT id, name, role, owner_account_id, projects_json, project_schedule, disk_policy, disk_affinity, active_disk_window, storage_dirs_json, disk_projects_json, disabled_disks_json, unplug_locked_disks_json, disk_gen, max_disk_usage_pct, concurrency_mode, max_concurrent_override, rate_limit_mbps, paused, public_addr, token_hash, created_at
 FROM nodes WHERE id = ?
-`, id).Scan(&sn.ID, &sn.Name, &sn.Role, &sn.OwnerAccountID, &projJSON, &sn.ProjectSchedule, &sn.DiskPolicy, &diskAffInt, &sn.ActiveDiskWindow, &storageDirsJSON, &disDisksJSON, &unplugLockedJSON, &sn.DiskGen, &sn.MaxDiskUsagePct, &sn.ConcurrencyMode, &sn.MaxConcurrentOverride, &sn.RateLimitMBps, &pausedInt, &sn.PublicAddr, &sn.TokenHash, &sn.CreatedAt)
+`, id).Scan(&sn.ID, &sn.Name, &sn.Role, &sn.OwnerAccountID, &projJSON, &sn.ProjectSchedule, &sn.DiskPolicy, &diskAffInt, &sn.ActiveDiskWindow, &storageDirsJSON, &diskProjectsJSON, &disDisksJSON, &unplugLockedJSON, &sn.DiskGen, &sn.MaxDiskUsagePct, &sn.ConcurrencyMode, &sn.MaxConcurrentOverride, &sn.RateLimitMBps, &pausedInt, &sn.PublicAddr, &sn.TokenHash, &sn.CreatedAt)
 	if errors.Is(err, sql.ErrNoRows) {
 		return nil, ErrNotFound
 	}
@@ -646,6 +652,10 @@ FROM nodes WHERE id = ?
 	}
 	_ = json.Unmarshal([]byte(projJSON), &sn.Projects)
 	_ = json.Unmarshal([]byte(storageDirsJSON), &sn.StorageDirs)
+	_ = json.Unmarshal([]byte(diskProjectsJSON), &sn.DiskProjects)
+	if len(sn.DiskProjects) == 0 {
+		sn.DiskProjects = nil
+	}
 	_ = json.Unmarshal([]byte(disDisksJSON), &sn.DisabledDisks)
 	_ = json.Unmarshal([]byte(unplugLockedJSON), &sn.UnplugLockedDisks)
 	if sn.ProjectSchedule == "" {
@@ -666,7 +676,7 @@ FROM nodes WHERE id = ?
 
 func (s *Store) ListNodes(ctx context.Context) ([]protocol.NodeRecord, error) {
 	rows, err := s.db.QueryContext(ctx, `
-SELECT id, name, role, owner_account_id, projects_json, project_schedule, disk_policy, disk_affinity, active_disk_window, storage_dirs_json, disabled_disks_json, unplug_locked_disks_json, disk_gen, max_disk_usage_pct, concurrency_mode, max_concurrent_override, rate_limit_mbps, paused, public_addr, created_at
+SELECT id, name, role, owner_account_id, projects_json, project_schedule, disk_policy, disk_affinity, active_disk_window, storage_dirs_json, disk_projects_json, disabled_disks_json, unplug_locked_disks_json, disk_gen, max_disk_usage_pct, concurrency_mode, max_concurrent_override, rate_limit_mbps, paused, public_addr, created_at
 FROM nodes ORDER BY role ASC, created_at ASC
 `)
 	if err != nil {
@@ -676,9 +686,9 @@ FROM nodes ORDER BY role ASC, created_at ASC
 	list := make([]protocol.NodeRecord, 0)
 	for rows.Next() {
 		var n protocol.NodeRecord
-		var projJSON, storageDirsJSON, disDisksJSON, unplugLockedJSON string
+		var projJSON, storageDirsJSON, diskProjectsJSON, disDisksJSON, unplugLockedJSON string
 		var pausedInt, diskAffInt int
-		if err := rows.Scan(&n.ID, &n.Name, &n.Role, &n.OwnerAccountID, &projJSON, &n.ProjectSchedule, &n.DiskPolicy, &diskAffInt, &n.ActiveDiskWindow, &storageDirsJSON, &disDisksJSON, &unplugLockedJSON, &n.DiskGen, &n.MaxDiskUsagePct, &n.ConcurrencyMode, &n.MaxConcurrentOverride, &n.RateLimitMBps, &pausedInt, &n.PublicAddr, &n.CreatedAt); err != nil {
+		if err := rows.Scan(&n.ID, &n.Name, &n.Role, &n.OwnerAccountID, &projJSON, &n.ProjectSchedule, &n.DiskPolicy, &diskAffInt, &n.ActiveDiskWindow, &storageDirsJSON, &diskProjectsJSON, &disDisksJSON, &unplugLockedJSON, &n.DiskGen, &n.MaxDiskUsagePct, &n.ConcurrencyMode, &n.MaxConcurrentOverride, &n.RateLimitMBps, &pausedInt, &n.PublicAddr, &n.CreatedAt); err != nil {
 			return nil, err
 		}
 		n.Paused = pausedInt != 0
@@ -686,6 +696,10 @@ FROM nodes ORDER BY role ASC, created_at ASC
 		n.DiskAffinity = &aff
 		_ = json.Unmarshal([]byte(projJSON), &n.Projects)
 		_ = json.Unmarshal([]byte(storageDirsJSON), &n.StorageDirs)
+		_ = json.Unmarshal([]byte(diskProjectsJSON), &n.DiskProjects)
+		if len(n.DiskProjects) == 0 {
+			n.DiskProjects = nil
+		}
 		_ = json.Unmarshal([]byte(disDisksJSON), &n.DisabledDisks)
 		_ = json.Unmarshal([]byte(unplugLockedJSON), &n.UnplugLockedDisks)
 		if n.ProjectSchedule == "" {
@@ -708,12 +722,12 @@ FROM nodes ORDER BY role ASC, created_at ASC
 
 func (s *Store) GetNode(ctx context.Context, id string) (*protocol.NodeRecord, error) {
 	var n protocol.NodeRecord
-	var projJSON, storageDirsJSON, disDisksJSON, unplugLockedJSON string
+	var projJSON, storageDirsJSON, diskProjectsJSON, disDisksJSON, unplugLockedJSON string
 	var pausedInt, diskAffInt int
 	err := s.db.QueryRowContext(ctx, `
-SELECT id, name, role, owner_account_id, projects_json, project_schedule, disk_policy, disk_affinity, active_disk_window, storage_dirs_json, disabled_disks_json, unplug_locked_disks_json, disk_gen, max_disk_usage_pct, concurrency_mode, max_concurrent_override, rate_limit_mbps, paused, public_addr, created_at
+SELECT id, name, role, owner_account_id, projects_json, project_schedule, disk_policy, disk_affinity, active_disk_window, storage_dirs_json, disk_projects_json, disabled_disks_json, unplug_locked_disks_json, disk_gen, max_disk_usage_pct, concurrency_mode, max_concurrent_override, rate_limit_mbps, paused, public_addr, created_at
 FROM nodes WHERE id = ?
-`, id).Scan(&n.ID, &n.Name, &n.Role, &n.OwnerAccountID, &projJSON, &n.ProjectSchedule, &n.DiskPolicy, &diskAffInt, &n.ActiveDiskWindow, &storageDirsJSON, &disDisksJSON, &unplugLockedJSON, &n.DiskGen, &n.MaxDiskUsagePct, &n.ConcurrencyMode, &n.MaxConcurrentOverride, &n.RateLimitMBps, &pausedInt, &n.PublicAddr, &n.CreatedAt)
+`, id).Scan(&n.ID, &n.Name, &n.Role, &n.OwnerAccountID, &projJSON, &n.ProjectSchedule, &n.DiskPolicy, &diskAffInt, &n.ActiveDiskWindow, &storageDirsJSON, &diskProjectsJSON, &disDisksJSON, &unplugLockedJSON, &n.DiskGen, &n.MaxDiskUsagePct, &n.ConcurrencyMode, &n.MaxConcurrentOverride, &n.RateLimitMBps, &pausedInt, &n.PublicAddr, &n.CreatedAt)
 	if errors.Is(err, sql.ErrNoRows) {
 		return nil, ErrNotFound
 	}
@@ -725,6 +739,10 @@ FROM nodes WHERE id = ?
 	n.DiskAffinity = &aff
 	_ = json.Unmarshal([]byte(projJSON), &n.Projects)
 	_ = json.Unmarshal([]byte(storageDirsJSON), &n.StorageDirs)
+	_ = json.Unmarshal([]byte(diskProjectsJSON), &n.DiskProjects)
+	if len(n.DiskProjects) == 0 {
+		n.DiskProjects = nil
+	}
 	_ = json.Unmarshal([]byte(disDisksJSON), &n.DisabledDisks)
 	_ = json.Unmarshal([]byte(unplugLockedJSON), &n.UnplugLockedDisks)
 	if n.ProjectSchedule == "" {

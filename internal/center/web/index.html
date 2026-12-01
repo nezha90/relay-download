@@ -789,7 +789,7 @@
           </label>
           <div id="edit-disks-section">
             <div class="muted" style="margin-bottom:6px">勾选即可自动创建统一目录 <code>&lt;挂载点&gt;/relay-delivery</code>
-              并开启多盘并发落盘；<strong>准备拔盘</strong>时先关闭开关等在途写入归零再卸载，<strong>直接拔盘</strong>也会自动锁定防穿透写进系统盘（重插后需人工勾选确认启用）。</div>
+              并开启多盘并发落盘；每块盘可单独设置<strong>「项目独占」</strong>（最高优先级：开启后该盘仅供指定项目写入，其他项目不可使用）；<strong>准备拔盘</strong>时先关闭开关等在途写入归零再卸载，<strong>直接拔盘</strong>也会自动锁定防穿透写进系统盘（重插后需人工勾选确认启用）。</div>
             <div class="disk-picker-toolbar">
               <input type="text" id="edit-b-disk-search" class="disk-search-input" data-disk-filter="edit-disks-list"
                 placeholder="搜索挂载点/设备名（如 /mnt/disk）..." autocomplete="off" />
