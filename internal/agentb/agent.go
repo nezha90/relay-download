@@ -72,6 +72,7 @@ type Agent struct {
 
 	peerMu         sync.Mutex
 	peerCooldown   map[string]time.Time
+	peerThrottle   map[string]time.Time
 	ackPeerBackoff map[string]ackBackoffState
 
 	dirMu           sync.RWMutex
@@ -253,16 +254,16 @@ func New(cfg *Config, logger *slog.Logger) (*Agent, error) {
 		if cfg.StreamConns > poolSize {
 			poolSize = cfg.StreamConns
 		}
-		if poolSize < 64 {
-			poolSize = 64
+		if poolSize < 256 {
+			poolSize = 256
 		}
 		shards := 1
 		if cfg.StreamConnMaxAgeSec > 0 {
 			shards = 8
 		}
 		perShardPool := (poolSize + shards - 1) / shards
-		if perShardPool < 16 {
-			perShardPool = 16
+		if perShardPool < 32 {
+			perShardPool = 32
 		}
 		idleTimeout := 90 * time.Second
 		if cfg.StreamConnMaxAgeSec > 0 {
@@ -274,6 +275,7 @@ func New(cfg *Config, logger *slog.Logger) (*Agent, error) {
 		makeStreamCli = func() *http.Client {
 			h1TLS := clientTLS.Clone()
 			h1TLS.NextProtos = []string{"http/1.1"}
+			h1TLS.ClientSessionCache = tls.NewLRUClientSessionCache(256)
 			return &http.Client{
 				Transport: &http.Transport{
 					DialContext:           fastDialer.DialContext,
@@ -325,6 +327,7 @@ func New(cfg *Config, logger *slog.Logger) (*Agent, error) {
 		hbWakeCh:        make(chan struct{}, 1),
 		discCache:       make(map[string]cachedDiscover),
 		peerCooldown:    make(map[string]time.Time),
+		peerThrottle:    make(map[string]time.Time),
 		ackPeerBackoff:  make(map[string]ackBackoffState),
 		projectSchedule:  cfg.ProjectSchedule,
 		diskPolicy:       cfg.DiskPolicy,
@@ -1802,6 +1805,62 @@ func (a *Agent) isPeerDead(nodeID string) bool {
 	return ok
 }
 
+func (a *Agent) markPeerThrottled(nodeID string, dur time.Duration) {
+	if nodeID == "" {
+		return
+	}
+	a.peerMu.Lock()
+	if a.peerThrottle == nil {
+		a.peerThrottle = make(map[string]time.Time)
+	}
+	until := time.Now().Add(dur)
+	if prev, ok := a.peerThrottle[nodeID]; !ok || until.After(prev) {
+		a.peerThrottle[nodeID] = until
+	}
+	a.peerMu.Unlock()
+}
+
+func (a *Agent) isPeerThrottled(nodeID string) bool {
+	if nodeID == "" {
+		return false
+	}
+	a.peerMu.Lock()
+	until, ok := a.peerThrottle[nodeID]
+	if ok && time.Now().After(until) {
+		delete(a.peerThrottle, nodeID)
+		ok = false
+	}
+	a.peerMu.Unlock()
+	return ok
+}
+
+// recordPeerBackpressure isolates HTTP 503 throttling to the overloaded dispatch peer so a single
+// low-cap or congested dispatch node cannot drag down global concurrency across healthy peers.
+// Global AIMD backpressure is triggered only when no other unthrottled candidate remains for projectID.
+func (a *Agent) recordPeerBackpressure(projectID, aNodeID string) {
+	a.markPeerThrottled(aNodeID, 3*time.Second)
+	hasHealthyOther := false
+	a.discMu.Lock()
+	ent, ok := a.discCache[projectID]
+	var cands []protocol.DiscoverCandidate
+	if ok && ent.resp != nil {
+		cands = ent.resp.Candidates
+	}
+	a.discMu.Unlock()
+	for _, c := range cands {
+		if c.ANodeID == "" || c.ANodeID == aNodeID {
+			continue
+		}
+		if !a.isPeerDead(c.ANodeID) && !a.isPeerThrottled(c.ANodeID) {
+			hasHealthyOther = true
+			break
+		}
+	}
+	if !hasHealthyOther && a.adaptive != nil {
+		a.adaptive.RecordBackpressure()
+	}
+}
+
 func (a *Agent) scanProject(ctx context.Context, projectID string) {
 	a.scanProjectWithLimit(ctx, projectID, 0)
 }
@@ -1828,8 +1887,13 @@ func (a *Agent) scanProjectWithLimit(ctx context.Context, projectID string, maxS
 	}
 
 	totalClaimed := 0
+	skippedThrottled := 0
 	for idx, cand := range disc.Candidates {
 		if a.isPeerDead(cand.ANodeID) {
+			continue
+		}
+		if a.isPeerThrottled(cand.ANodeID) {
+			skippedThrottled++
 			continue
 		}
 		for {
@@ -1995,7 +2059,7 @@ func (a *Agent) scanProjectWithLimit(ctx context.Context, projectID string, maxS
 			}
 		}
 	}
-	if totalClaimed == 0 {
+	if totalClaimed == 0 && skippedThrottled == 0 {
 		// All cached candidates were empty -> clear cache so next poll/wakeup sees fresh A nodes.
 		a.invalidateDiscover(projectID)
 	}
@@ -2819,7 +2883,7 @@ func (a *Agent) fetchRangeWithRetry(ctx context.Context, dl ActiveDownload, f *o
 			return status, errPeerDraining
 		}
 		if status == http.StatusServiceUnavailable {
-			a.adaptive.RecordBackpressure()
+			a.recordPeerBackpressure(dl.ProjectID, dl.ANodeID)
 		} else if streamErr != nil && ctx.Err() == nil && status != http.StatusConflict && status != http.StatusNotFound && status != http.StatusGone {
 			a.adaptive.RecordError()
 		}
@@ -2983,7 +3047,7 @@ func (a *Agent) streamOnce(ctx context.Context, dl ActiveDownload, offset int64)
 			return 0, "", resp.StatusCode, errPeerDraining
 		}
 		if resp.StatusCode == http.StatusServiceUnavailable {
-			a.adaptive.RecordBackpressure()
+			a.recordPeerBackpressure(dl.ProjectID, dl.ANodeID)
 		} else if resp.StatusCode >= 500 {
 			a.adaptive.RecordError()
 		}

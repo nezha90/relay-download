@@ -76,7 +76,7 @@ func (c *Config) ApplyDefaults() {
 		c.LeaseTTLSec = 300
 	}
 	if c.MaxConcurrentStreams <= 0 {
-		c.MaxConcurrentStreams = 16
+		c.MaxConcurrentStreams = 512
 	}
 	if c.HeartbeatIntervalSec <= 0 {
 		c.HeartbeatIntervalSec = 5

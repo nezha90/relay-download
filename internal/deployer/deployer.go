@@ -616,7 +616,7 @@ func (d *Deployer) InstallAgentA(ctx context.Context, p InstallAgentAParams) err
 		req.LeaseTTLSec = 300
 	}
 	if req.MaxConcurrentStreams <= 0 {
-		req.MaxConcurrentStreams = 16
+		req.MaxConcurrentStreams = 512
 	}
 	if req.NodeName == "" {
 		req.NodeName = req.NodeID
@@ -998,6 +998,7 @@ func RenderAgentBInstallScript(centerPublicURL string, caCertPEM []byte, node pr
 		ProjectDirs:          projectDirs,
 		StateDir:             stateDir,
 		MaxConcurrent:        maxConc,
+		StreamProtocol:       "h1",
 		AckBatchIntervalMs:   req.AckBatchIntervalMs,
 		MaxDiskUsagePct:      bMaxDiskPct,
 		MinFreeDiskBytes:     req.MinFreeDiskBytes,
@@ -1056,7 +1057,18 @@ func RenderAgentBInstallScript(centerPublicURL string, caCertPEM []byte, node pr
 	sb.WriteString("cat > /etc/systemd/system/relay-agent-b.service <<'" + svcEOF + "'\n")
 	sb.WriteString(unit)
 	sb.WriteString(svcEOF + "\nchmod 644 /etc/systemd/system/relay-agent-b.service\n\n")
-	sb.WriteString("echo '[4/4] 启动并设置开机自启 ...'\n")
+	sb.WriteString("echo '[4/4] 调优内核 TCP 缓冲并启动服务 ...'\n")
+	sb.WriteString("if [ -d /etc/sysctl.d ]; then\n")
+	sb.WriteString("  cat > /etc/sysctl.d/99-relay-download.conf <<'RELAY_SYSCTL_EOF'\n")
+	sb.WriteString("net.core.rmem_max = 33554432\n")
+	sb.WriteString("net.core.wmem_max = 33554432\n")
+	sb.WriteString("net.ipv4.tcp_rmem = 4096 131072 33554432\n")
+	sb.WriteString("net.ipv4.tcp_wmem = 4096 131072 33554432\n")
+	sb.WriteString("net.core.default_qdisc = fq\n")
+	sb.WriteString("net.ipv4.tcp_congestion_control = bbr\n")
+	sb.WriteString("RELAY_SYSCTL_EOF\n")
+	sb.WriteString("  sysctl -p /etc/sysctl.d/99-relay-download.conf >/dev/null 2>&1 || true\n")
+	sb.WriteString("fi\n")
 	sb.WriteString("systemctl daemon-reload\nsystemctl enable --now relay-agent-b\nsystemctl status relay-agent-b --no-pager\n")
 	return sb.String(), nil
 }
@@ -1161,7 +1173,7 @@ func RenderAgentAInstallScript(
 	}
 	maxStreams := req.MaxConcurrentStreams
 	if maxStreams <= 0 {
-		maxStreams = 16
+		maxStreams = 512
 	}
 	tokVal := rawToken
 	if tokVal == "" {
@@ -1253,7 +1265,18 @@ func RenderAgentAInstallScript(
 	sb.WriteString("cat > /etc/systemd/system/relay-agent-a.service <<'" + svcEOF + "'\n")
 	sb.WriteString(unit)
 	sb.WriteString(svcEOF + "\nchmod 644 /etc/systemd/system/relay-agent-a.service\n\n")
-	sb.WriteString("echo '[5/5] 启动并设置开机自启 ...'\n")
+	sb.WriteString("echo '[5/5] 调优内核 TCP 缓冲并启动服务 ...'\n")
+	sb.WriteString("if [ -d /etc/sysctl.d ]; then\n")
+	sb.WriteString("  cat > /etc/sysctl.d/99-relay-download.conf <<'RELAY_SYSCTL_EOF'\n")
+	sb.WriteString("net.core.rmem_max = 33554432\n")
+	sb.WriteString("net.core.wmem_max = 33554432\n")
+	sb.WriteString("net.ipv4.tcp_rmem = 4096 131072 33554432\n")
+	sb.WriteString("net.ipv4.tcp_wmem = 4096 131072 33554432\n")
+	sb.WriteString("net.core.default_qdisc = fq\n")
+	sb.WriteString("net.ipv4.tcp_congestion_control = bbr\n")
+	sb.WriteString("RELAY_SYSCTL_EOF\n")
+	sb.WriteString("  sysctl -p /etc/sysctl.d/99-relay-download.conf >/dev/null 2>&1 || true\n")
+	sb.WriteString("fi\n")
 	sb.WriteString("systemctl daemon-reload\nsystemctl enable --now relay-agent-a\nsystemctl status relay-agent-a --no-pager\n")
 	return sb.String(), nil
 }

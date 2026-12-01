@@ -123,7 +123,9 @@ func (c *Config) ApplyDefaults() {
 	}
 	c.StreamProtocol = strings.ToLower(strings.TrimSpace(c.StreamProtocol))
 	if c.StreamProtocol == "" {
-		c.StreamProtocol = "h2"
+		// Default to strict TLS 1.3 + HTTP/1.1 data-plane sockets to avoid HTTP/2 HoL blocking
+		// and 4 MiB stream flow-control ceilings on high-RTT/lossy cross-border WAN links.
+		c.StreamProtocol = "h1"
 	}
 	if c.StreamConns <= 0 {
 		// Default to 8 independent lazy TLS 1.3 HTTP/2 transports so even nodes whose

@@ -26,8 +26,24 @@ func TestDefaultMaxConcurrentAndStreamConns(t *testing.T) {
 	if cfg.MaxConcurrent != 128 {
 		t.Fatalf("expected default MaxConcurrent=128, got %d", cfg.MaxConcurrent)
 	}
+	if cfg.StreamProtocol != "h1" {
+		t.Fatalf("expected default StreamProtocol=h1, got %q", cfg.StreamProtocol)
+	}
 	if cfg.StreamConns != 8 {
 		t.Fatalf("expected default StreamConns=8, got %d", cfg.StreamConns)
+	}
+
+	// Explicit h2 override stays respected.
+	h2Cfg := Config{
+		NodeID:         "rx-h2",
+		CenterURL:      "https://127.0.0.1:8440",
+		CenterToken:    "tok",
+		StorageDirs:    []string{t.TempDir()},
+		StreamProtocol: "h2",
+	}
+	h2Cfg.ApplyDefaults()
+	if h2Cfg.StreamProtocol != "h2" {
+		t.Fatalf("expected explicit h2 to be preserved, got %q", h2Cfg.StreamProtocol)
 	}
 
 	// Legacy YAML with low max_concurrent=3 still gets 8 lazy H2 stream sockets so Center override can scale.
@@ -260,5 +276,53 @@ func TestShouldResumePersistedWithCenterDirectives(t *testing.T) {
 	}
 	if ok, _ := agOnly.shouldResumePersisted(dlValid); ok {
 		t.Fatalf("expected static OnlyProject to reject other project")
+	}
+}
+
+func TestRecordPeerBackpressureIsolatesSingleThrottledPeer(t *testing.T) {
+	workGate := NewDynamicGate(100)
+	streamGate := NewDynamicGate(100)
+	adaptive := NewAdaptiveController(protocol.ConcurrencyAuto, 100, 100, 50, workGate, streamGate)
+	initConc := adaptive.Snapshot().EffectiveConcurrent
+
+	ag := &Agent{
+		cfg:          &Config{NodeID: "rx-bp"},
+		logger:       slog.Default(),
+		adaptive:     adaptive,
+		discCache:    make(map[string]cachedDiscover),
+		peerCooldown: make(map[string]time.Time),
+		peerThrottle: make(map[string]time.Time),
+	}
+	ag.discCache["p1"] = cachedDiscover{
+		resp: &protocol.DiscoverResp{
+			ProjectID: "p1",
+			Candidates: []protocol.DiscoverCandidate{
+				{ANodeID: "a-throttled"},
+				{ANodeID: "a-healthy"},
+			},
+		},
+		expiresAt: time.Now().Add(time.Minute),
+	}
+
+	// 1. One dispatch node returning 503 isolates ONLY that peer without collapsing global concurrency.
+	ag.recordPeerBackpressure("p1", "a-throttled")
+	if !ag.isPeerThrottled("a-throttled") {
+		t.Fatalf("expected a-throttled to be marked throttled")
+	}
+	if ag.isPeerThrottled("a-healthy") {
+		t.Fatalf("a-healthy must not be marked throttled")
+	}
+	adaptive.RecordBytes(50 << 20)
+	snap := adaptive.Evaluate(5*time.Second, initConc, 0)
+	if snap.State == "backoff" || snap.EffectiveConcurrent < initConc {
+		t.Fatalf("single throttled peer must NOT trigger global backoff while healthy peers remain: %+v", snap)
+	}
+
+	// 2. When ALL candidates are throttled, global AIMD backpressure DOES trigger cleanly.
+	ag.recordPeerBackpressure("p1", "a-healthy")
+	adaptive.RecordBytes(50 << 20)
+	snap2 := adaptive.Evaluate(5*time.Second, snap.EffectiveConcurrent, 0)
+	if snap2.State != "backoff" || snap2.EffectiveConcurrent >= snap.EffectiveConcurrent {
+		t.Fatalf("expected global backoff when all peers are throttled, got %+v", snap2)
 	}
 }
