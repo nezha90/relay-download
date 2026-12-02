@@ -584,12 +584,13 @@ func (s *Server) handleAEvents(w http.ResponseWriter, r *http.Request, node *Sto
 	if len(evProjects) > 0 {
 		s.ensureKnownProjects(r.Context(), evProjects, evHints)
 	}
-	applied, err := s.store.RecordSummaryEvents(r.Context(), validEvents)
+	appliedEvs, err := s.store.RecordSummaryEventsApplied(r.Context(), validEvents)
 	if err != nil {
 		protocol.WriteError(w, http.StatusInternalServerError, err.Error())
 		return
 	}
-	protocol.WriteJSON(w, http.StatusOK, map[string]int{"applied": applied})
+	s.hub.RecordLiveCompleted(appliedEvs, time.Now().UTC())
+	protocol.WriteJSON(w, http.StatusOK, map[string]int{"applied": len(appliedEvs)})
 }
 
 func (s *Server) handleAOffline(w http.ResponseWriter, r *http.Request, node *StoredNode) {
@@ -956,6 +957,29 @@ func (s *Server) handleAdminOverview(w http.ResponseWriter, r *http.Request) {
 	}
 
 	aSnap, bSnap := s.hub.Snapshot()
+	liveSnap := s.hub.LiveSpeedSnapshot(iq.Now, iq.ScopeRestricted, iq.AllowedProjects, iq.ProjectID)
+	liveTotalBps := liveSnap.TotalBps
+	if !liveSnap.Warm {
+		// During the first 15s after Center restart, fall back smoothly to persisted recent 5-10m speed.
+		if iq.ProjectID != "" {
+			liveTotalBps = projWindowMap[iq.ProjectID].RecentSpeedBps
+		} else {
+			for _, pw := range projWindowMap {
+				liveTotalBps += pw.RecentSpeedBps
+			}
+		}
+	}
+	active24hBps := intervalResp.ActiveAvgSpeedBps
+	if intervalResp.WindowHours != 24 || intervalResp.BucketMinutes != 5 {
+		q24 := iq
+		q24.Hours = 24
+		q24.BucketMinutes = 5
+		q24.Start = time.Time{}
+		q24.End = time.Time{}
+		if r24, err24 := s.store.QueryIntervalStats(ctx, q24); err24 == nil && r24 != nil {
+			active24hBps = r24.ActiveAvgSpeedBps
+		}
+	}
 	overview := protocol.OverviewResp{
 		GeneratedAt:        intervalResp.GeneratedAt,
 		AuthTrustedIP:      principal.TrustedIP,
@@ -974,6 +998,8 @@ func (s *Server) handleAdminOverview(w http.ResponseWriter, r *http.Request) {
 		WindowFailed:       intervalResp.TotalFailed,
 		WindowAvgSpeedBps:  intervalResp.WindowAvgSpeedBps,
 		ActiveAvgSpeedBps:  intervalResp.ActiveAvgSpeedBps,
+		Active24hSpeedBps:  active24hBps,
+		LiveSpeedBps:       liveTotalBps,
 		WindowPeakSpeedBps: intervalResp.PeakSpeedBps,
 		IntervalCurve:      intervalResp.Buckets,
 		DailyTrend:         dailyTrend,
@@ -1040,6 +1066,10 @@ func (s *Server) handleAdminOverview(w http.ResponseWriter, r *http.Request) {
 			}
 		}
 		overview.RecentFailed += pw.RecentFailed
+		projLiveBps := pw.RecentSpeedBps
+		if liveSnap.Warm {
+			projLiveBps = liveSnap.ByProject[p.ID]
+		}
 		ps := protocol.ProjectSummary{
 			Project:           p,
 			TotalUploaded:     t.TotalUploaded,
@@ -1051,6 +1081,7 @@ func (s *Server) handleAdminOverview(w http.ResponseWriter, r *http.Request) {
 			WindowBytes:       pw.Bytes,
 			WindowAvgSpeedBps: pw.WindowAvgSpeedBps,
 			ActiveAvgSpeedBps: pw.ActiveAvgSpeedBps,
+			LiveSpeedBps:      projLiveBps,
 			RecentBytes:       pw.RecentBytes,
 			RecentSpeedBps:    pw.RecentSpeedBps,
 			RecentFailed:      pw.RecentFailed,
@@ -1263,17 +1294,30 @@ func (s *Server) handleAdminListNodes(w http.ResponseWriter, r *http.Request) {
 		protocol.WriteError(w, http.StatusInternalServerError, err.Error())
 		return
 	}
-	var aWinStats, bWinStats map[string]WindowSummary
+	nowUTC := time.Now().UTC()
+	var aWinStats, bWinStats, a24Stats, b24Stats map[string]WindowSummary
 	if !principal.IsAdmin() && len(principal.Projects) == 0 {
 		aWinStats = map[string]WindowSummary{}
 		bWinStats = map[string]WindowSummary{}
+		a24Stats = map[string]WindowSummary{}
+		b24Stats = map[string]WindowSummary{}
 	} else {
-		aWinStats, bWinStats, _, err = s.store.GetWindowEntityStatsScoped(ctx, time.Now().UTC(), hours, principal.Projects)
+		aWinStats, bWinStats, _, err = s.store.GetWindowEntityStatsScoped(ctx, nowUTC, hours, principal.Projects)
 		if err != nil {
 			protocol.WriteError(w, http.StatusInternalServerError, err.Error())
 			return
 		}
+		if hours == 24 {
+			a24Stats, b24Stats = aWinStats, bWinStats
+		} else {
+			a24Stats, b24Stats, _, err = s.store.GetWindowEntityStatsScoped(ctx, nowUTC, 24, principal.Projects)
+			if err != nil {
+				protocol.WriteError(w, http.StatusInternalServerError, err.Error())
+				return
+			}
+		}
 	}
+	liveSnap := s.hub.LiveSpeedSnapshot(nowUTC, !principal.IsAdmin(), principal.Projects, "")
 	aSnap, bSnap := s.hub.Snapshot()
 	upgrades, _ := s.store.ListNodeUpgrades(ctx)
 	views := make([]protocol.LiveNodeView, 0, len(nodes))
@@ -1319,6 +1363,15 @@ func (s *Server) handleAdminListNodes(w http.ResponseWriter, r *http.Request) {
 				v.WindowBytes = ws.Bytes
 				v.WindowAvgSpeedBps = ws.WindowAvgSpeedBps
 				v.ActiveAvgSpeedBps = ws.ActiveAvgSpeedBps
+				v.RecentSpeedBps = ws.RecentSpeedBps
+			}
+			if ws24, ok := a24Stats[n.ID]; ok {
+				v.Active24hSpeedBps = ws24.ActiveAvgSpeedBps
+			}
+			if liveSnap.Warm {
+				v.LiveSpeedBps = liveSnap.ByA[n.ID]
+			} else {
+				v.LiveSpeedBps = v.RecentSpeedBps
 			}
 			if st, ok := aSnap[n.ID]; ok {
 				ls := st.LastSeen
@@ -1356,6 +1409,15 @@ func (s *Server) handleAdminListNodes(w http.ResponseWriter, r *http.Request) {
 				v.WindowBytes = ws.Bytes
 				v.WindowAvgSpeedBps = ws.WindowAvgSpeedBps
 				v.ActiveAvgSpeedBps = ws.ActiveAvgSpeedBps
+				v.RecentSpeedBps = ws.RecentSpeedBps
+			}
+			if ws24, ok := b24Stats[n.ID]; ok {
+				v.Active24hSpeedBps = ws24.ActiveAvgSpeedBps
+			}
+			if liveSnap.Warm {
+				v.LiveSpeedBps = liveSnap.ByB[n.ID]
+			} else {
+				v.LiveSpeedBps = v.RecentSpeedBps
 			}
 			if st, ok := bSnap[n.ID]; ok {
 				ls := st.LastSeen

@@ -49,12 +49,15 @@
         </svg>
         <span>总览看板</span>
       </button>
-      <button class="tab" data-tab="projects">
+      <button class="tab" data-tab="nodes-b">
         <svg class="ico ico-sm" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"
           stroke-linecap="round" stroke-linejoin="round">
-          <path d="M22 19a2 2 0 0 1-2 2H4a2 2 0 0 1-2-2V5a2 2 0 0 1 2-2h5l2 3h9a2 2 0 0 1 2 2z" />
+          <rect x="3" y="3" width="18" height="7" rx="2" />
+          <rect x="3" y="14" width="18" height="7" rx="2" />
+          <circle cx="7.5" cy="6.5" r="1" />
+          <circle cx="7.5" cy="17.5" r="1" />
         </svg>
-        <span>项目视图</span>
+        <span>接收节点 (内网)</span>
       </button>
       <button class="tab" data-tab="nodes-a" data-admin-only="1">
         <svg class="ico ico-sm" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"
@@ -65,15 +68,12 @@
         </svg>
         <span>分发节点 (公网)</span>
       </button>
-      <button class="tab" data-tab="nodes-b">
+      <button class="tab" data-tab="projects">
         <svg class="ico ico-sm" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"
           stroke-linecap="round" stroke-linejoin="round">
-          <rect x="3" y="3" width="18" height="7" rx="2" />
-          <rect x="3" y="14" width="18" height="7" rx="2" />
-          <circle cx="7.5" cy="6.5" r="1" />
-          <circle cx="7.5" cy="17.5" r="1" />
+          <path d="M22 19a2 2 0 0 1-2 2H4a2 2 0 0 1-2-2V5a2 2 0 0 1 2-2h5l2 3h9a2 2 0 0 1 2 2z" />
         </svg>
-        <span>接收节点 (内网)</span>
+        <span>项目视图</span>
       </button>
       <button class="tab" data-tab="deploy" data-admin-only="1">
         <svg class="ico ico-sm" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"
@@ -123,6 +123,9 @@
     <!-- Dashboard Tab -->
     <section id="tab-dashboard" class="tab-panel active">
       <div class="kpi-grid" id="kpi-grid"></div>
+
+      <!-- Priority Live Receiver & Dispatch Overview -->
+      <div id="dashboard-nodes-wrap" class="dash-nodes-stack"></div>
 
       <div class="card curve-card">
         <div class="card-head curve-head">
@@ -323,7 +326,7 @@
               <th>公网地址</th>
               <th>磁盘水位</th>
               <th>待传输积压汇总</th>
-              <th id="th-a-window">阶段出站统计</th>
+              <th id="th-a-window">实时出站 / 活跃24h均速</th>
               <th>操作</th>
             </tr>
           </thead>
@@ -419,7 +422,7 @@
               <th>下载项目与调度</th>
               <th>本地磁盘池与选盘策略</th>
               <th id="th-b-completed">阶段完成汇总</th>
-              <th id="th-b-speed">阶段平均速率</th>
+              <th id="th-b-speed">实时速度 / 活跃24h均速</th>
               <th>操作</th>
             </tr>
           </thead>

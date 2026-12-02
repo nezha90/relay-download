@@ -548,9 +548,13 @@ async function refreshCurveOnly() {
     if (selectedProjectFilter) qs.set('project', selectedProjectFilter);
     const intervalResp = await api(`/api/v1/admin/stats/intervals?${qs.toString()}`);
     let curveFail = { level: 'none', count: 0 };
+    let curveLive = cachedOverview ? (cachedOverview.live_speed_bps || 0) : 0;
+    let curveAct24 = cachedOverview ? (cachedOverview.active_24h_speed_bps ?? cachedOverview.active_avg_speed_bps ?? 0) : (intervalResp.active_avg_speed_bps || 0);
     if (selectedProjectFilter) {
       const matched = (cachedOverview?.projects || []).find(p => p.project.id === selectedProjectFilter);
       if (matched) {
+        curveLive = (matched.live_speed_bps ?? matched.recent_speed_bps) || 0;
+        curveAct24 = matched.active_avg_speed_bps || intervalResp.active_avg_speed_bps || 0;
         const st = getProjectFailState(matched);
         if (st.status === 'active' || st.status === 'warning') {
           curveFail = { level: st.status, count: st.count };
@@ -563,6 +567,8 @@ async function refreshCurveOnly() {
       buckets: intervalResp.buckets || [],
       windowHours: intervalResp.window_hours || hours,
       bucketMinutes: intervalResp.bucket_minutes || bucketMin,
+      liveSpeed: curveLive,
+      active24h: curveAct24,
       windowAvg: intervalResp.window_avg_speed_bps || 0,
       activeAvg: intervalResp.active_avg_speed_bps || 0,
       peakSpeed: intervalResp.peak_speed_bps || 0,
@@ -612,19 +618,34 @@ function renderDashboard(ov) {
     ? ` · <span class="fail-inline-err">当前异常重试 ${esc(fmtNum(ovFail.count))}</span>`
     : '';
 
+  const liveBps = ov.live_speed_bps || 0;
+  const active24hBps = ov.active_24h_speed_bps ?? ov.active_avg_speed_bps ?? 0;
+
   const kpis = [
     {
       highlight: true,
-      label: `${winLbl}平均速率`,
-      value: fmtSpeed(ov.window_avg_speed_bps),
-      unit: fmtMbps(ov.window_avg_speed_bps),
-      sub: `活跃时段均速 ${fmtSpeed(ov.active_avg_speed_bps)} · 区间峰值 ${fmtSpeed(ov.window_peak_speed_bps)}`,
+      label: '当前实时总速率',
+      value: fmtSpeed(liveBps),
+      unit: fmtMbps(liveBps),
+      sub: `活跃24h均速 ${fmtSpeed(active24hBps)} · 区间峰值 ${fmtSpeed(ov.window_peak_speed_bps)}`,
     },
     {
-      label: `${winLbl}完成 / 流量`,
-      value: `${fmtNum(ov.window_completed)} 文件`,
-      subHtml: `区间流量 ${esc(fmtBytes(ov.window_bytes))}${failInlineHtml(ovFail.level, ovFail.count)}`,
+      label: '活跃 24 小时均速',
+      value: fmtSpeed(active24hBps),
+      unit: fmtMbps(active24hBps),
+      subHtml: `${esc(winLbl)}全周期 ${esc(fmtSpeed(ov.window_avg_speed_bps))} · 流量 ${esc(fmtBytes(ov.window_bytes))}${failInlineHtml(ovFail.level, ovFail.count)}`,
     },
+    isCustomer()
+      ? {
+          label: '在线接收节点',
+          value: `${ov.online_b_nodes}/${ov.total_b_nodes}`,
+          sub: `授权项目 ${ov.total_projects} · 待传输积压 ${fmtNum(ov.queued_files)} (${fmtBytes(ov.queued_bytes)})`,
+        }
+      : {
+          label: '在线节点 (接收 / 分发)',
+          value: `${ov.online_b_nodes}/${ov.total_b_nodes} · ${ov.online_a_nodes}/${ov.total_a_nodes}`,
+          sub: `项目 ${ov.total_projects} · 待传输积压 ${fmtNum(ov.queued_files)} (${fmtBytes(ov.queued_bytes)})`,
+        },
     {
       label: '今日完成 / 流量 (UTC)',
       value: `${fmtNum(ov.today_completed)} 文件`,
@@ -635,17 +656,6 @@ function renderDashboard(ov) {
       value: `${fmtNum(ov.all_time_completed)} 文件`,
       subHtml: `累计 ${esc(fmtBytes(ov.all_time_bytes))}${allTimeFailHtml}`,
     },
-    isCustomer()
-      ? {
-          label: '在线接收节点',
-          value: `${ov.online_b_nodes}/${ov.total_b_nodes}`,
-          sub: `授权项目 ${ov.total_projects} · 待传输积压 ${fmtNum(ov.queued_files)} (${fmtBytes(ov.queued_bytes)})`,
-        }
-      : {
-          label: '在线节点 (分发 / 接收)',
-          value: `${ov.online_a_nodes}/${ov.total_a_nodes} · ${ov.online_b_nodes}/${ov.total_b_nodes}`,
-          sub: `项目 ${ov.total_projects} · 待传输积压 ${fmtNum(ov.queued_files)} (${fmtBytes(ov.queued_bytes)})`,
-        },
   ];
   document.getElementById('kpi-grid').innerHTML = kpis.map(k => `
     <div class="kpi-card${k.highlight ? ' highlight' : ''}">
@@ -658,10 +668,14 @@ function renderDashboard(ov) {
     </div>
   `).join('');
 
+  renderDashboardNodes(cachedNodes, ov);
+
   renderSpeedCurve({
     buckets: ov.interval_curve || [],
     windowHours: winHours,
     bucketMinutes: ov.bucket_minutes || 30,
+    liveSpeed: liveBps,
+    active24h: active24hBps,
     windowAvg: ov.window_avg_speed_bps || 0,
     activeAvg: ov.active_avg_speed_bps || 0,
     peakSpeed: ov.window_peak_speed_bps || 0,
@@ -673,6 +687,168 @@ function renderDashboard(ov) {
   });
 
   renderTrendChart(ov.daily_trend || []);
+}
+
+function renderDashboardNodes(nodes, ov) {
+  const wrap = document.getElementById('dashboard-nodes-wrap');
+  if (!wrap) return;
+  const list = Array.isArray(nodes) ? nodes : [];
+  const bs = list.filter(n => n.role === 'agent_b');
+  const as = isCustomer() ? [] : list.filter(n => n.role === 'agent_a');
+
+  const bLiveSum = bs.reduce((s, n) => s + (n.live_speed_bps || 0), 0);
+  const bAct24Sum = bs.reduce((s, n) => s + (n.active_24h_speed_bps ?? n.active_avg_speed_bps ?? 0), 0);
+  const bOnline = bs.filter(n => n.online).length;
+
+  const bRows = bs.length ? bs.map(n => {
+    const live = n.live_speed_bps || 0;
+    const act24 = n.active_24h_speed_bps ?? n.active_avg_speed_bps ?? 0;
+    const inFlight = (n.disks || []).reduce((s, d) => s + (d.in_flight || 0), 0);
+    const concStr = n.max_concurrent_cap ? `${n.effective_concurrent || 0}/${n.max_concurrent_cap}` : '-';
+    const pidSet = new Set([...(n.projects || []), ...Object.values(n.disk_projects || {}).filter(Boolean)]);
+    const projNames = [...pidSet].map(pid => getProjectMeta(pid).name).join(', ') || '全部项目';
+    const winH = n.window_hours || ov?.window_hours || 24;
+    const disksCompact = (n.disks || []).length
+      ? (n.disks || []).map(d => `${esc(d.path.split('/').slice(0, 3).join('/'))} ${(d.used_pct || 0).toFixed(0)}%`).join(' · ')
+      : '-';
+    return `
+      <tr>
+        <td>
+          <div style="display:flex;align-items:center;gap:6px;flex-wrap:wrap">
+            <span class="badge ${n.online ? 'online pulse' : 'offline'}">${n.online ? '在线' : '离线'}</span>
+            <strong>${esc(n.name)}</strong>
+            <span class="mono muted">${esc(n.version || '')}</span>
+          </div>
+          <div class="muted" style="font-size:11.5px;margin-top:2px">${esc(projNames)}</div>
+        </td>
+        <td>
+          <div class="mono ${live > 0 ? 'speed-live-val' : 'speed-live-idle'}">${esc(fmtSpeed(live))}</div>
+          <div class="muted" style="font-size:11.5px">${esc(fmtMbps(live))}</div>
+        </td>
+        <td>
+          <div class="mono">${esc(fmtSpeed(act24))}</div>
+          <div class="muted" style="font-size:11.5px">${esc(fmtMbps(act24))}</div>
+        </td>
+        <td>
+          <div class="mono">${esc(concStr)} <span class="muted">· 在途 ${inFlight}</span></div>
+          <div class="muted" style="font-size:11.5px">${esc(n.adaptive_reason || n.adaptive_state || '-')}</div>
+        </td>
+        <td>
+          <div>${disksCompact}</div>
+          <div class="muted" style="font-size:11.5px">${winH}h ${esc(fmtBytes(n.window_bytes))} (${esc(fmtNum(n.window_completed))} 文件)</div>
+        </td>
+      </tr>
+    `;
+  }).join('') : '<tr><td colspan="5" class="empty">暂无接收节点</td></tr>';
+
+  let html = `
+    <div class="card dash-node-card">
+      <div class="dash-node-head">
+        <div class="dash-node-head-left">
+          <h3>接收节点（内网落盘）</h3>
+          <span class="dash-node-summary">
+            <span>在线 <strong>${bOnline}/${bs.length}</strong></span>
+            <span>合计实时 <strong class="${bLiveSum > 0 ? 'speed-live-val' : ''}">${esc(fmtSpeed(bLiveSum))}</strong> (${esc(fmtMbps(bLiveSum))})</span>
+            <span>活跃24h合计 <strong>${esc(fmtSpeed(bAct24Sum))}</strong></span>
+          </span>
+        </div>
+        <button type="button" class="btn sm ghost" data-switch-tab="nodes-b">管理接收节点 →</button>
+      </div>
+      <div class="table-wrap">
+        <table class="data-table dash-node-table">
+          <thead>
+            <tr>
+              <th>节点 / 项目</th>
+              <th>实时速度</th>
+              <th>活跃 24h 均速</th>
+              <th>并发 / 状态</th>
+              <th>磁盘 / 阶段流量</th>
+            </tr>
+          </thead>
+          <tbody>${bRows}</tbody>
+        </table>
+      </div>
+    </div>
+  `;
+
+  if (!isCustomer()) {
+    const aLiveSum = as.reduce((s, n) => s + (n.live_speed_bps || 0), 0);
+    const aAct24Sum = as.reduce((s, n) => s + (n.active_24h_speed_bps ?? n.active_avg_speed_bps ?? 0), 0);
+    const aOnline = as.filter(n => n.online).length;
+    const aQueuedFiles = as.reduce((s, n) => s + (n.availability || []).reduce((x, a) => x + (a.ready_count || 0) + (a.claimed_count || 0), 0), 0);
+    const aQueuedBytes = as.reduce((s, n) => s + (n.availability || []).reduce((x, a) => x + (a.ready_bytes || 0), 0), 0);
+
+    const aRows = as.length ? as.map(n => {
+      const live = n.live_speed_bps || 0;
+      const act24 = n.active_24h_speed_bps ?? n.active_avg_speed_bps ?? 0;
+      const qFiles = (n.availability || []).reduce((x, a) => x + (a.ready_count || 0) + (a.claimed_count || 0), 0);
+      const qBytes = (n.availability || []).reduce((x, a) => x + (a.ready_bytes || 0), 0);
+      const usedPct = (n.disk_used_pct || 0).toFixed(1);
+      const wm = Math.round(n.max_disk_usage_pct || 85);
+      return `
+        <tr>
+          <td>
+            <div style="display:flex;align-items:center;gap:6px;flex-wrap:wrap">
+              <span class="badge ${n.online ? 'online pulse' : 'offline'}">${n.online ? '在线' : '离线'}</span>
+              <strong>${esc(n.name)}</strong>
+              <span class="mono muted">${esc(n.version || '')}</span>
+              ${n.disk_alarm ? '<span class="badge alarm">水位告警</span>' : ''}
+            </div>
+            <div class="mono muted" style="font-size:11.5px;margin-top:2px">${esc(n.id)}</div>
+          </td>
+          <td>
+            <div class="mono ${live > 0 ? 'speed-live-val' : 'speed-live-idle'}">${esc(fmtSpeed(live))}</div>
+            <div class="muted" style="font-size:11.5px">${esc(fmtMbps(live))}</div>
+          </td>
+          <td>
+            <div class="mono">${esc(fmtSpeed(act24))}</div>
+            <div class="muted" style="font-size:11.5px">${esc(fmtMbps(act24))}</div>
+          </td>
+          <td>
+            <div>${esc(fmtNum(qFiles))} 文件</div>
+            <div class="muted" style="font-size:11.5px">${esc(fmtBytes(qBytes))}</div>
+          </td>
+          <td>
+            <div>${usedPct}% / ${wm}%</div>
+            <div class="muted" style="font-size:11.5px">剩 ${esc(fmtBytes(n.disk_free_bytes || 0))}</div>
+          </td>
+        </tr>
+      `;
+    }).join('') : '<tr><td colspan="5" class="empty">暂无分发节点</td></tr>';
+
+    html += `
+      <div class="card dash-node-card">
+        <div class="dash-node-head">
+          <div class="dash-node-head-left">
+            <h3>分发节点（公网出站）</h3>
+            <span class="dash-node-summary">
+              <span>在线 <strong>${aOnline}/${as.length}</strong></span>
+              <span>合计实时 <strong class="${aLiveSum > 0 ? 'speed-live-val' : ''}">${esc(fmtSpeed(aLiveSum))}</strong> (${esc(fmtMbps(aLiveSum))})</span>
+              <span>活跃24h合计 <strong>${esc(fmtSpeed(aAct24Sum))}</strong></span>
+              <span>总积压 <strong>${esc(fmtNum(aQueuedFiles))}</strong> (${esc(fmtBytes(aQueuedBytes))})</span>
+            </span>
+          </div>
+          <button type="button" class="btn sm ghost" data-switch-tab="nodes-a">管理分发节点 →</button>
+        </div>
+        <div class="table-wrap">
+          <table class="data-table dash-node-table">
+            <thead>
+              <tr>
+                <th>节点</th>
+                <th>实时出站</th>
+                <th>活跃 24h 均速</th>
+                <th>待传输积压</th>
+                <th>磁盘水位 / 剩余</th>
+              </tr>
+            </thead>
+            <tbody>${aRows}</tbody>
+          </table>
+        </div>
+      </div>
+    `;
+  }
+
+  wrap.innerHTML = html;
 }
 
 // Monotone cubic Hermite spline (Fritsch-Carlson) so the speed curve is smooth
@@ -747,12 +923,14 @@ function niceSpeedCeiling(maxBps) {
 function renderSpeedCurve(data) {
   const {
     buckets, windowHours, bucketMinutes,
+    liveSpeed = 0, active24h = 0,
     windowAvg, activeAvg, peakSpeed,
     totalBytes, totalCompleted,
     failLevel = 'none', displayFailCount = 0,
   } = data;
 
   const winLbl = windowLabel(windowHours);
+  const act24 = active24h || activeAvg || 0;
   const titleEl = document.getElementById('curve-title');
   const subEl = document.getElementById('curve-subtitle');
   if (titleEl) {
@@ -761,7 +939,7 @@ function renderSpeedCurve(data) {
   }
   if (subEl) {
     const gran = bucketMinutes >= 60 ? `${bucketMinutes / 60} 小时` : `${bucketMinutes} 分钟`;
-    subEl.textContent = `区间粒度：每 ${gran} 一点 · 仅统计已落盘校验完成字节，非瞬时抖动速率`;
+    subEl.textContent = `区间粒度：每 ${gran} 一点 · 仅统计已落盘校验完成字节`;
   }
 
   let curveFailSuffix = '';
@@ -773,14 +951,14 @@ function renderSpeedCurve(data) {
 
   document.getElementById('curve-metrics').innerHTML = `
     <div class="metric-pill">
-      <div class="pill-k">${esc(winLbl)}全周期均速</div>
-      <div class="pill-v">${esc(fmtSpeed(windowAvg))}</div>
-      <div class="pill-s">${esc(fmtMbps(windowAvg))}</div>
+      <div class="pill-k">当前实时速率</div>
+      <div class="pill-v ${liveSpeed > 0 ? 'speed-live-val' : ''}">${esc(fmtSpeed(liveSpeed))}</div>
+      <div class="pill-s">${esc(fmtMbps(liveSpeed))} (近 60 秒)</div>
     </div>
     <div class="metric-pill">
-      <div class="pill-k">活跃区间平均速率</div>
-      <div class="pill-v">${esc(fmtSpeed(activeAvg))}</div>
-      <div class="pill-s">${esc(fmtMbps(activeAvg))} (仅计有传输时段)</div>
+      <div class="pill-k">活跃 24 小时均速</div>
+      <div class="pill-v">${esc(fmtSpeed(act24))}</div>
+      <div class="pill-s">${esc(fmtMbps(act24))} (5分钟精细口径)</div>
     </div>
     <div class="metric-pill">
       <div class="pill-k">区间峰值均速</div>
@@ -1422,10 +1600,11 @@ function renderProjectCompactRow(ps, winHours, cust) {
 
   // Speed column
   let speedHtml = '';
-  if ((ps.recent_speed_bps || 0) > 0) {
+  const projLiveSpd = (ps.live_speed_bps ?? ps.recent_speed_bps) || 0;
+  if (projLiveSpd > 0) {
     speedHtml = `
-      <div class="proj-cell-main" style="color:var(--green-soft)">${esc(fmtSpeed(ps.recent_speed_bps))}</div>
-      <div class="proj-cell-sub">实时 · 窗均 ${esc(fmtSpeed(ps.active_avg_speed_bps))}</div>
+      <div class="proj-cell-main" style="color:var(--green-soft)">${esc(fmtSpeed(projLiveSpd))}</div>
+      <div class="proj-cell-sub">实时 · 活跃均速 ${esc(fmtSpeed(ps.active_avg_speed_bps))}</div>
     `;
   } else if ((ps.active_avg_speed_bps || 0) > 0) {
     speedHtml = `
@@ -2268,9 +2447,9 @@ function renderNodes(nodes, winHours) {
   const thA = document.getElementById('th-a-window');
   const thBCmp = document.getElementById('th-b-completed');
   const thBSpd = document.getElementById('th-b-speed');
-  if (thA) thA.textContent = `${winLbl}出站汇总`;
+  if (thA) thA.textContent = '实时出站 / 活跃24h均速';
   if (thBCmp) thBCmp.textContent = `${winLbl}完成汇总`;
-  if (thBSpd) thBSpd.textContent = `${winLbl}平均速率`;
+  if (thBSpd) thBSpd.textContent = '实时速度 / 活跃24h均速';
 
   const as = nodes.filter(n => n.role === 'agent_a');
   const bs = nodes.filter(n => n.role === 'agent_b');
@@ -2319,8 +2498,14 @@ function renderNodes(nodes, winHours) {
           <div class="muted">${fmtBytes(queuedBytes)}</div>
         </td>
         <td>
-          <div class="mono">${fmtSpeed(n.window_avg_speed_bps)} <span class="muted">(${fmtMbps(n.window_avg_speed_bps)})</span></div>
-          <div class="muted">活跃 ${fmtSpeed(n.active_avg_speed_bps)} · ${fmtNum(n.window_completed)} 文件 (${fmtBytes(n.window_bytes)})</div>
+          ${(() => {
+            const live = n.live_speed_bps || 0;
+            const act24 = n.active_24h_speed_bps ?? n.active_avg_speed_bps ?? 0;
+            return `
+              <div class="mono ${live > 0 ? 'speed-live-val' : 'speed-live-idle'}">实时 ${fmtSpeed(live)} <span class="muted">(${fmtMbps(live)})</span></div>
+              <div class="muted">活跃24h均速 ${fmtSpeed(act24)} · ${fmtNum(n.window_completed)} 文件 (${fmtBytes(n.window_bytes)})</div>
+            `;
+          })()}
         </td>
         <td>
           <div class="btn-row">
@@ -2379,8 +2564,14 @@ function renderNodes(nodes, winHours) {
           })()}</div>
         </td>
         <td>
-          <div class="mono">${fmtSpeed(n.window_avg_speed_bps)} <span class="muted">(${fmtMbps(n.window_avg_speed_bps)})</span></div>
-          <div class="muted">活跃均速 ${fmtSpeed(n.active_avg_speed_bps)}</div>
+          ${(() => {
+            const live = n.live_speed_bps || 0;
+            const act24 = n.active_24h_speed_bps ?? n.active_avg_speed_bps ?? 0;
+            return `
+              <div class="mono ${live > 0 ? 'speed-live-val' : 'speed-live-idle'}">实时 ${fmtSpeed(live)} <span class="muted">(${fmtMbps(live)})</span></div>
+              <div class="muted">活跃24h均速 ${fmtSpeed(act24)} (${fmtMbps(act24)})</div>
+            `;
+          })()}
         </td>
         <td>
           <div class="btn-row">

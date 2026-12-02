@@ -3,6 +3,7 @@ package center
 import (
 	"context"
 	"encoding/json"
+	"fmt"
 	"net/http"
 	"net/http/httptest"
 	"path/filepath"
@@ -597,5 +598,85 @@ func TestWindowEntityStatsTracksRecentFailedAndLastFailedAt(t *testing.T) {
 
 	if aStats["a-1"].RecentFailed != 0 || aStats["a-2"].RecentFailed != 1 || bStats["b-1"].Failed != 2 || bStats["b-1"].RecentFailed != 1 {
 		t.Fatalf("unexpected node failure stats: a=%+v b=%+v", aStats, bStats)
+	}
+}
+
+func TestLiveSpeedRingAndActive24hConsistency(t *testing.T) {
+	// 1. Verify Hub 60s sliding live speed ring is exact, additive across A/B/Project, and customer-scoped.
+	hub := NewHub(30 * time.Second)
+	base := time.Now().UTC().Truncate(time.Second)
+	hub.startedAt = base.Add(-2 * time.Minute)
+
+	hub.RecordLiveCompleted([]protocol.SummaryEvent{
+		{EventID: "e1", ProjectID: "p1", ANodeID: "a1", BNodeID: "b1", EventType: protocol.EventCompleted, Bytes: 6000 << 20},
+		{EventID: "e2", ProjectID: "p2", ANodeID: "a2", BNodeID: "b2", EventType: protocol.EventCompleted, Bytes: 6600 << 20},
+	}, base)
+
+	allSnap := hub.LiveSpeedSnapshot(base, false, nil, "")
+	if !allSnap.Warm {
+		t.Fatalf("expected hub live speed tracker to be warm")
+	}
+	wantB1 := int64(6000<<20) / 60
+	wantB2 := int64(6600<<20) / 60
+	if allSnap.ByB["b1"] != wantB1 || allSnap.ByB["b2"] != wantB2 {
+		t.Fatalf("unexpected per-B live speeds: got b1=%d b2=%d, want b1=%d b2=%d", allSnap.ByB["b1"], allSnap.ByB["b2"], wantB1, wantB2)
+	}
+	if allSnap.ByA["a1"]+allSnap.ByA["a2"] != allSnap.TotalBps || allSnap.ByB["b1"]+allSnap.ByB["b2"] != allSnap.TotalBps {
+		t.Fatalf("live speeds must be strictly additive: total=%d sumA=%d sumB=%d",
+			allSnap.TotalBps, allSnap.ByA["a1"]+allSnap.ByA["a2"], allSnap.ByB["b1"]+allSnap.ByB["b2"])
+	}
+
+	// Customer scoped to p1 only must never see p2 bytes.
+	custSnap := hub.LiveSpeedSnapshot(base, true, []string{"p1"}, "")
+	if custSnap.TotalBps != wantB1 || custSnap.ByB["b2"] != 0 {
+		t.Fatalf("customer live speed leaked unauthorized project: %+v", custSnap)
+	}
+	// After 61s with no new events, sliding window cleanly decays to 0.
+	expiredSnap := hub.LiveSpeedSnapshot(base.Add(61*time.Second), false, nil, "")
+	if expiredSnap.TotalBps != 0 {
+		t.Fatalf("expected 0 live speed after 60s window expires, got %d", expiredSnap.TotalBps)
+	}
+
+	// 2. Verify GetWindowEntityStatsScoped aligns exact 24h slot boundaries (ActiveAvgSpeedBps >= WindowAvgSpeedBps)
+	//    and matches QueryIntervalStats(hours=24, bucket=5m).
+	st, err := OpenStore(filepath.Join(t.TempDir(), "center.db"))
+	if err != nil {
+		t.Fatalf("OpenStore: %v", err)
+	}
+	defer st.Close()
+
+	now := time.Date(2026, 12, 2, 9, 2, 34, 0, time.UTC)
+	var evs []protocol.SummaryEvent
+	// Fill all 288 5-minute slots across 24h for b1 (100 MB/s) and b2 (110 MB/s), plus 1 extra slot older than 24h.
+	lastSlot := (now.Unix() / BaseIntervalSec) * BaseIntervalSec
+	for i := 0; i <= 288; i++ {
+		ts := time.Unix(lastSlot-int64(i)*BaseIntervalSec+10, 0).UTC()
+		evs = append(evs,
+			protocol.SummaryEvent{EventID: fmt.Sprintf("b1-%d", i), ProjectID: "p1", ANodeID: "a1", BNodeID: "b1", EventType: protocol.EventCompleted, Bytes: 30000 << 20, Timestamp: ts},
+			protocol.SummaryEvent{EventID: fmt.Sprintf("b2-%d", i), ProjectID: "p2", ANodeID: "a2", BNodeID: "b2", EventType: protocol.EventCompleted, Bytes: 33000 << 20, Timestamp: ts},
+		)
+	}
+	if _, err := st.RecordSummaryEvents(context.Background(), evs); err != nil {
+		t.Fatalf("RecordSummaryEvents: %v", err)
+	}
+
+	_, bStats, _, err := st.GetWindowEntityStats(context.Background(), now, 24)
+	if err != nil {
+		t.Fatalf("GetWindowEntityStats: %v", err)
+	}
+	iv24, err := st.QueryIntervalStats(context.Background(), IntervalQuery{Now: now, Hours: 24, BucketMinutes: 5})
+	if err != nil {
+		t.Fatalf("QueryIntervalStats: %v", err)
+	}
+	for _, id := range []string{"b1", "b2"} {
+		ws := bStats[id]
+		if ws.ActiveAvgSpeedBps < ws.WindowAvgSpeedBps {
+			t.Fatalf("%s: active_avg (%d) must never be less than window_avg (%d)", id, ws.ActiveAvgSpeedBps, ws.WindowAvgSpeedBps)
+		}
+	}
+	sumB := bStats["b1"].ActiveAvgSpeedBps + bStats["b2"].ActiveAvgSpeedBps
+	diff := sumB - iv24.ActiveAvgSpeedBps
+	if diff < -2 || diff > 2 {
+		t.Fatalf("sum of active_24h speeds (%d) diverged from overview 5m active_24h (%d)", sumB, iv24.ActiveAvgSpeedBps)
 	}
 }

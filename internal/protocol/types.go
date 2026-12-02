@@ -502,6 +502,7 @@ type ProjectSummary struct {
 	WindowBytes       int64               `json:"window_bytes"`
 	WindowAvgSpeedBps int64               `json:"window_avg_speed_bps"`
 	ActiveAvgSpeedBps int64               `json:"active_avg_speed_bps"`
+	LiveSpeedBps      int64               `json:"live_speed_bps"`
 	RecentBytes       int64               `json:"recent_bytes,omitempty"`
 	RecentSpeedBps    int64               `json:"recent_speed_bps,omitempty"`
 	RecentFailed      int64               `json:"recent_failed,omitempty"`
@@ -574,6 +575,9 @@ type LiveNodeView struct {
 	WindowBytes       int64                 `json:"window_bytes"`
 	WindowAvgSpeedBps int64                 `json:"window_avg_speed_bps"`
 	ActiveAvgSpeedBps int64                 `json:"active_avg_speed_bps"`
+	Active24hSpeedBps int64                 `json:"active_24h_speed_bps"`
+	LiveSpeedBps      int64                 `json:"live_speed_bps"`
+	RecentSpeedBps    int64                 `json:"recent_speed_bps,omitempty"`
 	Availability      []ProjectAvailability `json:"availability,omitempty"`
 }
 
@@ -603,6 +607,8 @@ type OverviewResp struct {
 	LastFailedAt       *time.Time       `json:"last_failed_at,omitempty"`
 	WindowAvgSpeedBps  int64            `json:"window_avg_speed_bps"`
 	ActiveAvgSpeedBps  int64            `json:"active_avg_speed_bps"`
+	Active24hSpeedBps  int64            `json:"active_24h_speed_bps"`
+	LiveSpeedBps       int64            `json:"live_speed_bps"`
 	WindowPeakSpeedBps int64            `json:"window_peak_speed_bps"`
 	TodayCompleted     int64            `json:"today_completed"`
 	TodayBytes         int64            `json:"today_bytes"`

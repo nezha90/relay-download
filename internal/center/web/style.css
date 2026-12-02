@@ -2031,3 +2031,59 @@ input[type="checkbox"], input[type="radio"] {
   border-radius: 8px;
   font-size: 12.5px;
 }
+
+/* ---------------- Dashboard Priority Receiver / Dispatch Overview ---------------- */
+.dash-nodes-stack {
+  display: flex;
+  flex-direction: column;
+  gap: 14px;
+  margin-bottom: 18px;
+}
+.dash-node-card {
+  padding: 14px 16px;
+}
+.dash-node-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 12px;
+  flex-wrap: wrap;
+  margin-bottom: 10px;
+}
+.dash-node-head-left {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  flex-wrap: wrap;
+}
+.dash-node-head h3 {
+  margin: 0;
+  font-size: 15px;
+}
+.dash-node-summary {
+  display: inline-flex;
+  align-items: center;
+  gap: 10px;
+  flex-wrap: wrap;
+  font-size: 12.5px;
+  color: var(--text-soft);
+  padding: 3px 10px;
+  border-radius: 999px;
+  background: rgba(15, 23, 42, 0.75);
+  border: 1px solid var(--border);
+}
+.dash-node-table {
+  font-size: 13px;
+}
+.dash-node-table th,
+.dash-node-table td {
+  padding: 9px 10px;
+}
+.speed-live-val {
+  color: var(--green-soft);
+  font-weight: 650;
+}
+.speed-live-idle {
+  color: var(--muted);
+  font-weight: 500;
+}

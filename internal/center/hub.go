@@ -67,6 +67,29 @@ type bSub struct {
 	cancel context.CancelFunc
 }
 
+const liveSpeedWindowSec = 60
+
+type liveTuple struct {
+	projectID string
+	aNodeID   string
+	bNodeID   string
+}
+
+type liveRingSlot struct {
+	sec   int64
+	bytes map[liveTuple]int64
+}
+
+// LiveSpeedReport holds exact, additive 60-second rolling throughput (bytes/sec)
+// across total, per-dispatch-node, per-receiver-node, and per-project dimensions.
+type LiveSpeedReport struct {
+	Warm      bool
+	TotalBps  int64
+	ByA       map[string]int64
+	ByB       map[string]int64
+	ByProject map[string]int64
+}
+
 // Hub maintains purely in-memory live availability and B wakeup SSE subscribers.
 // No file lists are stored here; only per-(project, A-node) ready counts.
 type Hub struct {
@@ -76,6 +99,10 @@ type Hub struct {
 	bNodes         map[string]*LiveBState
 	// projectID -> bNodeID -> wakeup subscription
 	bSubs map[string]map[string]*bSub
+
+	liveMu    sync.Mutex
+	startedAt time.Time
+	liveRing  [liveSpeedWindowSec]liveRingSlot
 }
 
 func NewHub(offlineTimeout time.Duration) *Hub {
@@ -84,7 +111,125 @@ func NewHub(offlineTimeout time.Duration) *Hub {
 		aNodes:         make(map[string]*LiveAState),
 		bNodes:         make(map[string]*LiveBState),
 		bSubs:          make(map[string]map[string]*bSub),
+		startedAt:      time.Now().UTC(),
 	}
+}
+
+// RecordLiveCompleted appends newly deduplicated completed transfer bytes into the 60s sliding ring.
+func (h *Hub) RecordLiveCompleted(events []protocol.SummaryEvent, now time.Time) {
+	if len(events) == 0 {
+		return
+	}
+	if now.IsZero() {
+		now = time.Now().UTC()
+	}
+	sec := now.Unix()
+	idx := int(((sec % liveSpeedWindowSec) + liveSpeedWindowSec) % liveSpeedWindowSec)
+
+	h.liveMu.Lock()
+	defer h.liveMu.Unlock()
+	slot := &h.liveRing[idx]
+	if slot.sec != sec || slot.bytes == nil {
+		slot.sec = sec
+		slot.bytes = make(map[liveTuple]int64, 8)
+	}
+	for _, ev := range events {
+		if ev.EventType != protocol.EventCompleted || ev.Bytes <= 0 {
+			continue
+		}
+		k := liveTuple{
+			projectID: ev.ProjectID,
+			aNodeID:   ev.ANodeID,
+			bNodeID:   ev.BNodeID,
+		}
+		slot.bytes[k] += ev.Bytes
+	}
+}
+
+// LiveSpeedSnapshot computes exact 60-second sliding real-time speeds scoped to allowedProjects and projectFilter.
+func (h *Hub) LiveSpeedSnapshot(now time.Time, scopeRestricted bool, allowedProjects []string, projectFilter string) LiveSpeedReport {
+	if now.IsZero() {
+		now = time.Now().UTC()
+	}
+	rep := LiveSpeedReport{
+		ByA:       make(map[string]int64),
+		ByB:       make(map[string]int64),
+		ByProject: make(map[string]int64),
+	}
+
+	h.liveMu.Lock()
+	uptime := now.Unix() - h.startedAt.Unix()
+	rep.Warm = uptime >= 15
+	if scopeRestricted && len(allowedProjects) == 0 {
+		h.liveMu.Unlock()
+		return rep
+	}
+
+	var allowedSet map[string]struct{}
+	if len(allowedProjects) > 0 {
+		allowedSet = make(map[string]struct{}, len(allowedProjects))
+		for _, p := range allowedProjects {
+			allowedSet[p] = struct{}{}
+		}
+	}
+
+	denom := uptime
+	if denom < 5 {
+		denom = 5
+	}
+	if denom > liveSpeedWindowSec {
+		denom = liveSpeedWindowSec
+	}
+	nowSec := now.Unix()
+	minSec := nowSec - liveSpeedWindowSec + 1
+
+	var totalBytes int64
+	aBytes := make(map[string]int64)
+	bBytes := make(map[string]int64)
+	pBytes := make(map[string]int64)
+
+	for i := range h.liveRing {
+		slot := &h.liveRing[i]
+		if slot.sec < minSec || slot.sec > nowSec || len(slot.bytes) == 0 {
+			continue
+		}
+		for k, b := range slot.bytes {
+			if b <= 0 {
+				continue
+			}
+			if allowedSet != nil {
+				if _, ok := allowedSet[k.projectID]; !ok {
+					continue
+				}
+			}
+			if projectFilter != "" && k.projectID != projectFilter {
+				continue
+			}
+			totalBytes += b
+			if k.aNodeID != "" {
+				aBytes[k.aNodeID] += b
+			}
+			if k.bNodeID != "" {
+				bBytes[k.bNodeID] += b
+			}
+			if k.projectID != "" {
+				pBytes[k.projectID] += b
+			}
+		}
+	}
+	h.liveMu.Unlock()
+
+	rep.TotalBps = totalBytes / denom
+	for id, b := range aBytes {
+		rep.ByA[id] = b / denom
+	}
+	for id, b := range bBytes {
+		rep.ByB[id] = b / denom
+	}
+	for id, b := range pBytes {
+		rep.ByProject[id] = b / denom
+	}
+	return rep
 }
 
 func (h *Hub) UpdateA(hb protocol.AgentAHeartbeatReq) {

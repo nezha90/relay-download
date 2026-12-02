@@ -775,16 +775,21 @@ func (s *Store) DeleteNode(ctx context.Context, id string) error {
 
 // RecordSummaryEvents idempotently aggregates summary events into stats_daily and stats_project_total.
 func (s *Store) RecordSummaryEvents(ctx context.Context, events []protocol.SummaryEvent) (int, error) {
+	applied, err := s.RecordSummaryEventsApplied(ctx, events)
+	return len(applied), err
+}
+
+func (s *Store) RecordSummaryEventsApplied(ctx context.Context, events []protocol.SummaryEvent) ([]protocol.SummaryEvent, error) {
 	if len(events) == 0 {
-		return 0, nil
+		return nil, nil
 	}
 	tx, err := s.db.BeginTx(ctx, nil)
 	if err != nil {
-		return 0, err
+		return nil, err
 	}
 	defer tx.Rollback()
 
-	applied := 0
+	applied := make([]protocol.SummaryEvent, 0, len(events))
 	for _, ev := range events {
 		if ev.EventID == "" || ev.ProjectID == "" {
 			continue
@@ -795,7 +800,7 @@ func (s *Store) RecordSummaryEvents(ctx context.Context, events []protocol.Summa
 		}
 		res, err := tx.ExecContext(ctx, `INSERT OR IGNORE INTO event_dedup (event_id, created_at) VALUES (?, ?)`, ev.EventID, ts)
 		if err != nil {
-			return 0, err
+			return nil, err
 		}
 		rows, _ := res.RowsAffected()
 		if rows == 0 {
@@ -829,7 +834,7 @@ ON CONFLICT(date, project_id, a_node_id) DO UPDATE SET
 	total_duration_ms = total_duration_ms + excluded.total_duration_ms
 `, day, ev.ProjectID, ev.ANodeID, up, cmp, fail, bytes, dur)
 		if err != nil {
-			return 0, err
+			return nil, err
 		}
 
 		bucketTs := (ts.UTC().Unix() / BaseIntervalSec) * BaseIntervalSec
@@ -844,7 +849,7 @@ ON CONFLICT(bucket_ts, project_id, a_node_id, b_node_id) DO UPDATE SET
 	total_duration_ms = total_duration_ms + excluded.total_duration_ms
 `, bucketTs, ev.ProjectID, ev.ANodeID, ev.BNodeID, up, cmp, fail, bytes, dur)
 		if err != nil {
-			return 0, err
+			return nil, err
 		}
 
 		_, err = tx.ExecContext(ctx, `
@@ -858,13 +863,13 @@ ON CONFLICT(project_id) DO UPDATE SET
 	total_duration_ms = total_duration_ms + excluded.total_duration_ms
 `, ev.ProjectID, up, cmp, fail, bytes, dur)
 		if err != nil {
-			return 0, err
+			return nil, err
 		}
-		applied++
+		applied = append(applied, ev)
 	}
 
 	if err := tx.Commit(); err != nil {
-		return 0, err
+		return nil, err
 	}
 	return applied, nil
 }
@@ -1222,10 +1227,21 @@ func (s *Store) GetWindowEntityStatsScoped(ctx context.Context, now time.Time, h
 	}
 	windowSec := int64(hours) * 3600
 	nowUnix := now.Unix()
-	startSlot := ((nowUnix - windowSec) / BaseIntervalSec) * BaseIntervalSec
+	// Align exact slot count with QueryIntervalStats so activeSec never exceeds totalElapsedSec
+	// (preventing ActiveAvgSpeedBps from ever dipping below WindowAvgSpeedBps).
+	lastSlot := (nowUnix / BaseIntervalSec) * BaseIntervalSec
+	nSlots := int(windowSec / BaseIntervalSec)
+	if nSlots < 1 {
+		nSlots = 1
+	}
+	firstSlot := lastSlot - int64(nSlots-1)*BaseIntervalSec
+	totalElapsedSec := (lastSlot - firstSlot) + effectiveBucketSec(lastSlot, BaseIntervalSec, nowUnix)
+	if totalElapsedSec <= 0 {
+		totalElapsedSec = BaseIntervalSec
+	}
 
-	where := []string{"bucket_ts >= ?"}
-	args := []any{startSlot}
+	where := []string{"bucket_ts >= ?", "bucket_ts <= ?"}
+	args := []any{firstSlot, lastSlot}
 	if len(allowedProjects) > 0 {
 		where = append(where, "project_id IN ("+sqlPlaceholders(len(allowedProjects))+")")
 		for _, pid := range allowedProjects {
@@ -1246,9 +1262,9 @@ GROUP BY bucket_ts, project_id, a_node_id, b_node_id
 	}
 	defer rows.Close()
 
-	// Recent activity covers the last 10 minutes (current + previous 5-minute bucket) so live projects
-	// never drop out across a 5-minute bucket boundary.
-	recentCutoff := ((nowUnix - 2*BaseIntervalSec) / BaseIntervalSec) * BaseIntervalSec
+	// Recent activity covers the current + previous 5-minute bucket (5-10 min window) so live
+	// speeds smoothly bridge restarts and 5-minute bucket boundaries.
+	recentCutoff := lastSlot - BaseIntervalSec
 
 	type accum struct {
 		cmp, fail, bytes int64
@@ -1326,7 +1342,7 @@ GROUP BY bucket_ts, project_id, a_node_id, b_node_id
 				Completed:         ac.cmp,
 				Failed:            ac.fail,
 				Bytes:             ac.bytes,
-				WindowAvgSpeedBps: ac.bytes / windowSec,
+				WindowAvgSpeedBps: ac.bytes / totalElapsedSec,
 				RecentBytes:       ac.recentBytes,
 				RecentFailed:      ac.recentFail,
 			}
