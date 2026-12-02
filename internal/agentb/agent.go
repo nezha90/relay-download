@@ -191,16 +191,23 @@ func New(cfg *Config, logger *slog.Logger) (*Agent, error) {
 		KeepAlive: 30 * time.Second,
 	}
 	makeAPIClient := func() *http.Client {
+		// Use TLS 1.3 + HTTP/1.1 multi-socket keep-alive pool for control-plane RPCs
+		// (claim-batch, batch-ack, discover, renew, heartbeat) so a single lossy TCP socket
+		// never HoL-blocks all concurrent control requests to a dispatch node.
+		apiTLS := clientTLS.Clone()
+		apiTLS.NextProtos = []string{"http/1.1"}
+		apiTLS.ClientSessionCache = tls.NewLRUClientSessionCache(64)
 		return &http.Client{
-			Timeout: 15 * time.Second,
+			Timeout: 25 * time.Second,
 			Transport: &http.Transport{
 				DialContext:           fastDialer.DialContext,
-				TLSClientConfig:       clientTLS.Clone(),
-				ForceAttemptHTTP2:     true,
-				MaxIdleConns:          32,
+				TLSClientConfig:       apiTLS,
+				ForceAttemptHTTP2:     false,
+				TLSNextProto:          make(map[string]func(authority string, c *tls.Conn) http.RoundTripper),
+				MaxIdleConns:          64,
 				MaxIdleConnsPerHost:   16,
 				IdleConnTimeout:       apiIdleTimeout,
-				TLSHandshakeTimeout:   8 * time.Second,
+				TLSHandshakeTimeout:   5 * time.Second,
 				ResponseHeaderTimeout: 10 * time.Second,
 			},
 		}
@@ -403,12 +410,9 @@ func (a *Agent) rotateAPIClient(expected *http.Client) {
 }
 
 func (a *Agent) doAPI(req *http.Request) (*http.Response, error) {
-	cli := a.getAPIClient()
-	resp, err := cli.Do(req)
-	if err != nil && req.Context().Err() == nil {
-		a.rotateAPIClient(cli)
-	}
-	return resp, err
+	// With HTTP/1.1 multi-socket pooling, Go's Transport automatically discards only the failed
+	// socket without tearing down healthy keep-alive pools to Center or other dispatch nodes.
+	return a.getAPIClient().Do(req)
 }
 
 func (a *Agent) nextStreamClient() *http.Client {
@@ -1259,21 +1263,46 @@ func (a *Agent) adaptiveLoop(ctx context.Context) {
 	if a.adaptive == nil {
 		return
 	}
-	const interval = 10 * time.Second
-	ticker := time.NewTicker(interval)
+	const (
+		evalInterval   = 10 * time.Second
+		sampleInterval = 1 * time.Second
+	)
+	ticker := time.NewTicker(sampleInterval)
 	defer ticker.Stop()
 
 	prevLimit := a.adaptive.Snapshot().EffectiveConcurrent
 	prevState := a.adaptive.Snapshot().State
+	var (
+		sumInFlight int
+		samples     int
+		lastEval    = time.Now()
+	)
 	for {
 		select {
 		case <-ctx.Done():
 			return
-		case <-ticker.C:
+		case now := <-ticker.C:
 			if a.paused.Load() || a.awaitingDisk() {
+				sumInFlight = 0
+				samples = 0
+				lastEval = now
 				continue
 			}
-			snap := a.adaptive.Evaluate(interval, a.workGate.InFlight(), a.pendingAckCount.Load())
+			sumInFlight += a.workGate.InFlight()
+			samples++
+			if now.Sub(lastEval) < evalInterval {
+				continue
+			}
+			dt := now.Sub(lastEval)
+			windowInFlight := a.workGate.InFlight()
+			if samples > 0 {
+				windowInFlight = (sumInFlight + samples/2) / samples
+			}
+			sumInFlight = 0
+			samples = 0
+			lastEval = now
+
+			snap := a.adaptive.Evaluate(dt, windowInFlight, a.pendingAckCount.Load())
 			if snap.EffectiveConcurrent != prevLimit || snap.State != prevState {
 				if a.logger != nil {
 					a.logger.Info("adaptive concurrency adjusted",
@@ -2082,9 +2111,16 @@ func (a *Agent) availableDiskFor(dir string) uint64 {
 	return usable
 }
 
+var (
+	discoverRPCTimeout = 5 * time.Second
+	claimRPCTimeout    = 5 * time.Second
+)
+
 func (a *Agent) discover(ctx context.Context, projectID string) (*protocol.DiscoverResp, error) {
+	reqCtx, cancel := context.WithTimeout(ctx, discoverRPCTimeout)
+	defer cancel()
 	u := strings.TrimRight(a.cfg.CenterURL, "/") + "/api/v1/b/discover?project=" + url.QueryEscape(projectID)
-	req, err := http.NewRequestWithContext(ctx, http.MethodGet, u, nil)
+	req, err := http.NewRequestWithContext(reqCtx, http.MethodGet, u, nil)
 	if err != nil {
 		return nil, err
 	}
@@ -2117,8 +2153,10 @@ func (a *Agent) claimBatchFromA(ctx context.Context, cand protocol.DiscoverCandi
 		LeaseTTLSec:        leaseTTLSec,
 		MaxCount:           maxCount,
 	})
+	reqCtx, cancel := context.WithTimeout(ctx, claimRPCTimeout)
+	defer cancel()
 	u := strings.TrimRight(cand.PublicAddr, "/") + "/api/v1/claim-batch"
-	req, err := http.NewRequestWithContext(ctx, http.MethodPost, u, bytes.NewReader(body))
+	req, err := http.NewRequestWithContext(reqCtx, http.MethodPost, u, bytes.NewReader(body))
 	if err != nil {
 		return nil, 0, err
 	}
@@ -2159,8 +2197,10 @@ func (a *Agent) claimFromA(ctx context.Context, cand protocol.DiscoverCandidate,
 		AvailableDiskBytes: availDisk,
 		LeaseTTLSec:        leaseTTLSec,
 	})
+	reqCtx, cancel := context.WithTimeout(ctx, claimRPCTimeout)
+	defer cancel()
 	u := strings.TrimRight(cand.PublicAddr, "/") + "/api/v1/claim"
-	req, err := http.NewRequestWithContext(ctx, http.MethodPost, u, bytes.NewReader(body))
+	req, err := http.NewRequestWithContext(reqCtx, http.MethodPost, u, bytes.NewReader(body))
 	if err != nil {
 		return nil, 0, err
 	}

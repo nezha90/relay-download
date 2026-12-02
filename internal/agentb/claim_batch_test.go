@@ -3,6 +3,7 @@ package agentb
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"log/slog"
 	"net/http"
 	"net/http/httptest"
@@ -11,6 +12,7 @@ import (
 	"testing"
 	"time"
 
+	"relay-download/internal/pki"
 	"relay-download/internal/protocol"
 	"relay-download/internal/transfer"
 )
@@ -333,5 +335,78 @@ func TestRecordPeerBackpressureIsolatesSingleThrottledPeer(t *testing.T) {
 	snap2 := adaptive.Evaluate(5*time.Second, snap.EffectiveConcurrent, 0)
 	if snap2.State != "backoff" || snap2.EffectiveConcurrent >= snap.EffectiveConcurrent {
 		t.Fatalf("expected global backoff when all peers are throttled, got %+v", snap2)
+	}
+}
+
+func TestAPIClientHTTP11PoolAndClaimTimeout(t *testing.T) {
+	dir := t.TempDir()
+	caCert := filepath.Join(dir, "ca.crt")
+	caKey := filepath.Join(dir, "ca.key")
+	if err := pki.InitCA(caCert, caKey, "agentb-h1-api-ca", 365); err != nil {
+		t.Fatalf("InitCA: %v", err)
+	}
+
+	cfg := &Config{
+		NodeID:      "rx-h1-api",
+		CenterURL:   "https://127.0.0.1:8440",
+		CenterToken: "tok",
+		CACert:      caCert,
+		StorageDirs: []string{filepath.Join(dir, "disk")},
+		StateDir:    filepath.Join(dir, "state"),
+	}
+	cfg.ApplyDefaults()
+	ag, err := New(cfg, slog.Default())
+	if err != nil {
+		t.Fatalf("New: %v", err)
+	}
+	defer ag.store.Close()
+
+	tr, ok := ag.getAPIClient().Transport.(*http.Transport)
+	if !ok {
+		t.Fatalf("expected *http.Transport on apiClient, got %T", ag.getAPIClient().Transport)
+	}
+	if tr.ForceAttemptHTTP2 {
+		t.Fatalf("expected control-plane apiClient to disable HTTP/2 to avoid HoL blocking")
+	}
+	if tr.MaxIdleConnsPerHost < 16 {
+		t.Fatalf("expected apiClient MaxIdleConnsPerHost >= 16, got %d", tr.MaxIdleConnsPerHost)
+	}
+	if tr.TLSClientConfig == nil || len(tr.TLSClientConfig.NextProtos) != 1 || tr.TLSClientConfig.NextProtos[0] != "http/1.1" {
+		t.Fatalf("expected apiClient ALPN NextProtos=[http/1.1], got %+v", tr.TLSClientConfig)
+	}
+	if tr.TLSClientConfig.ClientSessionCache == nil {
+		t.Fatalf("expected apiClient TLS ClientSessionCache to be enabled")
+	}
+
+	// Verify claimBatchFromA bounds stalled dispatch peers via claimRPCTimeout.
+	origTimeout := claimRPCTimeout
+	claimRPCTimeout = 80 * time.Millisecond
+	t.Cleanup(func() { claimRPCTimeout = origTimeout })
+
+	release := make(chan struct{})
+	slowSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		select {
+		case <-release:
+		case <-r.Context().Done():
+		}
+	}))
+	defer func() {
+		close(release)
+		slowSrv.Close()
+	}()
+	ag.apiClient = slowSrv.Client()
+
+	start := time.Now()
+	_, _, err = ag.claimBatchFromA(context.Background(), protocol.DiscoverCandidate{
+		ANodeID:    "a-slow",
+		PublicAddr: slowSrv.URL,
+		AccessJWT:  "jwt",
+	}, "p1", 1<<30, 300, 16)
+	elapsed := time.Since(start)
+	if !errors.Is(err, context.DeadlineExceeded) {
+		t.Fatalf("expected DeadlineExceeded from stalled peer, got %v", err)
+	}
+	if elapsed > 1*time.Second {
+		t.Fatalf("claimBatchFromA took too long to time out: %v", elapsed)
 	}
 }
