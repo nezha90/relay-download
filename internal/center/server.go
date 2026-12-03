@@ -288,19 +288,27 @@ func (s *Server) Shutdown(ctx context.Context) error {
 }
 
 func (s *Server) dedupCleanupLoop(ctx context.Context) {
-	ticker := time.NewTicker(1 * time.Hour)
+	runOnce := func() {
+		if err := s.store.CleanupOldDedup(ctx, 6*time.Hour); err != nil {
+			s.logger.Warn("cleanup dedup failed", "err", err)
+		}
+		if err := s.store.CleanupOldIntervals(ctx, 31*24*time.Hour); err != nil {
+			s.logger.Warn("cleanup interval stats failed", "err", err)
+		}
+	}
+	// Run an initial cleanup shortly after boot so restarts prune stale dedup rows promptly.
+	initTimer := time.NewTimer(1 * time.Minute)
+	defer initTimer.Stop()
+	ticker := time.NewTicker(30 * time.Minute)
 	defer ticker.Stop()
 	for {
 		select {
 		case <-ctx.Done():
 			return
+		case <-initTimer.C:
+			runOnce()
 		case <-ticker.C:
-			if err := s.store.CleanupOldDedup(ctx, 24*time.Hour); err != nil {
-				s.logger.Warn("cleanup dedup failed", "err", err)
-			}
-			if err := s.store.CleanupOldIntervals(ctx, 31*24*time.Hour); err != nil {
-				s.logger.Warn("cleanup interval stats failed", "err", err)
-			}
+			runOnce()
 		}
 	}
 }

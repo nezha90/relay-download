@@ -98,3 +98,44 @@ func TestAdaptiveControllerProbeCruiseBackoffAndManual(t *testing.T) {
 		t.Fatalf("unexpected manual override snapshot: %+v", s5)
 	}
 }
+
+func TestAdaptiveStepsDownFromMaxCapOnSevereGoodputCollapseAndRecovers(t *testing.T) {
+	wg := NewDynamicGate(300)
+	sg := NewDynamicGate(600)
+	ac := NewAdaptiveController(protocol.ConcurrencyAuto, 300, 600, 64, wg, sg)
+
+	// Climb cleanly to maxCap=300 at ~100 MB/s (1000 MB per 10s).
+	for i := 0; i < 6; i++ {
+		snap := ac.Snapshot()
+		ac.RecordBytes(int64(700+i*80) * 1024 * 1024)
+		ac.RecordCompleted()
+		ac.Evaluate(10*time.Second, snap.EffectiveConcurrent, 0)
+	}
+	top := ac.Snapshot()
+	if top.EffectiveConcurrent != 300 || top.State != "cruising" {
+		t.Fatalf("expected cruising at 300/300, got %+v", top)
+	}
+
+	// Simulate severe WAN packet-loss collapse down to ~15 MB/s (150 MB per 10s) with zero 503s.
+	var after AdaptiveSnapshot
+	for i := 0; i < 4; i++ {
+		ac.RecordBytes(150 * 1024 * 1024)
+		ac.RecordCompleted()
+		after = ac.Evaluate(10*time.Second, 290, 0)
+	}
+	if after.EffectiveConcurrent >= 240 {
+		t.Fatalf("expected proactive step-down from 300 on >45%% collapse, got %+v", after)
+	}
+
+	// Simulate congestion clearing: after cooldown + periodic re-probe, controller climbs back to 300.
+	for i := 0; i < 15; i++ {
+		cur := ac.Snapshot()
+		ac.RecordBytes(int64(800+i*40) * 1024 * 1024)
+		ac.RecordCompleted()
+		ac.Evaluate(10*time.Second, cur.EffectiveConcurrent, 0)
+	}
+	recovered := ac.Snapshot()
+	if recovered.EffectiveConcurrent != 300 {
+		t.Fatalf("expected controller to recover back to 300 after congestion clears, got %+v", recovered)
+	}
+}

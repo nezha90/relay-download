@@ -473,6 +473,29 @@ func (c *AdaptiveController) Evaluate(dt time.Duration, inFlight int, pendingAck
 				c.sweetSpot = c.currentConc
 			}
 		}
+		// Ceiling congestion escape: if pinned at maxCap while throughput severely collapses
+		// (e.g., high-loss WAN peak causing heavy TCP retransmissions without HTTP 503s),
+		// proactively step down to relieve self-inflicted queueing; periodic upward re-probes
+		// reclaim maxCap as soon as network conditions recover.
+		if c.currentConc >= c.maxCap && c.currentConc > c.minConc &&
+			c.lowGoodputStreak >= 3 && c.bestGoodput > 0 && c.ewmaGoodput < c.bestGoodput*0.55 {
+			next := int(math.Floor(float64(c.currentConc) * 0.55))
+			if next < c.minConc {
+				next = c.minConc
+			}
+			c.currentConc = next
+			c.sweetSpot = next
+			c.bestGoodput = c.ewmaGoodput
+			c.probeBaseGoodput = c.ewmaGoodput
+			c.cooldownEpochs = 1
+			c.cruiseEpochs = 0
+			c.lowGoodputStreak = 0
+			c.cliffStreak = 0
+			c.reason = "满载吞吐骤降，主动降载避拥塞"
+			c.currentStreams = computeStreamLimit(c.currentConc, c.streamRatio, max(c.localMaxStreams, c.maxCap), c.suggestedStreamCap)
+			c.applyGatesLocked()
+			return c.snapshotLocked()
+		}
 		// Re-probe periodically (every 6 epochs ~60s) or promptly if sustained throughput dip while saturated.
 		if c.currentConc < c.maxCap && (c.cruiseEpochs >= 6 || c.lowGoodputStreak >= 2) {
 			c.cruiseEpochs = 0

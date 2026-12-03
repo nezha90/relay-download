@@ -72,7 +72,7 @@ func OpenStore(dbPath string) (*Store, error) {
 	if err := os.MkdirAll(filepath.Dir(dbPath), 0o755); err != nil {
 		return nil, err
 	}
-	dsn := fmt.Sprintf("file:%s?_pragma=journal_mode(WAL)&_pragma=busy_timeout(5000)&_pragma=foreign_keys(ON)", dbPath)
+	dsn := fmt.Sprintf("file:%s?_pragma=journal_mode(WAL)&_pragma=busy_timeout(5000)&_pragma=foreign_keys(ON)&_pragma=journal_size_limit(67108864)", dbPath)
 	db, err := sql.Open("sqlite", dsn)
 	if err != nil {
 		return nil, fmt.Errorf("open center sqlite: %w", err)
@@ -954,8 +954,29 @@ ORDER BY date ASC
 
 func (s *Store) CleanupOldDedup(ctx context.Context, retention time.Duration) error {
 	cutoff := time.Now().UTC().Add(-retention)
-	_, err := s.db.ExecContext(ctx, `DELETE FROM event_dedup WHERE created_at < ?`, cutoff)
-	return err
+	const batchSize = 20000
+	var totalDeleted int64
+	for {
+		if err := ctx.Err(); err != nil {
+			return err
+		}
+		res, err := s.db.ExecContext(ctx, `
+DELETE FROM event_dedup
+WHERE rowid IN (SELECT rowid FROM event_dedup WHERE created_at < ? LIMIT ?)
+`, cutoff, batchSize)
+		if err != nil {
+			return err
+		}
+		n, _ := res.RowsAffected()
+		totalDeleted += n
+		if n < batchSize {
+			break
+		}
+	}
+	if totalDeleted > 0 {
+		_, _ = s.db.ExecContext(ctx, `PRAGMA wal_checkpoint(TRUNCATE)`)
+	}
+	return nil
 }
 
 func (s *Store) CleanupOldIntervals(ctx context.Context, retention time.Duration) error {
