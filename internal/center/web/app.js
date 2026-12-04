@@ -1430,17 +1430,16 @@ function getProjectFailState(ps) {
   if (winFail === 0 && recentFail === 0 && totalFail === 0) {
     return { status: 'none', count: 0, windowCount: 0, totalCount: 0, lastFailedAt: null, resolved: true };
   }
-  const queued = ps?.queued_files || 0;
-  const uploaded = ps?.total_uploaded || 0;
-  const completed = ps?.total_completed || 0;
-  const allDelivered = queued === 0 && (uploaded === 0 || completed >= uploaded);
   const age = failAgeMs(ps?.last_failed_at);
   const withinWarnTTL = age <= RESOLVED_WARN_TTL_MS;
 
-  if ((winFail > 0 || recentFail > 0) && (queued > 0 || (!allDelivered && withinWarnTTL))) {
+  // Only mark retries as actively in-progress ("处理中") when failures actually occurred in the
+  // recent 5-10 min window (recent_failed > 0). Continuous 24x7 projects always have queued_files > 0
+  // for normal incoming uploads, so historical failures must not stay pinned as red active errors.
+  if (recentFail > 0) {
     return {
       status: 'active',
-      count: recentFail > 0 ? recentFail : winFail,
+      count: recentFail,
       windowCount: winFail,
       totalCount: totalFail,
       lastFailedAt: ps?.last_failed_at || null,
@@ -1974,7 +1973,7 @@ function renderProjectDetailModal(projectId, winHours) {
   const detailFailState = getProjectFailState(ps);
   const detailWinFailHtml = (ps.window_failed || 0) > 0
     ? (detailFailState.status === 'active'
-        ? `<div class="muted"><span class="fail-inline-err">窗口异常重试 ${esc(fmtNum(ps.window_failed))}（处理中）</span></div>`
+        ? `<div class="muted"><span class="fail-inline-err">近期异常重试 ${esc(fmtNum(detailFailState.count))}（处理中 · 窗口累计 ${esc(fmtNum(ps.window_failed))}）</span></div>`
         : `<div class="muted"><span class="fail-inline-warn">窗口重试 ${esc(fmtNum(ps.window_failed))}（已全部恢复）</span></div>`)
     : '<div class="muted">窗口无失败重试</div>';
   const detailTotalFailTxt = (ps.total_failed || 0) > 0
