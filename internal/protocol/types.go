@@ -12,6 +12,7 @@ const (
 	HeaderLocalToken     = "X-Local-Token"
 	HeaderCenterSecret   = "X-Center-Secret"
 	HeaderAdminToken     = "X-Admin-Token"
+	HeaderInternalToken  = "X-Internal-Token"
 	HeaderProject        = "X-Project"
 	HeaderFilename       = "X-Filename"
 	HeaderExpectedSHA256 = "X-Expected-SHA256"
@@ -790,4 +791,72 @@ type AgentAScriptResp struct {
 	PublicAddr   string `json:"public_addr"`
 	LocalToken   string `json:"local_token"`
 	RotatedToken string `json:"rotated_token,omitempty"`
+}
+
+// --- Internal Service-to-Service API (e.g. titan-api apiserver / scheduler) ---
+
+type InternalProjectSyncReq struct {
+	ProjectID      string   `json:"project_id"`
+	Name           string   `json:"name,omitempty"`
+	Description    string   `json:"description,omitempty"`
+	AccountIDs     []string `json:"account_ids,omitempty"`
+	ConflictPolicy string   `json:"conflict_policy,omitempty"`
+	Source         string   `json:"source,omitempty"`
+}
+
+type InternalProjectSyncResp struct {
+	ProjectID       string   `json:"project_id"`
+	Name            string   `json:"name"`
+	Created         bool     `json:"created"`
+	AccountIDs      []string `json:"account_ids"`
+	ChangedAccounts []string `json:"changed_accounts"`
+}
+
+type InternalBacklogSummary struct {
+	TotalReadyBytes   int64   `json:"total_ready_bytes"`
+	TotalReadyCount   int     `json:"total_ready_count"`
+	TotalClaimedCount int     `json:"total_claimed_count"`
+	LiveSpeedBps      int64   `json:"live_speed_bps"`
+	OnlineANodes      int     `json:"online_a_nodes"`
+	TotalANodes       int     `json:"total_a_nodes"`
+	MaxDiskUsedPct    float64 `json:"max_disk_used_pct"`
+}
+
+type InternalProjectNodeBacklog struct {
+	NodeID       string `json:"node_id"`
+	ReadyBytes   int64  `json:"ready_bytes"`
+	ReadyCount   int    `json:"ready_count"`
+	ClaimedCount int    `json:"claimed_count"`
+}
+
+type InternalProjectBacklog struct {
+	ProjectID    string                       `json:"project_id"`
+	ProjectName  string                       `json:"project_name,omitempty"`
+	AccountIDs   []string                     `json:"account_ids"`
+	ReadyBytes   int64                        `json:"ready_bytes"`
+	ReadyCount   int                          `json:"ready_count"`
+	ClaimedCount int                          `json:"claimed_count"`
+	LiveSpeedBps int64                        `json:"live_speed_bps"`
+	Nodes        []InternalProjectNodeBacklog `json:"nodes"`
+}
+
+type InternalANodeBacklog struct {
+	NodeID         string  `json:"node_id"`
+	Name           string  `json:"name"`
+	Online         bool    `json:"online"`
+	Paused         bool    `json:"paused"`
+	DiskAlarm      bool    `json:"disk_alarm"`
+	DiskUsedPct    float64 `json:"disk_used_pct"`
+	DiskFreeBytes  uint64  `json:"disk_free_bytes"`
+	DiskTotalBytes uint64  `json:"disk_total_bytes"`
+	ReadyBytes     int64   `json:"ready_bytes"`
+	ReadyCount     int     `json:"ready_count"`
+	LiveSpeedBps   int64   `json:"live_speed_bps"`
+}
+
+type InternalBacklogResp struct {
+	GeneratedAt time.Time                `json:"generated_at"`
+	Summary     InternalBacklogSummary   `json:"summary"`
+	Projects    []InternalProjectBacklog `json:"projects"`
+	ANodes      []InternalANodeBacklog   `json:"a_nodes"`
 }

@@ -213,6 +213,7 @@ func (s *Server) handleAdminCreateAccount(w http.ResponseWriter, r *http.Request
 		protocol.WriteError(w, http.StatusInternalServerError, err.Error())
 		return
 	}
+	s.invalidateInternalMetaCache()
 	protocol.WriteJSON(w, http.StatusOK, map[string]any{
 		"account": rec,
 		"token":   rawToken,
@@ -255,6 +256,7 @@ func (s *Server) handleAdminUpdateAccount(w http.ResponseWriter, r *http.Request
 		return
 	}
 	s.disconnectCustomerNodesSSE(r.Context(), rec.ID)
+	s.invalidateInternalMetaCache()
 	protocol.WriteJSON(w, http.StatusOK, rec)
 }
 
@@ -304,6 +306,7 @@ func (s *Server) handleAdminAssignProjectAccounts(w http.ResponseWriter, r *http
 		return
 	}
 	s.disconnectCustomerNodesSSE(r.Context(), changed...)
+	s.invalidateInternalMetaCache()
 	protocol.WriteJSON(w, http.StatusOK, map[string]any{
 		"project_id":       projectID,
 		"account_ids":      req.AccountIDs,
@@ -340,5 +343,6 @@ func (s *Server) handleAdminDeleteAccount(w http.ResponseWriter, r *http.Request
 		return
 	}
 	s.disconnectCustomerNodesSSE(r.Context(), id)
+	s.invalidateInternalMetaCache()
 	w.WriteHeader(http.StatusNoContent)
 }

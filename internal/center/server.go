@@ -122,11 +122,13 @@ type Server struct {
 	trustedAdmin []netip.Prefix
 	httpServer   *http.Server
 	ln           net.Listener
-	deployMu      sync.RWMutex
-	deployTasks   map[string]*protocol.DeployTask
-	deployOrder   []string
-	knownProjects sync.Map // project_id -> struct{}, caches DB-persisted projects to avoid hot-path SQLite writes
-	closeOnce     sync.Once
+	deployMu       sync.RWMutex
+	deployTasks    map[string]*protocol.DeployTask
+	deployOrder    []string
+	knownProjects  sync.Map // project_id -> struct{}, caches DB-persisted projects to avoid hot-path SQLite writes
+	internalMetaMu sync.RWMutex
+	internalMeta   *internalMetaSnapshot
+	closeOnce      sync.Once
 }
 
 func (s *Server) ensureKnownProjects(ctx context.Context, ids []string, hints map[string]protocol.ProjectAutoHint) {
@@ -181,6 +183,9 @@ func (s *Server) ensureKnownProjects(ctx context.Context, ids []string, hints ma
 	}
 	for _, id := range missing {
 		s.knownProjects.Store(id, struct{}{})
+	}
+	if inserted > 0 || len(assigned) > 0 {
+		s.invalidateInternalMetaCache()
 	}
 	if len(missingCustomers) > 0 {
 		s.logger.Warn("auto-assign skipped unknown or non-customer accounts on project auto-creation", "projects", missing, "missing_customers", missingCustomers)
@@ -328,6 +333,10 @@ func (s *Server) routes() http.Handler {
 
 	// Shared node release download (Agent A or B pulls its own role's binary over TLS 1.3)
 	mux.HandleFunc("GET /api/v1/releases/{id}/download", s.requireNode("", s.handleNodeDownloadRelease))
+
+	// Internal service-to-service API (e.g. titan-api apiserver / scheduler)
+	mux.HandleFunc("POST /api/v1/internal/projects/sync", s.requireInternalAuth(s.handleInternalSyncProject))
+	mux.HandleFunc("GET /api/v1/internal/backlog", s.requireInternalAuth(s.handleInternalBacklog))
 
 	// Console & Admin Web UI API (interval/stage summary only; no real-time per-file proxy endpoints)
 	// requireConsole permits super-admin and customer accounts (with per-handler RBAC & scoping).
@@ -1268,6 +1277,7 @@ func (s *Server) handleAdminUpsertProject(w http.ResponseWriter, r *http.Request
 		return
 	}
 	s.knownProjects.Store(p.ID, struct{}{})
+	s.invalidateInternalMetaCache()
 	if saved, err := s.store.GetProject(r.Context(), p.ID); err == nil {
 		p = *saved
 	}
@@ -1285,6 +1295,7 @@ func (s *Server) handleAdminDeleteProject(w http.ResponseWriter, r *http.Request
 		return
 	}
 	s.knownProjects.Delete(id)
+	s.invalidateInternalMetaCache()
 	w.WriteHeader(http.StatusNoContent)
 }
 
@@ -1830,6 +1841,7 @@ func (s *Server) handleAdminCreateNode(w http.ResponseWriter, r *http.Request) {
 	}
 	// Disconnect any active SSE stream authenticated under a prior token or project set.
 	s.hub.DisconnectSSE(rec.ID)
+	s.invalidateInternalMetaCache()
 	protocol.WriteJSON(w, http.StatusOK, map[string]any{
 		"node":  rec,
 		"token": rawToken,
@@ -2053,6 +2065,7 @@ func (s *Server) handleAdminUpdateNode(w http.ResponseWriter, r *http.Request) {
 	if req.Projects != nil {
 		s.hub.UpdateNodeProjects(rec.ID, rec.Projects)
 	}
+	s.invalidateInternalMetaCache()
 	protocol.WriteJSON(w, http.StatusOK, rec)
 }
 
@@ -2082,6 +2095,7 @@ func (s *Server) handleAdminDeleteNode(w http.ResponseWriter, r *http.Request) {
 	}
 	_ = s.store.DeleteNodeUpgrade(r.Context(), nodeID)
 	s.hub.RemoveNode(nodeID)
+	s.invalidateInternalMetaCache()
 	w.WriteHeader(http.StatusNoContent)
 }
 

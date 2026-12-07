@@ -24,6 +24,7 @@ type Config struct {
 	JWTSecret         string   `yaml:"jwt_secret"`
 	CenterSecret      string   `yaml:"center_secret"`
 	AdminToken        string   `yaml:"admin_token"`
+	InternalToken     string   `yaml:"internal_token"` // optional: shared secret for /api/v1/internal/* (falls back to admin_token when empty)
 	AdminTrustedCIDRs []string `yaml:"admin_trusted_cidrs"` // optional: direct client IPs or CIDRs granted passwordless admin console access
 	NodeOfflineSec    int      `yaml:"node_offline_sec"`
 	JWTTTLSec         int      `yaml:"jwt_ttl_sec"`
