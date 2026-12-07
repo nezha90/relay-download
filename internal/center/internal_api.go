@@ -25,18 +25,28 @@ type internalMetaSnapshot struct {
 // requireInternalAuth authenticates internal service-to-service API requests.
 // It extracts the token from X-Internal-Token first, falling back to Authorization: Bearer,
 // and compares in constant time against cfg.InternalToken (or cfg.AdminToken when unset).
-// Browser Origin/CSRF checks and trusted-IP admin bypasses are intentionally skipped.
+// When no token is provided, requests directly from admin_trusted_cidrs (IP whitelist) are permitted;
+// an explicit wrong token is always rejected with 401 even from a whitelisted IP.
+// Browser Origin/CSRF checks are intentionally skipped.
 func (s *Server) requireInternalAuth(next http.HandlerFunc) http.HandlerFunc {
 	return func(w http.ResponseWriter, r *http.Request) {
 		provided := strings.TrimSpace(r.Header.Get(protocol.HeaderInternalToken))
 		if provided == "" {
 			provided = auth.ExtractBearer(r.Header.Get("Authorization"))
 		}
+		if provided == "" {
+			if s.isTrustedAdminRequest(r) {
+				next(w, r)
+				return
+			}
+			protocol.WriteError(w, http.StatusUnauthorized, "unauthorized")
+			return
+		}
 		expected := strings.TrimSpace(s.cfg.InternalToken)
 		if expected == "" {
 			expected = strings.TrimSpace(s.cfg.AdminToken)
 		}
-		if expected == "" || provided == "" || !auth.EqualConstantTime(provided, expected) {
+		if expected == "" || !auth.EqualConstantTime(provided, expected) {
 			protocol.WriteError(w, http.StatusUnauthorized, "unauthorized")
 			return
 		}

@@ -50,19 +50,38 @@ func newTestCenterServer(t *testing.T, internalToken string, trustedCIDRs []stri
 }
 
 func TestInternalAuthTokenPrecedenceAndFallback(t *testing.T) {
-	// 1. Fallback to AdminToken when InternalToken is unset; trusted CIDR must NOT bypass internal auth.
-	srvFallback := newTestCenterServer(t, "", []string{"127.0.0.1/32"})
+	// 1. Fallback to AdminToken when InternalToken is unset; whitelisted IP allowed without token,
+	//    untrusted IP rejected without token, and explicit wrong token rejected even from whitelisted IP.
+	srvFallback := newTestCenterServer(t, "", []string{"117.55.199.205/32"})
 	h1 := srvFallback.routes()
 
-	reqNoTok := httptest.NewRequest(http.MethodGet, "/api/v1/internal/backlog", nil)
-	reqNoTok.RemoteAddr = "127.0.0.1:54321"
+	reqUntrusted := httptest.NewRequest(http.MethodGet, "/api/v1/internal/backlog", nil)
+	reqUntrusted.RemoteAddr = "198.51.100.10:54321"
 	rec := httptest.NewRecorder()
-	h1.ServeHTTP(rec, reqNoTok)
+	h1.ServeHTTP(rec, reqUntrusted)
 	if rec.Code != http.StatusUnauthorized {
-		t.Fatalf("missing token even from trusted CIDR: expected 401, got %d (%s)", rec.Code, rec.Body.String())
+		t.Fatalf("missing token from untrusted IP: expected 401, got %d (%s)", rec.Code, rec.Body.String())
+	}
+
+	reqTrustedNoTok := httptest.NewRequest(http.MethodGet, "/api/v1/internal/backlog", nil)
+	reqTrustedNoTok.RemoteAddr = "117.55.199.205:54321"
+	rec = httptest.NewRecorder()
+	h1.ServeHTTP(rec, reqTrustedNoTok)
+	if rec.Code != http.StatusOK {
+		t.Fatalf("missing token from whitelisted IP: expected 200, got %d (%s)", rec.Code, rec.Body.String())
+	}
+
+	reqTrustedWrongTok := httptest.NewRequest(http.MethodGet, "/api/v1/internal/backlog", nil)
+	reqTrustedWrongTok.RemoteAddr = "117.55.199.205:54321"
+	reqTrustedWrongTok.Header.Set(protocol.HeaderInternalToken, "wrong-token")
+	rec = httptest.NewRecorder()
+	h1.ServeHTTP(rec, reqTrustedWrongTok)
+	if rec.Code != http.StatusUnauthorized {
+		t.Fatalf("explicit wrong token even from whitelisted IP: expected 401, got %d", rec.Code)
 	}
 
 	reqBearer := httptest.NewRequest(http.MethodGet, "/api/v1/internal/backlog", nil)
+	reqBearer.RemoteAddr = "198.51.100.10:54321"
 	reqBearer.Header.Set("Authorization", "Bearer admin-secret-token")
 	rec = httptest.NewRecorder()
 	h1.ServeHTTP(rec, reqBearer)
