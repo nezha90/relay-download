@@ -404,7 +404,9 @@ func (c *AdaptiveController) Evaluate(dt time.Duration, inFlight int, pendingAck
 	// 1. Hard backpressure signals -> immediate multiplicative decrease (AIMD beta = 0.80).
 	// Anchor diskLag to static configured caps (never currentConc!) to prevent death-spiral cascades
 	// when ack_batch_size is large (e.g. 384 files buffered normally every 3s).
-	highErrs := errs >= 8 && errs*3 > max64(completed, 1)
+	// Require sustained high hard-error ratio (>50% with >=16 errors/epoch) so transient WAN loss
+	// glitches never trap concurrency in a low-completion backoff spiral.
+	highErrs := errs >= 16 && errs*2 > max64(completed, 1)
 	diskLagLimit := int64(max(c.ackBatchSize*4, max(c.maxCap*4, 1024)))
 	diskLag := pendingAcks > diskLagLimit
 	if bp503 > 0 || (c.cooldownEpochs == 0 && (highErrs || diskLag)) {

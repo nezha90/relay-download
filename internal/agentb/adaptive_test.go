@@ -139,3 +139,36 @@ func TestAdaptiveStepsDownFromMaxCapOnSevereGoodputCollapseAndRecovers(t *testin
 		t.Fatalf("expected controller to recover back to 300 after congestion clears, got %+v", recovered)
 	}
 }
+
+func TestAdaptiveHighErrsResistsTransientLossWhileBackingOffOnErrorStorm(t *testing.T) {
+	wg := NewDynamicGate(300)
+	sg := NewDynamicGate(450)
+	ac := NewAdaptiveController(protocol.ConcurrencyAuto, 300, 450, 64, wg, sg)
+	startConc := ac.Snapshot().EffectiveConcurrent
+
+	// 1. Transient WAN loss glitches (10 errors vs 25 completions) must NOT trigger backoff death spiral.
+	ac.RecordBytes(100 << 20)
+	for i := 0; i < 25; i++ {
+		ac.RecordCompleted()
+	}
+	for i := 0; i < 10; i++ {
+		ac.RecordError()
+	}
+	s1 := ac.Evaluate(10*time.Second, startConc, 0)
+	if s1.State == "backoff" || s1.EffectiveConcurrent < startConc {
+		t.Fatalf("transient WAN errors should not collapse concurrency: %+v (start=%d)", s1, startConc)
+	}
+
+	// 2. Sustained severe error storm (>=16 errors and >50% of completions) must still trigger AIMD backoff.
+	ac.RecordBytes(20 << 20)
+	for i := 0; i < 20; i++ {
+		ac.RecordCompleted()
+	}
+	for i := 0; i < 16; i++ {
+		ac.RecordError()
+	}
+	s2 := ac.Evaluate(10*time.Second, s1.EffectiveConcurrent, 0)
+	if s2.State != "backoff" || s2.EffectiveConcurrent >= s1.EffectiveConcurrent {
+		t.Fatalf("severe error storm must trigger AIMD backoff: %+v (prev=%d)", s2, s1.EffectiveConcurrent)
+	}
+}

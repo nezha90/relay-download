@@ -187,7 +187,7 @@ func New(cfg *Config, logger *slog.Logger) (*Agent, error) {
 		}
 	}
 	fastDialer := &net.Dialer{
-		Timeout:   5 * time.Second,
+		Timeout:   10 * time.Second,
 		KeepAlive: 30 * time.Second,
 	}
 	makeAPIClient := func() *http.Client {
@@ -198,7 +198,7 @@ func New(cfg *Config, logger *slog.Logger) (*Agent, error) {
 		apiTLS.NextProtos = []string{"http/1.1"}
 		apiTLS.ClientSessionCache = tls.NewLRUClientSessionCache(64)
 		return &http.Client{
-			Timeout: 25 * time.Second,
+			Timeout: 30 * time.Second,
 			Transport: &http.Transport{
 				DialContext:           fastDialer.DialContext,
 				TLSClientConfig:       apiTLS,
@@ -207,8 +207,8 @@ func New(cfg *Config, logger *slog.Logger) (*Agent, error) {
 				MaxIdleConns:          64,
 				MaxIdleConnsPerHost:   16,
 				IdleConnTimeout:       apiIdleTimeout,
-				TLSHandshakeTimeout:   5 * time.Second,
-				ResponseHeaderTimeout: 10 * time.Second,
+				TLSHandshakeTimeout:   10 * time.Second,
+				ResponseHeaderTimeout: 15 * time.Second,
 			},
 		}
 	}
@@ -292,8 +292,8 @@ func New(cfg *Config, logger *slog.Logger) (*Agent, error) {
 					MaxIdleConns:          perShardPool,
 					MaxIdleConnsPerHost:   perShardPool,
 					IdleConnTimeout:       idleTimeout,
-					TLSHandshakeTimeout:   8 * time.Second,
-					ResponseHeaderTimeout: 8 * time.Second,
+					TLSHandshakeTimeout:   12 * time.Second,
+					ResponseHeaderTimeout: 15 * time.Second,
 					ReadBufferSize:        1 << 20,
 					WriteBufferSize:       256 << 10,
 				},
@@ -2112,8 +2112,8 @@ func (a *Agent) availableDiskFor(dir string) uint64 {
 }
 
 var (
-	discoverRPCTimeout = 5 * time.Second
-	claimRPCTimeout    = 5 * time.Second
+	discoverRPCTimeout = 12 * time.Second
+	claimRPCTimeout    = 12 * time.Second
 )
 
 func (a *Agent) discover(ctx context.Context, projectID string) (*protocol.DiscoverResp, error) {
@@ -2847,13 +2847,15 @@ func (a *Agent) fetchRangeWithRetry(ctx context.Context, dl ActiveDownload, f *o
 			return 0, err
 		}
 
-		// Per-attempt stall & slow-flow watchdog: if a single WAN TCP flow stalls for >12s
-		// OR degrades below 32 KB/s after 10s (ISP per-flow policer), abort this range attempt
-		// and immediately retry on a fresh TCP socket from the rotated pool.
+		// Per-attempt stall & slow-flow watchdog: if a single WAN TCP flow stalls for >15s
+		// OR degrades below 32 KB/s after 10s of body transfer (excluding TLS handshake time),
+		// abort this range attempt and immediately retry on a fresh TCP socket from the pool.
 		reqCtx, reqCancel := context.WithCancel(ctx)
 		attemptStart := time.Now()
 		var lastActivity atomic.Int64
+		var bodyStart atomic.Int64
 		var attemptBytes atomic.Int64
+		var watchdogCanceled atomic.Bool
 		lastActivity.Store(attemptStart.UnixNano())
 		watchDone := make(chan struct{})
 		go func() {
@@ -2866,15 +2868,19 @@ func (a *Agent) fetchRangeWithRetry(ctx context.Context, dl ActiveDownload, f *o
 				case <-reqCtx.Done():
 					return
 				case <-t.C:
-					if time.Since(time.Unix(0, lastActivity.Load())) > 12*time.Second {
+					if time.Since(time.Unix(0, lastActivity.Load())) > 15*time.Second {
+						watchdogCanceled.Store(true)
 						reqCancel()
 						return
 					}
 					if a.limiter == nil || a.limiter.Rate() <= 0 {
-						if elapsed := time.Since(attemptStart); elapsed > 10*time.Second {
-							if float64(attemptBytes.Load())/elapsed.Seconds() < 32*1024 {
-								reqCancel()
-								return
+						if bs := bodyStart.Load(); bs > 0 {
+							if elapsed := time.Since(time.Unix(0, bs)); elapsed > 10*time.Second {
+								if float64(attemptBytes.Load())/elapsed.Seconds() < 32*1024 {
+									watchdogCanceled.Store(true)
+									reqCancel()
+									return
+								}
 							}
 						}
 					}
@@ -2886,7 +2892,7 @@ func (a *Agent) fetchRangeWithRetry(ctx context.Context, dl ActiveDownload, f *o
 		if memBuf != nil {
 			subMem = memBuf[cur-start:]
 		}
-		written, status, streamErr := a.streamRangeOnce(reqCtx, u, dl.LeaseToken, f, cur, end, subMem, &lastActivity, &attemptBytes)
+		written, status, streamErr := a.streamRangeOnce(reqCtx, u, dl.LeaseToken, f, cur, end, subMem, &lastActivity, &bodyStart, &attemptBytes)
 		close(watchDone)
 		reqCancel()
 		a.streamGate.Release()
@@ -2900,7 +2906,7 @@ func (a *Agent) fetchRangeWithRetry(ctx context.Context, dl ActiveDownload, f *o
 		}
 		if status == http.StatusServiceUnavailable {
 			a.recordPeerBackpressure(dl.ProjectID, dl.ANodeID)
-		} else if streamErr != nil && ctx.Err() == nil && status != http.StatusConflict && status != http.StatusNotFound && status != http.StatusGone {
+		} else if streamErr != nil && ctx.Err() == nil && !watchdogCanceled.Load() && status != http.StatusConflict && status != http.StatusNotFound && status != http.StatusGone {
 			a.adaptive.RecordError()
 		}
 		if status == http.StatusConflict || status == http.StatusNotFound || status == http.StatusGone {
@@ -2927,7 +2933,7 @@ func (a *Agent) fetchRangeWithRetry(ctx context.Context, dl ActiveDownload, f *o
 	return 0, fmt.Errorf("range %d-%d exhausted retries at offset %d", start, end, cur)
 }
 
-func (a *Agent) streamRangeOnce(ctx context.Context, streamURL, leaseToken string, f *os.File, start, end int64, memBuf []byte, lastActivity *atomic.Int64, attemptBytes *atomic.Int64) (int64, int, error) {
+func (a *Agent) streamRangeOnce(ctx context.Context, streamURL, leaseToken string, f *os.File, start, end int64, memBuf []byte, lastActivity, bodyStart, attemptBytes *atomic.Int64) (int64, int, error) {
 	req, err := http.NewRequestWithContext(ctx, http.MethodGet, streamURL, nil)
 	if err != nil {
 		return 0, 0, err
@@ -2947,6 +2953,9 @@ func (a *Agent) streamRangeOnce(ctx context.Context, streamURL, leaseToken strin
 		}
 		return 0, resp.StatusCode, fmt.Errorf("range stream returned HTTP %d", resp.StatusCode)
 	}
+	nowNano := time.Now().UnixNano()
+	lastActivity.Store(nowNano)
+	bodyStart.Store(nowNano)
 
 	bufPtr := transfer.GetBuf()
 	defer transfer.PutBuf(bufPtr)
@@ -3009,7 +3018,9 @@ func (a *Agent) streamOnce(ctx context.Context, dl ActiveDownload, offset int64)
 	defer reqCancel()
 	attemptStart := time.Now()
 	var lastActivity atomic.Int64
+	var bodyStart atomic.Int64
 	var attemptBytes atomic.Int64
+	var watchdogCanceled atomic.Bool
 	lastActivity.Store(attemptStart.UnixNano())
 	watchDone := make(chan struct{})
 	defer close(watchDone)
@@ -3023,15 +3034,19 @@ func (a *Agent) streamOnce(ctx context.Context, dl ActiveDownload, offset int64)
 			case <-reqCtx.Done():
 				return
 			case <-t.C:
-				if time.Since(time.Unix(0, lastActivity.Load())) > 10*time.Second {
+				if time.Since(time.Unix(0, lastActivity.Load())) > 15*time.Second {
+					watchdogCanceled.Store(true)
 					reqCancel()
 					return
 				}
 				if a.limiter == nil || a.limiter.Rate() <= 0 {
-					if elapsed := time.Since(attemptStart); elapsed > 10*time.Second {
-						if float64(attemptBytes.Load())/elapsed.Seconds() < 32*1024 {
-							reqCancel()
-							return
+					if bs := bodyStart.Load(); bs > 0 {
+						if elapsed := time.Since(time.Unix(0, bs)); elapsed > 10*time.Second {
+							if float64(attemptBytes.Load())/elapsed.Seconds() < 32*1024 {
+								watchdogCanceled.Store(true)
+								reqCancel()
+								return
+							}
 						}
 					}
 				}
@@ -3051,7 +3066,7 @@ func (a *Agent) streamOnce(ctx context.Context, dl ActiveDownload, offset int64)
 
 	resp, err := a.nextStreamClient().Do(req)
 	if err != nil {
-		if ctx.Err() == nil {
+		if ctx.Err() == nil && !watchdogCanceled.Load() {
 			a.adaptive.RecordError()
 		}
 		return 0, "", 0, err
@@ -3069,6 +3084,9 @@ func (a *Agent) streamOnce(ctx context.Context, dl ActiveDownload, offset int64)
 		}
 		return 0, "", resp.StatusCode, fmt.Errorf("stream returned HTTP %d", resp.StatusCode)
 	}
+	nowNano := time.Now().UnixNano()
+	lastActivity.Store(nowNano)
+	bodyStart.Store(nowNano)
 
 	f, err := os.OpenFile(dl.PartPath, os.O_CREATE|os.O_RDWR, 0o644)
 	if err != nil {

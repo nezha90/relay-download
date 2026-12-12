@@ -54,6 +54,7 @@ type Agent struct {
 
 	localSrv  *http.Server
 	publicSrv *http.Server
+	pubConns  sync.Map // net.Conn -> *streamConnMeta
 
 	localLn  net.Listener
 	publicLn net.Listener
@@ -72,6 +73,7 @@ type Agent struct {
 
 	// Optional test hooks (unused in production).
 	StreamChunkHook    func(fileID string, sentTotal int64) error
+	tcpInfoHook        func(c net.Conn) (tcpConnInfo, bool)
 	UpgradeExePath     string
 	UpgradeRestartHook func(targetVersion string)
 
@@ -227,6 +229,37 @@ func (a *Agent) Start(ctx context.Context) error {
 		Handler:           a.publicRoutes(),
 		TLSConfig:         serverTLS,
 		ReadHeaderTimeout: 30 * time.Second,
+		ConnContext: func(ctx context.Context, c net.Conn) context.Context {
+			meta := &streamConnMeta{
+				createdAt: time.Now(),
+				conn:      c,
+			}
+			a.pubConns.Store(c, meta)
+			return context.WithValue(ctx, streamConnMetaKey{}, meta)
+		},
+		ConnState: func(c net.Conn, state http.ConnState) {
+			switch state {
+			case http.StateClosed, http.StateHijacked:
+				a.pubConns.Delete(c)
+			case http.StateIdle:
+				v, ok := a.pubConns.Load(c)
+				if !ok {
+					return
+				}
+				meta := v.(*streamConnMeta)
+				if !meta.isStream.Load() || meta.protoMajor.Load() != 1 || meta.retired.Load() {
+					return
+				}
+				if info, ok := a.readConnTCPInfo(c); ok && shouldRetireStreamConn(time.Since(meta.createdAt), info) {
+					if meta.retired.CompareAndSwap(false, true) {
+						// Gracefully retire loss-degraded HTTP/1.1 data-plane sockets right after
+						// finishRequest() flushes the current file so the next GET dials a fresh
+						// 5-tuple & BBR STARTUP flow without waiting for another slow file transfer.
+						_ = c.Close()
+					}
+				}
+			}
+		},
 		HTTP2: &http.HTTP2Config{
 			MaxConcurrentStreams:          1024,
 			MaxReadFrameSize:              1 << 20,
@@ -1982,6 +2015,16 @@ func (a *Agent) handleStream(w http.ResponseWriter, r *http.Request) {
 	w.Header().Set("Content-Type", "application/octet-stream")
 	w.Header().Set("Accept-Ranges", "bytes")
 	w.Header().Set("Content-Length", strconv.FormatInt(length, 10))
+	if r.ProtoMajor == 1 {
+		if meta, ok := r.Context().Value(streamConnMetaKey{}).(*streamConnMeta); ok && meta != nil {
+			meta.isStream.Store(true)
+			meta.protoMajor.Store(int32(r.ProtoMajor))
+			if info, ok := a.readConnTCPInfo(meta.conn); ok && shouldRetireStreamConn(time.Since(meta.createdAt), info) {
+				w.Header().Set("Connection", "close")
+				meta.retired.Store(true)
+			}
+		}
+	}
 	if isRange {
 		w.Header().Set("Content-Range", fmt.Sprintf("bytes %d-%d/%d", start, end, rec.Size))
 		w.WriteHeader(http.StatusPartialContent)
