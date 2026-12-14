@@ -6,6 +6,7 @@ import (
 	"context"
 	"crypto/sha256"
 	"crypto/tls"
+	"encoding/base64"
 	"encoding/binary"
 	"encoding/hex"
 	"encoding/json"
@@ -41,8 +42,9 @@ type ackBackoffState struct {
 }
 
 type cachedDiscover struct {
-	resp      *protocol.DiscoverResp
-	expiresAt time.Time
+	resp       *protocol.DiscoverResp
+	expiresAt  time.Time
+	staleUntil time.Time
 }
 
 type Agent struct {
@@ -52,6 +54,7 @@ type Agent struct {
 	apiMu         sync.RWMutex
 	apiClient     *http.Client
 	makeAPICli    func() *http.Client
+	hbClient      *http.Client
 	sseClient     *http.Client
 	streamMu      sync.RWMutex
 	streamClients []*http.Client
@@ -213,6 +216,32 @@ func New(cfg *Config, logger *slog.Logger) (*Agent, error) {
 		}
 	}
 
+	makeHBClient := func() *http.Client {
+		// Dedicated HTTP/1.1 client for Center heartbeats so a stalled/half-open keep-alive
+		// socket can be evicted and retried on a fresh TCP/CGNAT 5-tuple without disturbing
+		// healthy dispatch-node keep-alive pools in apiClient.
+		hbTLS := clientTLS.Clone()
+		hbTLS.NextProtos = []string{"http/1.1"}
+		hbTLS.ClientSessionCache = tls.NewLRUClientSessionCache(16)
+		hbDialer := &net.Dialer{
+			Timeout:   5 * time.Second,
+			KeepAlive: 15 * time.Second,
+		}
+		return &http.Client{
+			Transport: &http.Transport{
+				DialContext:           hbDialer.DialContext,
+				TLSClientConfig:       hbTLS,
+				ForceAttemptHTTP2:     false,
+				TLSNextProto:          make(map[string]func(authority string, c *tls.Conn) http.RoundTripper),
+				MaxIdleConns:          4,
+				MaxIdleConnsPerHost:   2,
+				IdleConnTimeout:       30 * time.Second,
+				TLSHandshakeTimeout:   5 * time.Second,
+				ResponseHeaderTimeout: 5 * time.Second,
+			},
+		}
+	}
+
 	makeH2StreamClient := func() *http.Client {
 		return &http.Client{
 			// No overall Timeout on streaming/SSE client; bounded by ctx cancellation.
@@ -323,6 +352,7 @@ func New(cfg *Config, logger *slog.Logger) (*Agent, error) {
 		limiter:         limiter,
 		apiClient:       makeAPIClient(),
 		makeAPICli:      makeAPIClient,
+		hbClient:        makeHBClient(),
 		sseClient:       makeSSEClient(),
 		streamClients:   streamClients,
 		makeStreamCli:   makeStreamCli,
@@ -379,6 +409,16 @@ func New(cfg *Config, logger *slog.Logger) (*Agent, error) {
 func (a *Agent) getAPIClient() *http.Client {
 	a.apiMu.RLock()
 	cli := a.apiClient
+	a.apiMu.RUnlock()
+	return cli
+}
+
+func (a *Agent) getHBClient() *http.Client {
+	a.apiMu.RLock()
+	cli := a.hbClient
+	if cli == nil {
+		cli = a.apiClient
+	}
 	a.apiMu.RUnlock()
 	return cli
 }
@@ -1611,15 +1651,67 @@ func (a *Agent) scanAllProjects(ctx context.Context) {
 	}
 }
 
+var (
+	discoverCacheTTL         = 10 * time.Second
+	discoverFailRetryBackoff = 10 * time.Second
+	discoverStaleFallbackTTL = 10 * time.Minute
+	heartbeatAttemptTimeout  = 6 * time.Second
+)
+
 func (a *Agent) invalidateDiscover(projectID string) {
 	a.discMu.Lock()
 	delete(a.discCache, projectID)
 	a.discMu.Unlock()
 }
 
-func (a *Agent) discoverCached(ctx context.Context, projectID string) (*protocol.DiscoverResp, error) {
+// expireDiscover marks the cached candidate list as due for refresh on the next scan
+// while retaining its unexpired JWTs as a stale fallback if Center is temporarily unreachable.
+func (a *Agent) expireDiscover(projectID string) {
 	a.discMu.Lock()
-	if ent, ok := a.discCache[projectID]; ok && time.Now().Before(ent.expiresAt) && ent.resp != nil && len(ent.resp.Candidates) > 0 {
+	if ent, ok := a.discCache[projectID]; ok {
+		ent.expiresAt = time.Time{}
+		a.discCache[projectID] = ent
+	}
+	a.discMu.Unlock()
+}
+
+func jwtExpiry(token string) (time.Time, bool) {
+	parts := strings.Split(token, ".")
+	if len(parts) != 3 {
+		return time.Time{}, false
+	}
+	raw, err := base64.RawURLEncoding.DecodeString(parts[1])
+	if err != nil {
+		return time.Time{}, false
+	}
+	var claims struct {
+		Exp int64 `json:"exp"`
+	}
+	if err := json.Unmarshal(raw, &claims); err != nil || claims.Exp <= 0 {
+		return time.Time{}, false
+	}
+	return time.Unix(claims.Exp, 0), true
+}
+
+func computeDiscoverStaleUntil(now time.Time, resp *protocol.DiscoverResp) time.Time {
+	var minExp time.Time
+	for _, cand := range resp.Candidates {
+		if exp, ok := jwtExpiry(cand.AccessJWT); ok {
+			if minExp.IsZero() || exp.Before(minExp) {
+				minExp = exp
+			}
+		}
+	}
+	if !minExp.IsZero() {
+		return minExp.Add(-30 * time.Second)
+	}
+	return now.Add(discoverStaleFallbackTTL)
+}
+
+func (a *Agent) discoverCached(ctx context.Context, projectID string) (*protocol.DiscoverResp, error) {
+	now := time.Now()
+	a.discMu.Lock()
+	if ent, ok := a.discCache[projectID]; ok && now.Before(ent.expiresAt) && ent.resp != nil && len(ent.resp.Candidates) > 0 {
 		resp := ent.resp
 		a.discMu.Unlock()
 		return resp, nil
@@ -1628,14 +1720,38 @@ func (a *Agent) discoverCached(ctx context.Context, projectID string) (*protocol
 
 	disc, err := a.discover(ctx, projectID)
 	if err != nil {
+		now = time.Now()
+		a.discMu.Lock()
+		if cur, ok := a.discCache[projectID]; ok && cur.resp != nil && len(cur.resp.Candidates) > 0 && now.Before(cur.staleUntil) {
+			nextRetry := now.Add(discoverFailRetryBackoff)
+			if nextRetry.After(cur.staleUntil) {
+				nextRetry = cur.staleUntil
+			}
+			cur.expiresAt = nextRetry
+			a.discCache[projectID] = cur
+			resp := cur.resp
+			a.discMu.Unlock()
+			if a.logger != nil {
+				a.logger.Warn("discover failed, falling back to unexpired cached candidates",
+					"project", projectID, "candidates", len(resp.Candidates), "err", err)
+			}
+			return resp, nil
+		}
+		a.discMu.Unlock()
 		return nil, err
 	}
 	if len(disc.Candidates) > 0 {
+		fetched := time.Now()
 		a.discMu.Lock()
 		a.discCache[projectID] = cachedDiscover{
-			resp:      disc,
-			expiresAt: time.Now().Add(10 * time.Second),
+			resp:       disc,
+			expiresAt:  fetched.Add(discoverCacheTTL),
+			staleUntil: computeDiscoverStaleUntil(fetched, disc),
 		}
+		a.discMu.Unlock()
+	} else {
+		a.discMu.Lock()
+		delete(a.discCache, projectID)
 		a.discMu.Unlock()
 	}
 	return disc, nil
@@ -1964,7 +2080,6 @@ func (a *Agent) scanProjectWithLimit(ctx context.Context, projectID string, maxS
 			if err != nil {
 				releaseSlots(reserved)
 				a.markPeerDead(cand.ANodeID, 15*time.Second)
-				a.invalidateDiscover(projectID)
 				a.logger.Warn("claim from dispatch node failed, isolating unreachable peer", "a_node", cand.ANodeID, "err", err)
 				// Only apply backoff/adaptive error if no other healthy candidates remain in this scan.
 				hasHealthyOther := false
@@ -1988,14 +2103,14 @@ func (a *Agent) scanProjectWithLimit(ctx context.Context, projectID string, maxS
 			}
 			a.clearPeerDead(cand.ANodeID)
 			a.clearAckPeerBackoff(cand.PublicAddr)
-			if status == http.StatusNoContent || len(claimed) == 0 {
-				releaseSlots(reserved)
-				break // No more ready files on this A node; try next candidate.
-			}
 			if status == http.StatusUnauthorized {
 				releaseSlots(reserved)
 				a.invalidateDiscover(projectID)
 				break // JWT expired; next scan will refresh.
+			}
+			if status == http.StatusNoContent || len(claimed) == 0 {
+				releaseSlots(reserved)
+				break // No more ready files on this A node; try next candidate.
 			}
 
 			// Track exact pre-reserved workGate slots so every TryAcquire has a 1:1 Release,
@@ -2090,8 +2205,9 @@ func (a *Agent) scanProjectWithLimit(ctx context.Context, projectID string, maxS
 		}
 	}
 	if totalClaimed == 0 && skippedThrottled == 0 {
-		// All cached candidates were empty -> clear cache so next poll/wakeup sees fresh A nodes.
-		a.invalidateDiscover(projectID)
+		// All cached candidates were empty -> trigger refresh on next scan while preserving
+		// unexpired fallback candidates in case Center is temporarily unreachable.
+		a.expireDiscover(projectID)
 	}
 	return totalClaimed
 }
@@ -2278,7 +2394,7 @@ func (a *Agent) runDownload(ctx context.Context, dl ActiveDownload) {
 			if errors.Is(chunkErr, errPeerDraining) {
 				a.logger.Warn("dispatch node shutting down during chunked download, releasing slot cleanly", "file_id", dl.FileID, "a_node", dl.ANodeID)
 				a.markPeerDead(dl.ANodeID, 20*time.Second)
-				a.invalidateDiscover(dl.ProjectID)
+				a.expireDiscover(dl.ProjectID)
 				_ = os.Remove(dl.PartPath)
 				_ = os.Remove(bitmapPath)
 				_ = a.store.DeleteActive(dl.FileID)
@@ -2301,7 +2417,6 @@ func (a *Agent) runDownload(ctx context.Context, dl ActiveDownload) {
 			if !dl.LeaseExpiresAt.IsZero() && time.Now().After(dl.LeaseExpiresAt) {
 				a.logger.Warn("chunked download failed past lease expiry, releasing slot", "file_id", dl.FileID, "a_node", dl.ANodeID, "err", chunkErr)
 				a.markPeerDead(dl.ANodeID, 15*time.Second)
-				a.invalidateDiscover(dl.ProjectID)
 				_ = os.Remove(dl.PartPath)
 				_ = os.Remove(bitmapPath)
 				_ = a.store.DeleteActive(dl.FileID)
@@ -2360,7 +2475,7 @@ func (a *Agent) runDownload(ctx context.Context, dl ActiveDownload) {
 		if errors.Is(streamErr, errPeerDraining) {
 			a.logger.Warn("dispatch node shutting down, releasing worker slot cleanly", "file_id", dl.FileID, "a_node", dl.ANodeID)
 			a.markPeerDead(dl.ANodeID, 20*time.Second)
-			a.invalidateDiscover(dl.ProjectID)
+			a.expireDiscover(dl.ProjectID)
 			_ = os.Remove(dl.PartPath)
 			_ = a.store.DeleteActive(dl.FileID)
 			return
@@ -2395,7 +2510,6 @@ func (a *Agent) runDownload(ctx context.Context, dl ActiveDownload) {
 				a.logger.Warn("dispatch node unreachable after retries, releasing worker slot to protect other downloads",
 					"file_id", dl.FileID, "a_node", dl.ANodeID, "attempts", consecutiveNoProgress, "err", streamErr)
 				a.markPeerDead(dl.ANodeID, 15*time.Second)
-				a.invalidateDiscover(dl.ProjectID)
 				_ = os.Remove(dl.PartPath)
 				_ = a.store.DeleteActive(dl.FileID)
 				return
@@ -3644,30 +3758,65 @@ func (a *Agent) sendHeartbeat(ctx context.Context) {
 	}
 	body, _ := json.Marshal(payload)
 	u := strings.TrimRight(a.cfg.CenterURL, "/") + "/api/v1/b/heartbeat"
-	req, err := http.NewRequestWithContext(ctx, http.MethodPost, u, bytes.NewReader(body))
-	if err != nil {
+	hbResp, ok := a.postHeartbeat(ctx, u, body)
+	if !ok {
 		return
 	}
-	req.Header.Set("Content-Type", "application/json")
-	req.Header.Set(protocol.HeaderNodeID, a.cfg.NodeID)
-	req.Header.Set(protocol.HeaderNodeToken, a.cfg.CenterToken)
+	a.setPaused(hbResp.Paused || (hbResp.Directive != nil && hbResp.Directive.Paused))
+	a.applyDirective(hbResp.Directive, hbResp.AllowedProjects)
+	if hbResp.Upgrade != nil && a.updater != nil {
+		a.updater.HandleDirective(ctx, hbResp.Upgrade)
+	}
+}
 
-	resp, err := a.doAPI(req)
-	if err != nil {
-		return
-	}
-	defer resp.Body.Close()
-	if resp.StatusCode >= 300 {
-		return
-	}
-	var hbResp protocol.HeartbeatResp
-	if err := json.NewDecoder(io.LimitReader(resp.Body, 256*1024)).Decode(&hbResp); err == nil {
-		a.setPaused(hbResp.Paused || (hbResp.Directive != nil && hbResp.Directive.Paused))
-		a.applyDirective(hbResp.Directive, hbResp.AllowedProjects)
-		if hbResp.Upgrade != nil && a.updater != nil {
-			a.updater.HandleDirective(ctx, hbResp.Upgrade)
+// postHeartbeat bounds each attempt to heartbeatAttemptTimeout and retries once on a fresh TCP
+// connection after evicting idle sockets, so a single half-open NAT/WAN socket cannot stall
+// heartbeats long enough to falsely trigger Center's node_offline_sec timeout.
+func (a *Agent) postHeartbeat(ctx context.Context, u string, body []byte) (protocol.HeartbeatResp, bool) {
+	cli := a.getHBClient()
+	for attempt := 0; attempt < 2; attempt++ {
+		if ctx.Err() != nil {
+			return protocol.HeartbeatResp{}, false
+		}
+		if attempt > 0 {
+			if tr, ok := cli.Transport.(*http.Transport); ok {
+				tr.CloseIdleConnections()
+			}
+		}
+		reqCtx, cancel := context.WithTimeout(ctx, heartbeatAttemptTimeout)
+		req, err := http.NewRequestWithContext(reqCtx, http.MethodPost, u, bytes.NewReader(body))
+		if err != nil {
+			cancel()
+			return protocol.HeartbeatResp{}, false
+		}
+		req.Header.Set("Content-Type", "application/json")
+		req.Header.Set(protocol.HeaderNodeID, a.cfg.NodeID)
+		req.Header.Set(protocol.HeaderNodeToken, a.cfg.CenterToken)
+
+		resp, err := cli.Do(req)
+		if err != nil {
+			cancel()
+			continue
+		}
+		var hbResp protocol.HeartbeatResp
+		status := resp.StatusCode
+		var decErr error
+		if status < 300 {
+			decErr = json.NewDecoder(io.LimitReader(resp.Body, 256*1024)).Decode(&hbResp)
+		} else {
+			_, _ = io.Copy(io.Discard, io.LimitReader(resp.Body, 4096))
+		}
+		_ = resp.Body.Close()
+		cancel()
+
+		if status < 300 && decErr == nil {
+			return hbResp, true
+		}
+		if status >= 300 && status < 500 {
+			return protocol.HeartbeatResp{}, false
 		}
 	}
+	return protocol.HeartbeatResp{}, false
 }
 
 func resolveTargetPath(destDir, relFilename, conflictPolicy, fileID string) (string, bool, error) {
