@@ -753,12 +753,42 @@
           </div>
           <div id="edit-schedule-wrap">
             <label>多项目调度策略
-              <select name="project_schedule">
+              <select name="project_schedule" id="edit-project-schedule-select">
                 <option value="fifo">按顺序逐个下完 (FIFO · 按项目创建/配置顺序依次抽干)</option>
-                <option value="fair">多项目公平轮询 (多项目均衡分摊并发与带宽)</option>
+                <option value="fair">多项目公平轮询 (默认按可用盘数自动配额，支持自定义占比)</option>
                 <option value="random">随机抢占 (兼容旧策略)</option>
               </select>
             </label>
+            <div id="edit-fifo-parallel-hint" class="quota-guard-banner hidden">
+              <div class="quota-guard-text">提示：当前为 <strong>FIFO 按顺序逐个下完</strong>，排在后面的项目需等前面项目全部抽干才会拉取；如需多项目同时并行，请切为「多项目公平轮询」。</div>
+              <button type="button" class="btn sm" id="btn-switch-sched-fair">切为公平轮询</button>
+            </div>
+            <div id="edit-project-quota-wrap" class="quota-box hidden">
+              <div class="quota-box-head">
+                <span class="quota-box-title">项目并发配额（公平轮询模式 · 空闲项目自动弹性让渡不浪费带宽）</span>
+              </div>
+              <div class="radio-row">
+                <label class="radio-opt">
+                  <input type="radio" name="edit_quota_mode" value="auto" checked />
+                  <span>按可用盘数自动分配（默认）</span>
+                </label>
+                <label class="radio-opt">
+                  <input type="radio" name="edit_quota_mode" value="custom" />
+                  <span>指定配额（自定义占比 / 权重）</span>
+                </label>
+              </div>
+              <div id="edit-quota-auto-preview" class="quota-preview-list"></div>
+              <div id="edit-quota-custom-box" class="hidden">
+                <div class="quota-custom-bar">
+                  <span class="muted">填相对权重或百分比（如 <code>50</code> / <code>50</code> 即一半一半；留空按可用盘数分配剩余比例）</span>
+                  <div class="btn-row">
+                    <button type="button" class="btn sm" id="btn-quota-equal">一半一半 / 均分</button>
+                    <button type="button" class="btn sm ghost" id="btn-quota-by-disk">按盘数填充</button>
+                  </div>
+                </div>
+                <div id="edit-quota-rows" class="quota-rows"></div>
+              </div>
+            </div>
           </div>
         </div>
 
@@ -796,6 +826,10 @@
             <span>开启同源亲和（默认开启：同素材组的音视频、.info.json、字幕等配套文件优先落入同一块盘，上方所有落盘策略均生效）</span>
           </label>
           <div id="edit-disks-section">
+            <div id="edit-disk-scope-guard" class="quota-guard-banner is-warn hidden">
+              <div class="quota-guard-text" id="edit-disk-scope-guard-text"></div>
+              <button type="button" class="btn sm primary" id="btn-fix-disk-scope">⚡ 一键加入多项目并开启公平轮询</button>
+            </div>
             <div class="muted" style="margin-bottom:6px">勾选即可自动创建统一目录 <code>&lt;挂载点&gt;/relay-delivery</code>
               并开启多盘并发落盘；每块盘可单独设置<strong>「项目独占」</strong>（最高优先级：开启后该盘仅供指定项目写入，其他项目不可使用）；<strong>准备拔盘</strong>时先关闭开关等在途写入归零再卸载，<strong>直接拔盘</strong>也会自动锁定防穿透写进系统盘（重插后需人工勾选确认启用）。</div>
             <div class="disk-picker-toolbar">

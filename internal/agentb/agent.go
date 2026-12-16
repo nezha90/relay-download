@@ -83,7 +83,8 @@ type Agent struct {
 	allowedOrder    []string            // ordered Center-enforced project allowlist when directiveMode=="selected"
 	allowedProjects map[string]struct{} // non-nil when directiveMode=="selected"
 	knownOrder      []string            // Center-reported known projects ordered by created_at ASC
-	projectSchedule  string              // "fifo" | "fair" | "random"
+	projectSchedule   string              // "fifo" | "fair" | "random"
+	dirProjectWeights map[string]int      // Center-managed optional per-project quota weights under fair schedule (nil = auto by writable disk count)
 	diskPolicy       string              // "rolling_window" | "round_robin" | "most_free" | "first" | legacy "affinity_hash"
 	diskAffinity     bool                // default true: keep paired assets on the same disk across all disk policies
 	diskAffinitySet  bool                // distinguishes zero-value struct construction in unit tests from explicit false
@@ -103,6 +104,12 @@ type Agent struct {
 	hostDiskMu     sync.Mutex
 	hostDisksCache []protocol.HostDisk
 	hostDisksAt    time.Time
+
+	projInFlightMu    sync.Mutex
+	projInFlight      map[string]int
+	diskWritableMu    sync.Mutex
+	diskWritableCache map[string]bool
+	diskWritableAt    time.Time
 
 	sseMu     sync.Mutex
 	sseCancel context.CancelFunc
@@ -365,7 +372,8 @@ func New(cfg *Config, logger *slog.Logger) (*Agent, error) {
 		discCache:       make(map[string]cachedDiscover),
 		peerCooldown:    make(map[string]time.Time),
 		peerThrottle:    make(map[string]time.Time),
-		ackPeerBackoff:  make(map[string]ackBackoffState),
+		ackPeerBackoff:   make(map[string]ackBackoffState),
+		projInFlight:     make(map[string]int),
 		projectSchedule:  cfg.ProjectSchedule,
 		diskPolicy:       cfg.DiskPolicy,
 		diskAffinity:     cfg.DiskAffinityEnabled(),
@@ -905,12 +913,14 @@ func (a *Agent) handleLocalDiskErr(root string, err error) bool {
 	}
 	if a.diskHealth.ReportIOError(root, err) {
 		a.evictReadyDirsForRoot(root)
+		a.invalidateDiskWritableCache()
 		a.logger.Error("receiver disk I/O fault detected, auto-locking disk", "root", root, "err", err)
 		a.triggerHeartbeat()
 		return true
 	}
 	if transfer.IsDiskIOError(err) {
 		a.evictReadyDirsForRoot(root)
+		a.invalidateDiskWritableCache()
 		return true
 	}
 	probe := a.diskHealth.ProbeRoot(root, !a.isDiskRootDisabled(root), a.effectiveMaxDiskUsagePct(), a.cfg.MinFreeDiskBytes, 0)
@@ -1113,9 +1123,10 @@ func (a *Agent) applyDirective(dir *protocol.ReceiverDirective, legacyAllowed []
 		nextDiskAff     = a.cfg.DiskAffinityEnabled()
 		nextDiskWin     = a.cfg.ActiveDiskWindow
 		nextMaxDiskPct   = transfer.NormalizeMaxDiskUsagePct(a.cfg.MaxDiskUsagePct)
-		nextStorageDirs  []string
-		nextDiskProjects map[string]string
-		nextDisabled     map[string]struct{}
+		nextStorageDirs    []string
+		nextDiskProjects   map[string]string
+		nextProjectWeights map[string]int
+		nextDisabled       map[string]struct{}
 		nextDiskGen      int64
 	)
 
@@ -1214,6 +1225,7 @@ func (a *Agent) applyDirective(dir *protocol.ReceiverDirective, legacyAllowed []
 				nextDiskProjects = nil
 			}
 		}
+		nextProjectWeights = sanitizeProjectWeightsDirective(dir.ProjectWeights)
 	} else if len(legacyAllowed) > 0 {
 		nextMode = "selected"
 		nextAllowSet = make(map[string]struct{}, len(legacyAllowed))
@@ -1237,6 +1249,7 @@ func (a *Agent) applyDirective(dir *protocol.ReceiverDirective, legacyAllowed []
 		!equalStringSlices(a.allowedOrder, nextAllowed) ||
 		!equalStringSlices(a.knownOrder, nextKnown)
 	policyChanged := a.projectSchedule != nextSched ||
+		!equalIntMap(a.dirProjectWeights, nextProjectWeights) ||
 		a.diskPolicy != nextDiskPol ||
 		!a.diskAffinitySet || a.diskAffinity != nextDiskAff ||
 		a.activeDiskWindow != nextDiskWin ||
@@ -1251,6 +1264,7 @@ func (a *Agent) applyDirective(dir *protocol.ReceiverDirective, legacyAllowed []
 	a.allowedProjects = nextAllowSet
 	a.knownOrder = nextKnown
 	a.projectSchedule = nextSched
+	a.dirProjectWeights = nextProjectWeights
 	a.diskPolicy = nextDiskPol
 	a.diskAffinity = nextDiskAff
 	a.diskAffinitySet = true
@@ -1278,6 +1292,7 @@ func (a *Agent) applyDirective(dir *protocol.ReceiverDirective, legacyAllowed []
 	}
 
 	if scopeChanged || policyChanged {
+		a.invalidateDiskWritableCache()
 		nextActive := a.activeProjectIDs()
 		a.discMu.Lock()
 		a.discCache = make(map[string]cachedDiscover)
@@ -1288,6 +1303,7 @@ func (a *Agent) applyDirective(dir *protocol.ReceiverDirective, legacyAllowed []
 				"schedule", nextSched,
 				"disk_policy", nextDiskPol,
 				"disk_projects", len(nextDiskProjects),
+				"project_weights", len(nextProjectWeights),
 				"disabled_disks", len(nextDisabled),
 				"effective_projects", nextActive,
 			)
@@ -1422,9 +1438,11 @@ func (a *Agent) resumePersistedDownloads(ctx context.Context) {
 		if err := a.workGate.Acquire(ctx); err != nil {
 			return
 		}
+		a.incProjectInFlight(dlCopy.ProjectID)
 		a.wg.Add(1)
 		go func() {
 			defer func() {
+				a.decProjectInFlight(dlCopy.ProjectID)
 				a.workGate.Release()
 				a.wg.Done()
 			}()
@@ -1612,32 +1630,10 @@ func (a *Agent) scanAllProjects(ctx context.Context) {
 			a.scanProject(ctx, proj)
 		}
 	case protocol.ScheduleFair:
-		// Round-robin balanced slot sharing across all active projects.
-		start := int((a.projRRIdx.Add(1) - 1) % uint64(len(ids)))
-		ordered := make([]string, len(ids))
-		for i := range ids {
-			ordered[i] = ids[(start+i)%len(ids)]
-		}
-		for a.workGate.Free() > 0 && ctx.Err() == nil {
-			free := a.workGate.Free()
-			quantum := free / len(ordered)
-			if quantum < 1 {
-				quantum = 1
-			}
-			if quantum > a.cfg.ClaimBatchSize {
-				quantum = a.cfg.ClaimBatchSize
-			}
-			roundClaimed := 0
-			for _, proj := range ordered {
-				if ctx.Err() != nil || a.workGate.Free() <= 0 {
-					return
-				}
-				roundClaimed += a.scanProjectWithLimit(ctx, proj, quantum)
-			}
-			if roundClaimed == 0 {
-				return
-			}
-		}
+		// Weighted deficit-based fair concurrency sharing across active projects:
+		// defaults to proportional allocation by each project's healthy writable disk count,
+		// with optional manual project_weights overrides and work-conserving idle borrowing.
+		a.scanFairProjects(ctx, ids)
 	default:
 		// Legacy randomized order.
 		shuffled := append([]string(nil), ids...)
@@ -2180,9 +2176,11 @@ func (a *Agent) scanProjectWithLimit(ctx context.Context, projectID string, maxS
 					// acquire an extra slot if free; otherwise run unslotted without over-releasing.
 					holdsSlot = a.workGate.TryAcquire()
 				}
+				a.incProjectInFlight(dl.ProjectID)
 				a.wg.Add(1)
 				go func(item ActiveDownload, releaseSlot bool) {
 					defer func() {
+						a.decProjectInFlight(item.ProjectID)
 						if releaseSlot {
 							a.workGate.Release()
 						}

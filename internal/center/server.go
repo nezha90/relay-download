@@ -682,11 +682,20 @@ func (s *Server) handleBHeartbeat(w http.ResponseWriter, r *http.Request, node *
 	maxConc, suggestedStreamCap, rateLimitMBps := s.hub.ComputeClusterQuotas(node, projs, dbNodes)
 
 	diskAff := node.DiskAffinityEnabled()
+	var dirWeights map[string]int
+	if restricted {
+		dirWeights = filterProjectWeights(node.ProjectWeights, func(p string) bool {
+			return nodeAllowsProject(effProjects, p)
+		})
+	} else {
+		dirWeights = cloneIntMap(node.ProjectWeights)
+	}
 	dir := &protocol.ReceiverDirective{
 		Paused:             effPaused,
 		ProjectMode:        "all",
 		KnownProjects:      knownIDs,
 		ProjectSchedule:    node.ProjectSchedule,
+		ProjectWeights:     dirWeights,
 		DiskPolicy:         node.DiskPolicy,
 		DiskAffinity:       &diskAff,
 		ActiveDiskWindow:   node.ActiveDiskWindow,
@@ -1345,6 +1354,12 @@ func (s *Server) handleAdminListNodes(w http.ResponseWriter, r *http.Request) {
 			continue
 		}
 		diskAff := n.DiskAffinityEnabled()
+		var viewWeights map[string]int
+		if principal.IsAdmin() {
+			viewWeights = cloneIntMap(n.ProjectWeights)
+		} else {
+			viewWeights = filterProjectWeights(n.ProjectWeights, principal.AllowsProject)
+		}
 		v := protocol.LiveNodeView{
 			ID:                    n.ID,
 			Name:                  n.Name,
@@ -1352,6 +1367,7 @@ func (s *Server) handleAdminListNodes(w http.ResponseWriter, r *http.Request) {
 			OwnerAccountID:        n.OwnerAccountID,
 			Projects:              n.Projects,
 			ProjectSchedule:       n.ProjectSchedule,
+			ProjectWeights:        viewWeights,
 			DiskPolicy:            n.DiskPolicy,
 			DiskAffinity:          &diskAff,
 			ActiveDiskWindow:      n.ActiveDiskWindow,
@@ -1473,7 +1489,8 @@ type createNodeReq struct {
 	Role                  string   `json:"role"`
 	OwnerAccountID        string   `json:"owner_account_id,omitempty"`
 	Projects              []string `json:"projects"`
-	ProjectSchedule       string   `json:"project_schedule,omitempty"`
+	ProjectSchedule       string         `json:"project_schedule,omitempty"`
+	ProjectWeights        map[string]int `json:"project_weights,omitempty"`
 	DiskPolicy            string   `json:"disk_policy,omitempty"`
 	DiskAffinity          *bool    `json:"disk_affinity,omitempty"`
 	ActiveDiskWindow      int      `json:"active_disk_window,omitempty"`
@@ -1601,6 +1618,63 @@ func cloneStringMap(m map[string]string) map[string]string {
 		out[k] = v
 	}
 	return out
+}
+
+func cloneIntMap(m map[string]int) map[string]int {
+	if len(m) == 0 {
+		return nil
+	}
+	out := make(map[string]int, len(m))
+	for k, v := range m {
+		out[k] = v
+	}
+	return out
+}
+
+func filterProjectWeights(m map[string]int, allow func(string) bool) map[string]int {
+	if len(m) == 0 {
+		return nil
+	}
+	out := make(map[string]int, len(m))
+	for k, v := range m {
+		if v > 0 && (allow == nil || allow(k)) {
+			out[k] = v
+		}
+	}
+	if len(out) == 0 {
+		return nil
+	}
+	return out
+}
+
+func cleanProjectWeightsMap(raw map[string]int) (map[string]int, error) {
+	if len(raw) == 0 {
+		return nil, nil
+	}
+	if len(raw) > 256 {
+		return nil, fmt.Errorf("project_weights exceeds maximum of 256 entries")
+	}
+	out := make(map[string]int, len(raw))
+	for rawProj, w := range raw {
+		proj := strings.TrimSpace(rawProj)
+		if proj == "" {
+			continue
+		}
+		if !validIDRe.MatchString(proj) || proj == "." || proj == ".." || strings.Contains(proj, "..") {
+			return nil, fmt.Errorf("invalid project id in project_weights: %s", proj)
+		}
+		if w < 0 || w > 10000 {
+			return nil, fmt.Errorf("project_weights value for %q must be between 0 and 10000", proj)
+		}
+		if w == 0 {
+			continue
+		}
+		out[proj] = w
+	}
+	if len(out) == 0 {
+		return nil, nil
+	}
+	return out, nil
 }
 
 func cleanDiskProjectsMap(raw map[string]string) (map[string]string, error) {
@@ -1760,6 +1834,22 @@ func (s *Server) handleAdminCreateNode(w http.ResponseWriter, r *http.Request) {
 			}
 		}
 	}
+	var cleanProjectWeights map[string]int
+	if req.Role == protocol.RoleAgentB && len(req.ProjectWeights) > 0 {
+		cleanProjectWeights, err = cleanProjectWeightsMap(req.ProjectWeights)
+		if err != nil {
+			protocol.WriteError(w, http.StatusBadRequest, err.Error())
+			return
+		}
+		if !principal.IsAdmin() {
+			for projID := range cleanProjectWeights {
+				if !principal.AllowsProject(projID) {
+					protocol.WriteError(w, http.StatusForbidden, "project_weights project not authorized for this account")
+					return
+				}
+			}
+		}
+	}
 	cleanDisks, err := cleanDiskPathList(req.DisabledDisks)
 	if err != nil {
 		protocol.WriteError(w, http.StatusBadRequest, err.Error())
@@ -1822,6 +1912,7 @@ func (s *Server) handleAdminCreateNode(w http.ResponseWriter, r *http.Request) {
 		OwnerAccountID:        ownerAccID,
 		Projects:              cleanProjects,
 		ProjectSchedule:       sched,
+		ProjectWeights:        cleanProjectWeights,
 		DiskPolicy:            dp,
 		DiskAffinity:          &diskAff,
 		ActiveDiskWindow:      diskWin,
@@ -1849,10 +1940,11 @@ func (s *Server) handleAdminCreateNode(w http.ResponseWriter, r *http.Request) {
 }
 
 type updateNodeReq struct {
-	Name                  string    `json:"name,omitempty"`
-	OwnerAccountID        *string   `json:"owner_account_id,omitempty"`
-	Projects              *[]string `json:"projects,omitempty"`
-	ProjectSchedule       string    `json:"project_schedule,omitempty"`
+	Name                  string             `json:"name,omitempty"`
+	OwnerAccountID        *string            `json:"owner_account_id,omitempty"`
+	Projects              *[]string          `json:"projects,omitempty"`
+	ProjectSchedule       string             `json:"project_schedule,omitempty"`
+	ProjectWeights        *map[string]int    `json:"project_weights,omitempty"`
 	DiskPolicy            string    `json:"disk_policy,omitempty"`
 	DiskAffinity          *bool     `json:"disk_affinity,omitempty"`
 	ActiveDiskWindow      *int      `json:"active_disk_window,omitempty"`
@@ -1909,6 +2001,22 @@ func (s *Server) handleAdminUpdateNode(w http.ResponseWriter, r *http.Request) {
 			return
 		}
 		rec.ProjectSchedule = sched
+	}
+	if req.ProjectWeights != nil && rec.Role == protocol.RoleAgentB {
+		cleanPW, err := cleanProjectWeightsMap(*req.ProjectWeights)
+		if err != nil {
+			protocol.WriteError(w, http.StatusBadRequest, err.Error())
+			return
+		}
+		if !principal.IsAdmin() {
+			for projID := range cleanPW {
+				if !principal.AllowsProject(projID) {
+					protocol.WriteError(w, http.StatusForbidden, "project_weights project not authorized for this account")
+					return
+				}
+			}
+		}
+		rec.ProjectWeights = cleanPW
 	}
 	if req.OwnerAccountID != nil && principal.IsAdmin() && rec.Role == protocol.RoleAgentB {
 		owner := strings.TrimSpace(*req.OwnerAccountID)
@@ -2052,6 +2160,11 @@ func (s *Server) handleAdminUpdateNode(w http.ResponseWriter, r *http.Request) {
 			return
 		}
 		rec.Projects = cleanProjects
+		if req.ProjectWeights == nil && len(cleanProjects) > 0 && len(rec.ProjectWeights) > 0 {
+			rec.ProjectWeights = filterProjectWeights(rec.ProjectWeights, func(p string) bool {
+				return nodeAllowsProject(cleanProjects, p)
+			})
+		}
 	}
 
 	// Empty rawToken tells Store.UpsertNode to keep the existing token_hash untouched.

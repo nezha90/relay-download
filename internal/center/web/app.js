@@ -2098,16 +2098,45 @@ function renderAdaptiveBadge(n) {
   `;
 }
 
+function formatProjectWeightsSummary(weights, projects) {
+  if (!weights || typeof weights !== 'object') return '';
+  const entries = Object.entries(weights).filter(([, v]) => Number(v) > 0);
+  if (!entries.length) return '';
+  const sum = entries.reduce((s, [, v]) => s + Number(v), 0);
+  const scopeList = Array.isArray(projects) ? projects : [];
+  const hasAuto = scopeList.length === 0
+    ? true
+    : scopeList.some(pid => !(Number(weights[pid]) > 0));
+  if (hasAuto && sum < 100) {
+    const parts = entries.map(([pid, v]) => `${getProjectMeta(pid).name}: ${Number(v)}%`);
+    parts.push(`其余自动按盘数 (${100 - sum}%)`);
+    return parts.join(' · ');
+  }
+  return entries.map(([pid, v]) => {
+    const pct = sum > 0 ? ((Number(v) * 100) / sum).toFixed(0) : '0';
+    return `${getProjectMeta(pid).name}: ${v} (${pct}%)`;
+  }).join(' · ');
+}
+
 function renderProjectScope(projects, schedule, node) {
   const adaptHtml = node ? renderAdaptiveBadge(node) : '';
   const ownerBadge = (!isCustomer() && node && node.owner_account_id)
     ? `<span class="badge accent" title="归属客户ID: ${esc(node.owner_account_id)}">客户: ${esc(getAccountName(node.owner_account_id))}</span>`
+    : '';
+  const weightsSummary = (schedule === 'fair' && node && node.project_weights)
+    ? formatProjectWeightsSummary(node.project_weights, projects)
+    : '';
+  const quotaBadge = schedule === 'fair'
+    ? (weightsSummary
+      ? `<span class="badge accent" title="自定义项目并发配额：${esc(weightsSummary)}">自定义配额</span>`
+      : `<span class="badge" title="公平轮询默认按各项目当前健康可写盘数自动配比并发">按盘数配额</span>`)
     : '';
   if (!projects || !projects.length) {
     return `
       <div style="display:flex;gap:4px;flex-wrap:wrap">
         <span class="badge online">全部项目</span>
         <span class="badge">${esc(scheduleLabel(schedule))}</span>
+        ${quotaBadge}
         ${ownerBadge}
       </div>
       <div class="muted" style="margin-top:3px">自动同步新建项目</div>
@@ -2136,6 +2165,7 @@ function renderProjectScope(projects, schedule, node) {
     <div style="display:flex;gap:4px;flex-wrap:wrap">
       <span class="badge">多项目 (${projects.length})</span>
       <span class="badge">${esc(scheduleLabel(schedule))}</span>
+      ${quotaBadge}
       ${ownerBadge}
     </div>
     <div style="margin-top:4px;display:flex;gap:4px;flex-wrap:wrap">${namesHtml}</div>
@@ -3031,6 +3061,330 @@ function syncCreateNodeProjectMode() {
   document.getElementById('node-single-project-custom-wrap').classList.toggle('hidden', !(useSingle && selVal === '__custom__'));
 }
 
+let editQuotaDraftWeights = {};
+
+function getEditNodeScopeState(form) {
+  const mode = form.elements.edit_project_mode?.value || 'single';
+  if (mode === 'single') {
+    let chosen = String(form.elements.single_project?.value || '').trim();
+    if (chosen === '__custom__') {
+      chosen = String(form.elements.single_project_custom?.value || '').trim();
+    }
+    return { mode, projects: chosen ? [chosen] : [] };
+  }
+  if (mode === 'multi') {
+    const seen = new Set();
+    const projects = [];
+    for (const raw of String(form.elements.projects?.value || '').split(',')) {
+      const p = raw.trim();
+      if (p && !seen.has(p)) {
+        seen.add(p);
+        projects.push(p);
+      }
+    }
+    return { mode, projects };
+  }
+  return { mode: 'all', projects: [] };
+}
+
+function getEditNodeDiskSummary(form) {
+  const listEl = document.getElementById('edit-disks-list');
+  const wm = parseWatermarkInput(form.elements.max_disk_usage_pct?.value) ?? 85;
+  const exclusiveByProj = new Map();
+  const enabledExclusiveProjects = new Set();
+  let sharedWritable = 0;
+  let sharedEnabled = 0;
+  if (!listEl) {
+    return { exclusiveByProj, enabledExclusiveProjects, sharedWritable, sharedEnabled };
+  }
+  const chks = Array.from(listEl.querySelectorAll('input.edit-disk-chk'));
+  for (const el of chks) {
+    const row = el.closest('[data-disk-row]');
+    if (!row || row.dataset.removed === '1') continue;
+    const ownerSel = row.querySelector('select.disk-owner-select');
+    const ownerProj = ownerSel ? String(ownerSel.value || '').trim() : '';
+    const wasConfigured = el.dataset.configured === '1';
+    if (!el.checked || el.disabled) {
+      // Configured disabled/detached exclusive disks still reserve ownership strictly on agent-b
+      // (project will NOT spill to shared pool), so record total++ with writable unchanged.
+      if (wasConfigured && ownerProj) {
+        const cur = exclusiveByProj.get(ownerProj) || { total: 0, writable: 0 };
+        cur.total++;
+        exclusiveByProj.set(ownerProj, cur);
+      }
+      continue;
+    }
+    const pct = Number(row.dataset.usedPct);
+    const overWM = Number.isFinite(pct) && pct >= wm;
+    const isWritable = el.dataset.writable !== '0' && !overWM;
+    if (ownerProj) {
+      enabledExclusiveProjects.add(ownerProj);
+      const cur = exclusiveByProj.get(ownerProj) || { total: 0, writable: 0 };
+      cur.total++;
+      if (isWritable) cur.writable++;
+      exclusiveByProj.set(ownerProj, cur);
+    } else {
+      sharedEnabled++;
+      if (isWritable) sharedWritable++;
+    }
+  }
+  return { exclusiveByProj, enabledExclusiveProjects, sharedWritable, sharedEnabled };
+}
+
+function getEditNodeQuotaProjects(form, diskSummary) {
+  const { mode, projects } = getEditNodeScopeState(form);
+  if (mode === 'multi') return projects;
+  if (mode === 'single') return projects;
+  // mode === 'all': list exclusive-disk projects + custom-weighted projects + active/known projects.
+  const seen = new Set();
+  const out = [];
+  const add = (pid) => {
+    const p = String(pid || '').trim();
+    if (p && !seen.has(p)) {
+      seen.add(p);
+      out.push(p);
+    }
+  };
+  for (const p of diskSummary.enabledExclusiveProjects) add(p);
+  for (const p of Object.keys(editQuotaDraftWeights || {})) {
+    if (Number(editQuotaDraftWeights[p]) > 0) add(p);
+  }
+  for (const ps of cachedProjects || []) {
+    if (ps.queued_files > 0 || ps.live_speed_bps > 0 || ps.online_b_nodes > 0) {
+      add(ps.project?.id);
+    }
+  }
+  if (out.length === 0) {
+    for (const ps of (cachedProjects || []).slice(0, 8)) add(ps.project?.id);
+  }
+  return out;
+}
+
+function computePreviewFairShares(projIds, diskSummary, manualWeights) {
+  const diskShares = new Map();
+  const eligible = [];
+  const sharedProjs = [];
+  for (const pid of projIds) {
+    const ex = diskSummary.exclusiveByProj.get(pid);
+    if (ex) {
+      if (ex.writable > 0) {
+        eligible.push(pid);
+        diskShares.set(pid, ex.writable);
+      }
+    } else if (diskSummary.sharedWritable > 0) {
+      eligible.push(pid);
+      sharedProjs.push(pid);
+    }
+  }
+  if (sharedProjs.length > 0) {
+    const perShared = diskSummary.sharedWritable / sharedProjs.length;
+    for (const pid of sharedProjs) {
+      diskShares.set(pid, perShared > 0 ? perShared : 1);
+    }
+  }
+
+  // Fallback when all disks are full or node hasn't reported disks yet: treat every listed project equally for preview.
+  const active = eligible.length > 0 ? eligible : projIds.slice();
+  const diskVal = (pid) => (diskShares.get(pid) > 0 ? diskShares.get(pid) : 1);
+
+  const manualIDs = [];
+  const autoIDs = [];
+  let manualSum = 0;
+  let manualDiskSum = 0;
+  let autoDiskSum = 0;
+  for (const pid of active) {
+    const w = Number(manualWeights && manualWeights[pid]) || 0;
+    if (w > 0) {
+      manualIDs.push(pid);
+      manualSum += w;
+      manualDiskSum += diskVal(pid);
+    } else {
+      autoIDs.push(pid);
+      autoDiskSum += diskVal(pid);
+    }
+  }
+
+  const rawW = new Map();
+  if (manualIDs.length === 0) {
+    for (const pid of active) rawW.set(pid, diskVal(pid));
+  } else if (autoIDs.length === 0) {
+    for (const pid of active) rawW.set(pid, Number(manualWeights[pid]));
+  } else if (manualSum < 100) {
+    const rem = 100 - manualSum;
+    for (const pid of manualIDs) rawW.set(pid, Number(manualWeights[pid]));
+    for (const pid of autoIDs) rawW.set(pid, rem * (diskVal(pid) / autoDiskSum));
+  } else {
+    const avgPerDisk = manualSum / manualDiskSum;
+    for (const pid of manualIDs) rawW.set(pid, Number(manualWeights[pid]));
+    for (const pid of autoIDs) rawW.set(pid, avgPerDisk * diskVal(pid));
+  }
+
+  let totalW = 0;
+  for (const pid of active) totalW += rawW.get(pid) || 0;
+  const pctMap = new Map();
+  for (const pid of projIds) {
+    if (eligible.length > 0 && !diskShares.has(pid)) {
+      pctMap.set(pid, 0);
+    } else {
+      pctMap.set(pid, totalW > 0 ? ((rawW.get(pid) || 0) * 100) / totalW : 0);
+    }
+  }
+  return { pctMap, diskShares, eligible };
+}
+
+function getEditNodeEstimatedCap(form) {
+  const override = Number(form.elements.max_concurrent_override?.value || 0);
+  if (override > 0) return override;
+  const nodeId = String(form.elements.node_id?.value || '').trim();
+  const node = cachedNodes.find(n => n.id === nodeId);
+  if (node && node.max_concurrent_cap > 0) return node.max_concurrent_cap;
+  if (node && node.effective_concurrent > 0) return node.effective_concurrent;
+  return 0;
+}
+
+function formatDiskShareBadge(pid, diskSummary) {
+  const ex = diskSummary.exclusiveByProj.get(pid);
+  if (ex) {
+    if (ex.writable === 0) return `<span class="badge offline">${ex.total} 块独占盘（均满水位）</span>`;
+    if (ex.writable < ex.total) return `<span class="badge exclusive">${ex.writable}/${ex.total} 块可用独占盘</span>`;
+    return `<span class="badge exclusive">${ex.writable} 块可用独占盘</span>`;
+  }
+  if (diskSummary.sharedWritable > 0) {
+    return `<span class="badge">共享盘池 (${diskSummary.sharedWritable} 块可用)</span>`;
+  }
+  if (diskSummary.sharedEnabled > 0) {
+    return `<span class="badge offline">共享盘已满水位</span>`;
+  }
+  return `<span class="badge offline">暂无可用盘</span>`;
+}
+
+function updateEditQuotaSharePills(form) {
+  const rowsWrap = document.getElementById('edit-quota-rows');
+  if (!rowsWrap) return;
+  const diskSummary = getEditNodeDiskSummary(form);
+  const projIds = getEditNodeQuotaProjects(form, diskSummary);
+  const cap = getEditNodeEstimatedCap(form);
+  const { pctMap } = computePreviewFairShares(projIds, diskSummary, editQuotaDraftWeights);
+  rowsWrap.querySelectorAll('.quota-row').forEach(row => {
+    const pid = row.dataset.projId;
+    const pill = row.querySelector('[data-quota-share-pill]');
+    if (!pill) return;
+    const pct = pctMap.get(pid) || 0;
+    const est = cap > 0 ? ` · 约 ${Math.round((cap * pct) / 100)} 并发` : '';
+    pill.textContent = `${pct.toFixed(1)}%${est}`;
+  });
+}
+
+function refreshEditQuotaAndGuardUI() {
+  const form = document.getElementById('edit-node-form');
+  if (!form) return;
+  const { mode, projects } = getEditNodeScopeState(form);
+  const sched = form.elements.project_schedule?.value || 'fifo';
+  const diskSummary = getEditNodeDiskSummary(form);
+
+  // 1. Exclusive-disk vs project-scope guard banner
+  const guardEl = document.getElementById('edit-disk-scope-guard');
+  const guardTxt = document.getElementById('edit-disk-scope-guard-text');
+  const missingProjs = [];
+  if (mode !== 'all') {
+    const scopeSet = new Set(projects);
+    for (const pid of diskSummary.enabledExclusiveProjects) {
+      if (!scopeSet.has(pid)) missingProjs.push(pid);
+    }
+  }
+  if (guardEl && guardTxt) {
+    if (missingProjs.length > 0) {
+      const names = missingProjs.map(p => `<strong>${esc(getProjectMeta(p).name)}</strong>`).join('、');
+      guardTxt.innerHTML = `⚠️ <strong>独占盘与项目范围冲突</strong>：以下独占磁盘绑定的项目尚未加入上方「下载项目范围」，保存后将不会拉取数据：${names}`;
+      guardEl.classList.remove('hidden');
+    } else {
+      guardEl.classList.add('hidden');
+    }
+  }
+
+  // 2. FIFO parallel warning hint when >=2 projects are in scope
+  const fifoHint = document.getElementById('edit-fifo-parallel-hint');
+  if (fifoHint) {
+    const showFifoHint = mode !== 'single' && sched === 'fifo' && (mode === 'all' || projects.length > 1);
+    fifoHint.classList.toggle('hidden', !showFifoHint);
+  }
+
+  // 3. Fair-schedule concurrency quota panel
+  const quotaWrap = document.getElementById('edit-project-quota-wrap');
+  const autoPreview = document.getElementById('edit-quota-auto-preview');
+  const customBox = document.getElementById('edit-quota-custom-box');
+  const rowsWrap = document.getElementById('edit-quota-rows');
+  if (!quotaWrap) return;
+
+  const showQuota = mode !== 'single' && sched === 'fair';
+  quotaWrap.classList.toggle('hidden', !showQuota);
+  if (!showQuota) {
+    // Clear hidden number inputs so stale invalid values never trigger native HTML5 form validation deadlock.
+    if (rowsWrap) rowsWrap.innerHTML = '';
+    return;
+  }
+
+  const quotaMode = form.elements.edit_quota_mode?.value || 'auto';
+  const projIds = getEditNodeQuotaProjects(form, diskSummary);
+  const cap = getEditNodeEstimatedCap(form);
+
+  if (autoPreview) autoPreview.classList.toggle('hidden', quotaMode !== 'auto');
+  if (customBox) customBox.classList.toggle('hidden', quotaMode !== 'custom');
+  if (quotaMode !== 'custom' && rowsWrap) {
+    rowsWrap.innerHTML = '';
+  }
+
+  if (quotaMode === 'auto' && autoPreview) {
+    if (!projIds.length) {
+      autoPreview.innerHTML = '<div class="muted">请先在上方选择至少 2 个项目，系统将实时预览各项目按可用盘数分配的并发占比。</div>';
+    } else {
+      const { pctMap } = computePreviewFairShares(projIds, diskSummary, null);
+      autoPreview.innerHTML = projIds.map(pid => {
+        const meta = getProjectMeta(pid);
+        const pct = pctMap.get(pid) || 0;
+        const est = cap > 0 ? ` · 约 ${Math.round((cap * pct) / 100)} 并发` : '';
+        return `
+          <div class="quota-preview-item">
+            <div class="quota-row-left">
+              <strong>${esc(meta.name)}</strong>
+              ${meta.hasDistinctName ? `<span class="mono muted" style="font-size:11px">${esc(meta.shortId)}</span>` : ''}
+              ${formatDiskShareBadge(pid, diskSummary)}
+            </div>
+            <div class="quota-share-pill mono">${pct.toFixed(1)}%${est}</div>
+          </div>
+        `;
+      }).join('');
+    }
+  }
+
+  if (quotaMode === 'custom' && rowsWrap) {
+    if (!projIds.length) {
+      rowsWrap.innerHTML = '<div class="muted">请先在上方选择项目后再指定配额。</div>';
+    } else {
+      const { pctMap } = computePreviewFairShares(projIds, diskSummary, editQuotaDraftWeights);
+      rowsWrap.innerHTML = projIds.map(pid => {
+        const meta = getProjectMeta(pid);
+        const wVal = Number(editQuotaDraftWeights[pid]) > 0 ? String(editQuotaDraftWeights[pid]) : '';
+        const pct = pctMap.get(pid) || 0;
+        const est = cap > 0 ? ` · 约 ${Math.round((cap * pct) / 100)} 并发` : '';
+        return `
+          <div class="quota-row" data-proj-id="${esc(pid)}">
+            <div class="quota-row-left">
+              <strong>${esc(meta.name)}</strong>
+              ${meta.hasDistinctName ? `<span class="mono muted" style="font-size:11px">${esc(meta.shortId)}</span>` : ''}
+              ${formatDiskShareBadge(pid, diskSummary)}
+            </div>
+            <div class="quota-row-right">
+              <input type="number" class="quota-weight-input" data-proj-id="${esc(pid)}" min="0" max="10000" step="1" placeholder="自动" value="${esc(wVal)}" />
+              <span class="quota-share-pill mono" data-quota-share-pill="1">${pct.toFixed(1)}%${est}</span>
+            </div>
+          </div>
+        `;
+      }).join('');
+    }
+  }
+}
+
 function syncEditNodeProjectMode() {
   const form = document.getElementById('edit-node-form');
   const mode = form.elements.edit_project_mode.value || 'single';
@@ -3041,6 +3395,7 @@ function syncEditNodeProjectMode() {
   document.getElementById('edit-schedule-wrap').classList.toggle('hidden', useSingle);
   const selVal = document.getElementById('edit-single-project-select').value;
   document.getElementById('edit-single-project-custom-wrap').classList.toggle('hidden', !(useSingle && selVal === '__custom__'));
+  refreshEditQuotaAndGuardUI();
 }
 
 function renderEditProjectChecks(selectedList) {
@@ -3304,7 +3659,7 @@ function renderHostDiskPicker(wrap, node, watermarkPct) {
     const pct = Number(d.used_pct || 0);
     const barCls = !enabled ? '' : (d.low_space || pct >= watermarkPct ? 'red' : 'green');
     return `
-      <div class="disk-toggle-row${d.detached ? ' is-detached' : (isLocked ? ' is-reinsert' : (ownerProj ? ' is-exclusive' : ''))}" data-disk-row="1">
+      <div class="disk-toggle-row${d.detached ? ' is-detached' : (isLocked ? ' is-reinsert' : (ownerProj ? ' is-exclusive' : ''))}" data-disk-row="1" data-used-pct="${pct.toFixed(2)}">
         <div class="disk-toggle-left" style="flex:1;align-items:flex-start">
           <input type="checkbox" class="edit-disk-chk" style="margin-top:4px" data-source="legacy" data-configured="1" data-dir="${esc(d.path)}" value="${esc(d.path)}" ${enabled ? 'checked' : ''} ${d.detached ? 'disabled' : ''} />
           <div style="flex:1;min-width:0">
@@ -3418,9 +3773,25 @@ async function refreshNodeDisksInModal(nodeId, role, btnEl) {
     node.disks = fresh.disks || [];
     node.host_disks = fresh.host_disks || [];
     if (role === 'agent_b') {
+      const modal = document.getElementById('edit-node-modal');
+      const form = document.getElementById('edit-node-form');
+      if (!modal || modal.classList.contains('hidden') || !form || form.elements.node_id?.value !== nodeId) {
+        return;
+      }
       const inpWm = parseWatermarkInput(document.getElementById('edit-b-watermark-input')?.value);
       renderEditDisksList(node, inpWm ?? nodeWatermarkPct(node));
+      const rowsWrap = document.getElementById('edit-quota-rows');
+      if (rowsWrap && document.activeElement && rowsWrap.contains(document.activeElement)) {
+        updateEditQuotaSharePills(form);
+      } else {
+        refreshEditQuotaAndGuardUI();
+      }
     } else {
+      const modal = document.getElementById('edit-a-disks-modal');
+      const form = document.getElementById('edit-a-disks-form');
+      if (!modal || modal.classList.contains('hidden') || !form || form.elements.node_id?.value !== nodeId) {
+        return;
+      }
       const inpWm = parseWatermarkInput(document.getElementById('edit-a-watermark-input')?.value);
       renderHostDiskPicker(document.getElementById('edit-a-disks-list'), node, inpWm ?? nodeWatermarkPct(node));
     }
@@ -3591,6 +3962,15 @@ function openEditNodeProjectsModal(nodeId) {
     populateOwnerAccountSelect(document.getElementById('edit-node-owner-select'), node.owner_account_id || '');
   }
   form.elements.project_schedule.value = node.project_schedule || 'fifo';
+  editQuotaDraftWeights = {};
+  if (node.project_weights && typeof node.project_weights === 'object') {
+    for (const [k, v] of Object.entries(node.project_weights)) {
+      if (Number(v) > 0) editQuotaDraftWeights[k] = Math.round(Number(v));
+    }
+  }
+  if (form.elements.edit_quota_mode) {
+    form.elements.edit_quota_mode.value = Object.keys(editQuotaDraftWeights).length > 0 ? 'custom' : 'auto';
+  }
   form.elements.disk_policy.value = normalizeUiDiskPolicy(node.disk_policy);
   if (form.elements.disk_affinity) {
     form.elements.disk_affinity.checked = nodeDiskAffinityEnabled(node);
@@ -4133,6 +4513,7 @@ function setupEvents() {
             updateDiskPickerCounter(el);
           }
         }
+        if (listId === 'edit-disks-list') refreshEditQuotaAndGuardUI();
         return;
       }
       const chk = e.target.closest('input.edit-disk-chk');
@@ -4149,6 +4530,7 @@ function setupEvents() {
         sub.innerHTML = `目录: <span class="mono">${esc(dir)}</span> · ${esc(msg)}`;
       }
       updateDiskPickerCounter(el);
+      if (listId === 'edit-disks-list') refreshEditQuotaAndGuardUI();
     });
     el.addEventListener('click', (e) => {
       const btn = e.target.closest('button[data-toggle-remove-disk]');
@@ -4160,6 +4542,7 @@ function setupEvents() {
       row.classList.toggle('is-removed', nowRemoved);
       btn.textContent = nowRemoved ? '撤销移出' : '移出磁盘池';
       updateDiskPickerCounter(el);
+      if (listId === 'edit-disks-list') refreshEditQuotaAndGuardUI();
     });
   };
   bindDiskPickerEvents('edit-disks-list');
@@ -4210,6 +4593,7 @@ function setupEvents() {
   document.getElementById('edit-b-watermark-input')?.addEventListener('input', (e) => {
     const v = parseWatermarkInput(e.target.value);
     if (v !== null) updateDiskPickerWatermarkPreview(document.getElementById('edit-disks-list'), v);
+    refreshEditQuotaAndGuardUI();
   });
   document.getElementById('edit-a-watermark-input')?.addEventListener('input', (e) => {
     const v = parseWatermarkInput(e.target.value);
@@ -4280,6 +4664,93 @@ function setupEvents() {
     el.addEventListener('change', syncEditNodeProjectMode);
   });
   document.getElementById('edit-single-project-select').addEventListener('change', syncEditNodeProjectMode);
+  document.getElementById('edit-project-schedule-select')?.addEventListener('change', refreshEditQuotaAndGuardUI);
+  document.querySelectorAll('input[name="edit_quota_mode"]').forEach(el => {
+    el.addEventListener('change', refreshEditQuotaAndGuardUI);
+  });
+  document.querySelector('#edit-node-form input[name="projects"]')?.addEventListener('input', refreshEditQuotaAndGuardUI);
+  document.querySelector('#edit-node-form input[name="single_project_custom"]')?.addEventListener('input', refreshEditQuotaAndGuardUI);
+  document.querySelector('#edit-node-form input[name="max_concurrent_override"]')?.addEventListener('input', refreshEditQuotaAndGuardUI);
+
+  document.getElementById('edit-quota-rows')?.addEventListener('input', (e) => {
+    const inp = e.target.closest('input.quota-weight-input');
+    if (!inp) return;
+    const pid = inp.dataset.projId;
+    if (!pid) return;
+    const raw = String(inp.value || '').trim();
+    const num = Math.round(Number(raw));
+    if (!raw || !Number.isFinite(num) || num <= 0) {
+      delete editQuotaDraftWeights[pid];
+    } else {
+      editQuotaDraftWeights[pid] = Math.min(10000, num);
+    }
+    updateEditQuotaSharePills(document.getElementById('edit-node-form'));
+  });
+
+  document.getElementById('btn-quota-equal')?.addEventListener('click', () => {
+    const form = document.getElementById('edit-node-form');
+    const diskSummary = getEditNodeDiskSummary(form);
+    const projIds = getEditNodeQuotaProjects(form, diskSummary);
+    if (!projIds.length) return;
+    const base = Math.floor(100 / projIds.length);
+    let rem = 100 - base * projIds.length;
+    projIds.forEach(pid => {
+      const add = rem > 0 ? 1 : 0;
+      if (rem > 0) rem--;
+      editQuotaDraftWeights[pid] = Math.max(1, base + add);
+    });
+    if (form.elements.edit_quota_mode) form.elements.edit_quota_mode.value = 'custom';
+    refreshEditQuotaAndGuardUI();
+  });
+
+  document.getElementById('btn-quota-by-disk')?.addEventListener('click', () => {
+    const form = document.getElementById('edit-node-form');
+    const diskSummary = getEditNodeDiskSummary(form);
+    const projIds = getEditNodeQuotaProjects(form, diskSummary);
+    if (!projIds.length) return;
+    const { pctMap } = computePreviewFairShares(projIds, diskSummary, null);
+    for (const pid of projIds) {
+      const p = Math.round(pctMap.get(pid) || 0);
+      if (p > 0) editQuotaDraftWeights[pid] = p;
+      else delete editQuotaDraftWeights[pid];
+    }
+    if (form.elements.edit_quota_mode) form.elements.edit_quota_mode.value = 'custom';
+    refreshEditQuotaAndGuardUI();
+  });
+
+  document.getElementById('btn-switch-sched-fair')?.addEventListener('click', () => {
+    const form = document.getElementById('edit-node-form');
+    if (form && form.elements.project_schedule) {
+      form.elements.project_schedule.value = 'fair';
+      refreshEditQuotaAndGuardUI();
+    }
+  });
+
+  document.getElementById('btn-fix-disk-scope')?.addEventListener('click', () => {
+    const form = document.getElementById('edit-node-form');
+    if (!form) return;
+    const { projects } = getEditNodeScopeState(form);
+    const diskSummary = getEditNodeDiskSummary(form);
+    const merged = [];
+    const seen = new Set();
+    const push = (p) => {
+      const v = String(p || '').trim();
+      if (v && !seen.has(v)) {
+        seen.add(v);
+        merged.push(v);
+      }
+    };
+    for (const p of projects) push(p);
+    for (const p of diskSummary.enabledExclusiveProjects) push(p);
+    form.elements.edit_project_mode.value = 'multi';
+    form.elements.projects.value = merged.join(',');
+    renderEditProjectChecks(merged);
+    if (form.elements.project_schedule && form.elements.project_schedule.value !== 'fair') {
+      form.elements.project_schedule.value = 'fair';
+    }
+    syncEditNodeProjectMode();
+    showToast('已将独占盘项目加入多项目范围并切换为公平轮询，点击下方「保存配置」即可生效', 'success');
+  });
 
   document.querySelectorAll('input[name="script_mode"]').forEach(el => {
     el.addEventListener('change', syncBScriptMode);
@@ -4294,6 +4765,7 @@ function setupEvents() {
     let next = cur.filter(x => x !== val);
     if (chk.checked) next.push(val);
     form.elements.projects.value = next.join(',');
+    refreshEditQuotaAndGuardUI();
   });
 
   document.getElementById('create-node-form').addEventListener('submit', async (e) => {
@@ -4409,10 +4881,43 @@ function setupEvents() {
 
     const node = cachedNodes.find(n => n.id === nodeId);
     const sel = collectDiskSelectionFromPicker(document.getElementById('edit-disks-list'), node);
+
+    // Guard: warn explicitly if any enabled exclusive disk belongs to a project outside the selected scope.
+    if (sel.hasChks && mode !== 'all') {
+      const scopeSet = new Set(projs);
+      const disabledSet = new Set(sel.disabledDisks || []);
+      const missingExclusive = [];
+      for (const [dir, ownerProj] of Object.entries(sel.diskProjects || {})) {
+        if (!ownerProj || disabledSet.has(dir)) continue;
+        if (!scopeSet.has(ownerProj) && !missingExclusive.includes(ownerProj)) {
+          missingExclusive.push(ownerProj);
+        }
+      }
+      if (missingExclusive.length > 0) {
+        const names = missingExclusive.map(p => getProjectMeta(p).name).join('、');
+        if (!confirm(`检测到独占盘绑定的项目（${names}）不在上方「下载项目范围」内，保存后该项目不会拉取数据！\n\n建议点「取消」，再点击「⚡ 一键加入多项目并开启公平轮询」。仍要按当前范围强行保存吗？`)) {
+          return;
+        }
+      }
+    }
+
+    const quotaMode = String(fd.get('edit_quota_mode') || 'auto');
+    const projectWeights = {};
+    if (mode !== 'single' && projectSchedule === 'fair' && quotaMode === 'custom') {
+      const allowedSet = mode === 'multi' ? new Set(projs) : null;
+      for (const [pid, w] of Object.entries(editQuotaDraftWeights || {})) {
+        const val = Math.round(Number(w));
+        if (!pid || !Number.isFinite(val) || val <= 0) continue;
+        if (allowedSet && !allowedSet.has(pid)) continue;
+        projectWeights[pid] = Math.min(10000, val);
+      }
+    }
+
     const body = {
       name,
       projects: projs,
       project_schedule: projectSchedule,
+      project_weights: projectWeights,
       disk_policy: diskPolicy,
       disk_affinity: fd.get('disk_affinity') === 'on',
       active_disk_window: Number(fd.get('active_disk_window') || 10),

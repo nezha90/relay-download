@@ -111,7 +111,8 @@ type ReceiverDirective struct {
 	ProjectMode        string   `json:"project_mode,omitempty"`         // "all" | "selected"
 	AllowedProjects    []string `json:"allowed_projects,omitempty"`     // explicit ordered allowlist when project_mode=="selected"
 	KnownProjects      []string `json:"known_projects,omitempty"`       // all projects ordered by created_at ASC
-	ProjectSchedule    string   `json:"project_schedule,omitempty"`     // "fifo" | "fair" | "random"
+	ProjectSchedule    string            `json:"project_schedule,omitempty"`     // "fifo" | "fair" | "random"
+	ProjectWeights     map[string]int    `json:"project_weights,omitempty"`      // optional manual quota weights under fair schedule (empty = auto by writable disk count)
 	DiskPolicy         string   `json:"disk_policy,omitempty"`          // "rolling_window" | "round_robin" | "most_free" | "first" | legacy "affinity_hash"
 	DiskAffinity       *bool    `json:"disk_affinity,omitempty"`        // default true: keep paired media+metadata on the same disk across ALL disk policies
 	ActiveDiskWindow   int      `json:"active_disk_window,omitempty"`   // >0 concurrent active disk window size for rolling_window policy (default 10)
@@ -151,7 +152,8 @@ type NodeRecord struct {
 	Role                  string    `json:"role"`
 	OwnerAccountID        string    `json:"owner_account_id,omitempty"`
 	Projects              []string  `json:"projects"`
-	ProjectSchedule       string    `json:"project_schedule,omitempty"`
+	ProjectSchedule       string            `json:"project_schedule,omitempty"`
+	ProjectWeights        map[string]int    `json:"project_weights,omitempty"`
 	DiskPolicy            string    `json:"disk_policy,omitempty"`
 	DiskAffinity          *bool     `json:"disk_affinity,omitempty"`
 	ActiveDiskWindow      int       `json:"active_disk_window,omitempty"`
@@ -533,6 +535,7 @@ type LiveNodeView struct {
 	OwnerAccountID        string                `json:"owner_account_id,omitempty"`
 	Projects              []string              `json:"projects"`
 	ProjectSchedule       string                `json:"project_schedule,omitempty"`
+	ProjectWeights        map[string]int        `json:"project_weights,omitempty"`
 	DiskPolicy            string                `json:"disk_policy,omitempty"`
 	DiskAffinity          *bool                 `json:"disk_affinity,omitempty"`
 	ActiveDiskWindow      int                   `json:"active_disk_window,omitempty"`
