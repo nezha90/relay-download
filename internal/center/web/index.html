@@ -7,14 +7,18 @@
   <title>Relay Center · 流式文件传输控制台</title>
   <link rel="icon" type="image/svg+xml"
     href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 32 32'%3E%3Crect width='32' height='32' rx='8' fill='%233b82f6'/%3E%3Cpath d='M8 16h16M18 10l6 6-6 6' stroke='white' stroke-width='3' fill='none' stroke-linecap='round' stroke-linejoin='round'/%3E%3C/svg%3E" />
-  <link rel="stylesheet" href="/style.css" />
+  <link rel="stylesheet" href="./style.css" />
 </head>
 
 <body>
   <div id="login-overlay" class="overlay hidden">
     <div class="modal-card">
       <h2>Relay Center 登录</h2>
-      <p class="muted">请输入管理员或客户访问令牌（各标签页会话独立，可同时打开管理员与客户页面互不挤出）</p>
+      <p id="login-subtitle" class="muted">请输入管理员或客户访问令牌（各标签页会话独立，可同时打开管理员与客户页面互不挤出）</p>
+      <div id="sso-admin-hint" class="hidden" style="margin-bottom:14px;padding:12px;border-radius:10px;border:1px solid rgba(99,102,241,0.35);background:rgba(99,102,241,0.10)">
+        <div style="font-size:12px;color:#c7d2fe;margin-bottom:8px">管理员已切换至统一认证平台（Google + 6 位动态码）</div>
+        <a id="sso-admin-link" href="#" class="btn primary full" style="display:flex;justify-content:center;text-decoration:none">管理员前往统一认证登录</a>
+      </div>
       <form id="login-form" class="form-stack">
         <input id="login-token" type="password" placeholder="管理员 Token 或客户 Token" autocomplete="current-password" />
         <label class="toggle">
@@ -1506,7 +1510,7 @@
   </div>
 
   <div id="toast-stack" class="toast-stack" aria-live="polite"></div>
-  <script src="/app.js"></script>
+  <script src="./app.js"></script>
 </body>
 
 </html>

@@ -84,22 +84,9 @@ func withSecurityHeaders(next http.Handler) http.Handler {
 	})
 }
 
-// checkAdminCSRF blocks cross-site browser requests (especially critical when admin_trusted_cidrs
-// enables passwordless console access from an operator's workstation IP).
-func checkAdminCSRF(r *http.Request) error {
-	switch r.Method {
-	case http.MethodPost, http.MethodPut, http.MethodDelete, http.MethodPatch:
-	default:
-		return nil
-	}
+func checkAdminMutationHeaders(r *http.Request) error {
 	if sfs := strings.ToLower(strings.TrimSpace(r.Header.Get("Sec-Fetch-Site"))); sfs == "cross-site" {
 		return errors.New("cross-site admin request blocked")
-	}
-	if origin := strings.TrimSpace(r.Header.Get("Origin")); origin != "" {
-		u, err := url.Parse(origin)
-		if err != nil || u.Host == "" || !strings.EqualFold(u.Host, r.Host) {
-			return errors.New("cross-origin admin request blocked")
-		}
 	}
 	// Reject CORS-safelisted simple content types on state-changing endpoints so malicious pages
 	// cannot forge no-cors POSTs with text/plain or form-urlencoded payloads.
@@ -110,17 +97,38 @@ func checkAdminCSRF(r *http.Request) error {
 	return nil
 }
 
+// checkAdminCSRF blocks cross-site browser requests (especially critical when admin_trusted_cidrs
+// enables passwordless console access from an operator's workstation IP).
+func checkAdminCSRF(r *http.Request) error {
+	if isSafeHTTPMethod(r.Method) {
+		return nil
+	}
+	if err := checkAdminMutationHeaders(r); err != nil {
+		return err
+	}
+	if origin := strings.TrimSpace(r.Header.Get("Origin")); origin != "" {
+		u, err := url.Parse(origin)
+		if err != nil || u.Host == "" || !strings.EqualFold(u.Host, r.Host) {
+			return errors.New("cross-origin admin request blocked")
+		}
+	}
+	return nil
+}
+
 //go:embed web/*
 var embeddedWeb embed.FS
 
 type Server struct {
-	cfg          *Config
-	store        *Store
-	hub          *Hub
-	deployer     *deployer.Deployer
-	logger       *slog.Logger
-	trustedAdmin []netip.Prefix
-	httpServer   *http.Server
+	cfg              *Config
+	store            *Store
+	hub              *Hub
+	deployer         *deployer.Deployer
+	logger           *slog.Logger
+	trustedAdmin     []netip.Prefix
+	internalTrusted  []netip.Prefix
+	ssoProxy         []netip.Prefix
+	ssoAllowedOrigin string
+	httpServer       *http.Server
 	ln           net.Listener
 	deployMu       sync.RWMutex
 	deployTasks    map[string]*protocol.DeployTask
@@ -204,6 +212,20 @@ func New(cfg *Config, logger *slog.Logger) (*Server, error) {
 	if err != nil {
 		return nil, err
 	}
+	internalPrefixes, err := cfg.ParseInternalTrustedPrefixes()
+	if err != nil {
+		return nil, err
+	}
+	ssoProxyPrefixes, err := cfg.ParseSSOProxyPrefixes()
+	if err != nil {
+		return nil, err
+	}
+	ssoAllowedOrigin := ""
+	if rawSSOURL := strings.TrimSpace(cfg.SSOLoginURL); rawSSOURL != "" {
+		if u, uerr := url.Parse(rawSSOURL); uerr == nil && u.Scheme != "" && u.Host != "" {
+			ssoAllowedOrigin = strings.ToLower(u.Scheme + "://" + u.Host)
+		}
+	}
 	if logger == nil {
 		logger = slog.Default()
 	}
@@ -212,10 +234,13 @@ func New(cfg *Config, logger *slog.Logger) (*Server, error) {
 		return nil, err
 	}
 	return &Server{
-		cfg:          cfg,
-		store:        store,
-		hub:          NewHub(cfg.NodeOfflineTimeout()),
-		trustedAdmin: trustedPrefixes,
+		cfg:              cfg,
+		store:            store,
+		hub:              NewHub(cfg.NodeOfflineTimeout()),
+		trustedAdmin:     trustedPrefixes,
+		internalTrusted:  internalPrefixes,
+		ssoProxy:         ssoProxyPrefixes,
+		ssoAllowedOrigin: ssoAllowedOrigin,
 		deployer: deployer.New(deployer.Config{
 			DefaultSSHKeyPath: cfg.SSHKeyPath,
 			CACertPath:        cfg.CACert,
@@ -338,6 +363,9 @@ func (s *Server) routes() http.Handler {
 	mux.HandleFunc("POST /api/v1/internal/projects/sync", s.requireInternalAuth(s.handleInternalSyncProject))
 	mux.HandleFunc("GET /api/v1/internal/backlog", s.requireInternalAuth(s.handleInternalBacklog))
 
+	// Public non-sensitive console auth capabilities (allows direct-access UI to show SSO admin link)
+	mux.HandleFunc("GET /api/v1/console/auth-info", s.handleConsoleAuthInfo)
+
 	// Console & Admin Web UI API (interval/stage summary only; no real-time per-file proxy endpoints)
 	// requireConsole permits super-admin and customer accounts (with per-handler RBAC & scoping).
 	// requireSuperAdmin strictly forbids customer accounts (HTTP 403).
@@ -401,11 +429,11 @@ func (s *Server) requireNode(role string, next nodeHandler) http.HandlerFunc {
 	}
 }
 
-func (s *Server) isTrustedAdminRequest(r *http.Request) bool {
-	if len(s.trustedAdmin) == 0 {
+func remoteAddrInPrefixes(remoteAddr string, prefixes []netip.Prefix) bool {
+	if len(prefixes) == 0 {
 		return false
 	}
-	host := strings.TrimSpace(r.RemoteAddr)
+	host := strings.TrimSpace(remoteAddr)
 	if h, _, err := net.SplitHostPort(host); err == nil {
 		host = h
 	}
@@ -414,12 +442,58 @@ func (s *Server) isTrustedAdminRequest(r *http.Request) bool {
 		return false
 	}
 	addr = addr.Unmap()
-	for _, pfx := range s.trustedAdmin {
+	for _, pfx := range prefixes {
 		if pfx.Contains(addr) {
 			return true
 		}
 	}
 	return false
+}
+
+func (s *Server) isTrustedAdminRequest(r *http.Request) bool {
+	return remoteAddrInPrefixes(r.RemoteAddr, s.trustedAdmin)
+}
+
+func (s *Server) isTrustedInternalRequest(r *http.Request) bool {
+	if len(s.internalTrusted) > 0 {
+		return remoteAddrInPrefixes(r.RemoteAddr, s.internalTrusted)
+	}
+	return s.isTrustedAdminRequest(r)
+}
+
+// checkSSOMutationOrigin enforces a strict same-origin Origin check on cookie-backed SSO mutations.
+func (s *Server) checkSSOMutationOrigin(r *http.Request) error {
+	origins := r.Header.Values("Origin")
+	if len(origins) != 1 {
+		return errors.New("missing or ambiguous origin header on SSO admin mutation")
+	}
+	origin := strings.TrimRight(strings.TrimSpace(origins[0]), "/")
+	if origin == "" {
+		return errors.New("missing origin header on SSO admin mutation")
+	}
+	u, err := url.Parse(origin)
+	if err != nil || !strings.EqualFold(u.Scheme, "https") || u.Host == "" || u.User != nil || u.Path != "" || u.RawQuery != "" || u.Fragment != "" {
+		return errors.New("invalid origin header on SSO admin mutation")
+	}
+	if s.ssoAllowedOrigin != "" {
+		if !strings.EqualFold(origin, s.ssoAllowedOrigin) {
+			return errors.New("cross-origin SSO admin request blocked")
+		}
+		return nil
+	}
+	if !strings.EqualFold(u.Host, r.Host) {
+		return errors.New("cross-origin SSO admin request blocked")
+	}
+	return nil
+}
+
+func (s *Server) handleConsoleAuthInfo(w http.ResponseWriter, _ *http.Request) {
+	w.Header().Set("Cache-Control", "no-store")
+	protocol.WriteJSON(w, http.StatusOK, map[string]any{
+		"sso_enabled":            len(s.ssoProxy) > 0 && strings.TrimSpace(s.cfg.SSOProxySecret) != "",
+		"sso_only_admin_console": s.cfg.SSOOnlyAdminConsole,
+		"sso_login_url":          strings.TrimSpace(s.cfg.SSOLoginURL),
+	})
 }
 
 // effectiveReceiverAccess enforces customer account ownership & project authorization on a receiver
@@ -1009,10 +1083,14 @@ func (s *Server) handleAdminOverview(w http.ResponseWriter, r *http.Request) {
 	overview := protocol.OverviewResp{
 		GeneratedAt:        intervalResp.GeneratedAt,
 		AuthTrustedIP:      principal.TrustedIP,
+		AuthSSO:            principal.SSOAuth,
+		AuthReadOnly:       principal.ReadOnly,
+		AuthSSORole:        principal.SSORole,
 		AuthRole:           principal.Role,
 		AuthAccountID:      principal.AccountID,
 		AuthAccountName:    principal.AccountName,
 		AuthProjects:       principal.Projects,
+		CenterPublicURL:    strings.TrimRight(strings.TrimSpace(s.cfg.PublicURL), "/"),
 		WindowStart:        intervalResp.WindowStart,
 		WindowEnd:          intervalResp.WindowEnd,
 		WindowHours:        intervalResp.WindowHours,

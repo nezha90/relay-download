@@ -688,6 +688,9 @@ func (s *Server) handleAdminGetDeployTask(w http.ResponseWriter, r *http.Request
 		protocol.WriteError(w, http.StatusNotFound, "deploy task not found")
 		return
 	}
+	if principalFromRequest(r).ReadOnly {
+		t.LocalToken = ""
+	}
 	protocol.WriteJSON(w, http.StatusOK, t)
 }
 

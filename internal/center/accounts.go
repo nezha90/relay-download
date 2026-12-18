@@ -22,6 +22,10 @@ type consolePrincipal struct {
 	AccountName string
 	Projects    []string // empty = all projects (only restricts when Role == customer)
 	TrustedIP   bool
+	SSOAuth     bool
+	ReadOnly    bool
+	SSORole     string // viewer | admin | super_admin
+	SSOEmail    string
 }
 
 func (p consolePrincipal) IsAdmin() bool {
@@ -74,15 +78,58 @@ func principalFromRequest(r *http.Request) consolePrincipal {
 	return consolePrincipal{}
 }
 
+func (s *Server) authenticateSSOProxy(r *http.Request) (consolePrincipal, bool) {
+	expectedSecret := strings.TrimSpace(s.cfg.SSOProxySecret)
+	if len(s.ssoProxy) == 0 || expectedSecret == "" {
+		return consolePrincipal{}, false
+	}
+	if !remoteAddrInPrefixes(r.RemoteAddr, s.ssoProxy) {
+		return consolePrincipal{}, false
+	}
+	secret := strings.TrimSpace(r.Header.Get(protocol.HeaderSSOProxySecret))
+	if secret == "" || !auth.EqualConstantTime(secret, expectedSecret) {
+		return consolePrincipal{}, false
+	}
+	email := strings.ToLower(strings.TrimSpace(r.Header.Get(protocol.HeaderTitanAuthEmail)))
+	ssoRole := strings.ToLower(strings.TrimSpace(r.Header.Get(protocol.HeaderTitanAuthRole)))
+	if email == "" {
+		return consolePrincipal{}, false
+	}
+	switch ssoRole {
+	case "viewer", "admin", "super_admin":
+	default:
+		return consolePrincipal{}, false
+	}
+	displayName := sanitizeSingleLine(r.Header.Get(protocol.HeaderTitanAuthName), 128)
+	if displayName == "" {
+		displayName = email
+	}
+	return consolePrincipal{
+		Role:        protocol.AccountRoleAdmin,
+		AccountID:   email,
+		AccountName: displayName,
+		TrustedIP:   false,
+		SSOAuth:     true,
+		ReadOnly:    ssoRole == "viewer",
+		SSORole:     ssoRole,
+		SSOEmail:    email,
+	}, true
+}
+
 func (s *Server) authenticateConsole(r *http.Request) (consolePrincipal, bool) {
+	// 1. Verified reverse-proxy SSO identity (from Nginx auth_request -> titan-auth).
+	if p, ok := s.authenticateSSOProxy(r); ok {
+		return p, true
+	}
+
 	tok := strings.TrimSpace(r.Header.Get(protocol.HeaderAdminToken))
 	if tok == "" {
 		tok = auth.ExtractBearer(r.Header.Get("Authorization"))
 	}
-	// Explicit token header always takes precedence so an operator on a trusted IP can also
-	// test customer tokens or verify token revocation from the same workstation.
+	// 2. Explicit token header: customer tokens always work; legacy static admin_token is
+	// disabled when sso_only_admin_console is enabled.
 	if tok != "" {
-		if auth.EqualConstantTime(tok, s.cfg.AdminToken) {
+		if !s.cfg.SSOOnlyAdminConsole && auth.EqualConstantTime(tok, s.cfg.AdminToken) {
 			return consolePrincipal{
 				Role:        protocol.AccountRoleAdmin,
 				AccountName: "管理员",
@@ -100,7 +147,9 @@ func (s *Server) authenticateConsole(r *http.Request) (consolePrincipal, bool) {
 		}
 		return consolePrincipal{}, false
 	}
-	if s.isTrustedAdminRequest(r) {
+	// 3. Legacy passwordless trusted workstation IP (disabled when sso_only_admin_console is true,
+	// and never allowed from an SSO reverse-proxy host even in dual mode).
+	if !s.cfg.SSOOnlyAdminConsole && !remoteAddrInPrefixes(r.RemoteAddr, s.ssoProxy) && s.isTrustedAdminRequest(r) {
 		return consolePrincipal{
 			Role:        protocol.AccountRoleAdmin,
 			AccountName: "管理员",
@@ -110,25 +159,57 @@ func (s *Server) authenticateConsole(r *http.Request) (consolePrincipal, bool) {
 	return consolePrincipal{}, false
 }
 
-// requireConsole allows both super-admin and enabled customer accounts, injecting consolePrincipal into context.
+// isSafeHTTPMethod uses a strict allowlist (fail-closed) so any non-read HTTP method is treated as mutating.
+func isSafeHTTPMethod(method string) bool {
+	switch method {
+	case http.MethodGet, http.MethodHead, http.MethodOptions:
+		return true
+	default:
+		return false
+	}
+}
+
+// requireConsole allows both super-admin (or SSO admin/viewer) and enabled customer accounts,
+// injecting consolePrincipal into context.
 func (s *Server) requireConsole(next http.HandlerFunc) http.HandlerFunc {
 	return func(w http.ResponseWriter, r *http.Request) {
-		if err := checkAdminCSRF(r); err != nil {
-			protocol.WriteError(w, http.StatusForbidden, err.Error())
-			return
-		}
 		p, ok := s.authenticateConsole(r)
 		if !ok {
+			if err := checkAdminCSRF(r); err != nil {
+				protocol.WriteError(w, http.StatusForbidden, err.Error())
+				return
+			}
 			protocol.WriteError(w, http.StatusUnauthorized, "invalid access token")
 			return
+		}
+		if p.SSOAuth {
+			if !isSafeHTTPMethod(r.Method) {
+				if err := checkAdminMutationHeaders(r); err != nil {
+					protocol.WriteError(w, http.StatusForbidden, err.Error())
+					return
+				}
+				if err := s.checkSSOMutationOrigin(r); err != nil {
+					protocol.WriteError(w, http.StatusForbidden, err.Error())
+					return
+				}
+				if p.ReadOnly {
+					protocol.WriteError(w, http.StatusForbidden, "只读管理员无权执行写操作")
+					return
+				}
+			}
+		} else {
+			if err := checkAdminCSRF(r); err != nil {
+				protocol.WriteError(w, http.StatusForbidden, err.Error())
+				return
+			}
 		}
 		ctx := context.WithValue(r.Context(), principalCtxKey{}, p)
 		next(w, r.WithContext(ctx))
 	}
 }
 
-// requireSuperAdmin strictly permits only the super-admin token (or trusted admin IP with no customer token).
-// Customer accounts always receive 403 Forbidden.
+// requireSuperAdmin strictly permits only admin principals (SSO admin/super_admin, or viewer on GET);
+// customer accounts always receive 403 Forbidden, and SSO viewers are blocked on mutations by requireConsole.
 func (s *Server) requireSuperAdmin(next http.HandlerFunc) http.HandlerFunc {
 	return s.requireConsole(func(w http.ResponseWriter, r *http.Request) {
 		p := principalFromRequest(r)

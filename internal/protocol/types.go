@@ -19,6 +19,10 @@ const (
 	HeaderCustomer       = "X-Customer"
 	HeaderProjectName    = "X-Project-Name"
 	HeaderDraining       = "X-Relay-Draining"
+	HeaderSSOProxySecret = "X-Relay-SSO-Secret"
+	HeaderTitanAuthEmail = "X-Titan-Auth-Email"
+	HeaderTitanAuthRole  = "X-Titan-Auth-Role"
+	HeaderTitanAuthName  = "X-Titan-Auth-Name"
 )
 
 const (
@@ -588,10 +592,14 @@ type LiveNodeView struct {
 type OverviewResp struct {
 	GeneratedAt        time.Time        `json:"generated_at"`
 	AuthTrustedIP      bool             `json:"auth_trusted_ip,omitempty"`
+	AuthSSO            bool             `json:"auth_sso,omitempty"`
+	AuthReadOnly       bool             `json:"auth_read_only,omitempty"`
+	AuthSSORole        string           `json:"auth_sso_role,omitempty"`
 	AuthRole           string           `json:"auth_role,omitempty"`
 	AuthAccountID      string           `json:"auth_account_id,omitempty"`
 	AuthAccountName    string           `json:"auth_account_name,omitempty"`
 	AuthProjects       []string         `json:"auth_projects,omitempty"`
+	CenterPublicURL    string           `json:"center_public_url,omitempty"`
 	WindowStart        time.Time        `json:"window_start"`
 	WindowEnd          time.Time        `json:"window_end"`
 	WindowHours        int              `json:"window_hours"`

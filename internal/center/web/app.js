@@ -3,6 +3,27 @@ const TAB_STORAGE_KEY = 'relay_tab_token';
 const TAB_LOGGED_OUT_KEY = 'relay_tab_logged_out';
 const WINDOW_STORAGE_KEY = 'relay_window_spec';
 
+const BASE_PATH = (() => {
+  try {
+    const p = window.location.pathname || '/';
+    if (p === '/relay' || p.startsWith('/relay/')) return '/relay';
+    const trimmed = p.replace(/\/index\.html$/, '').replace(/\/+$/, '');
+    return trimmed === '' ? '' : trimmed;
+  } catch {
+    return '';
+  }
+})();
+const IS_SSO_SUBPATH = BASE_PATH === '/relay';
+
+function apiUrl(path) {
+  if (!path || !path.startsWith('/')) return path;
+  return `${BASE_PATH}${path}`;
+}
+
+function getCenterPublicBase() {
+  return (centerPublicURL || window.location.origin).replace(/\/+$/, '');
+}
+
 function hasDefaultStoredToken() {
   try {
     return !!localStorage.getItem(STORAGE_KEY);
@@ -36,6 +57,7 @@ function readHashToken() {
 // admin and customer tabs can stay logged in simultaneously without kicking each other out.
 // localStorage only holds an optional default token for newly opened tabs without #token=.
 function loadStoredToken() {
+  if (IS_SSO_SUBPATH) return '';
   let tok = '';
   try {
     const fromHash = readHashToken();
@@ -112,6 +134,11 @@ function clearDefaultStoredToken() {
 
 let adminToken = loadStoredToken();
 let authTrustedIP = false;
+let authSSO = false;
+let authReadOnly = false;
+let authSSORole = '';
+let centerPublicURL = '';
+let consoleAuthInfoPromise = null;
 let authRole = 'admin';
 let authAccountID = '';
 let authAccountName = '';
@@ -310,14 +337,20 @@ function downloadTextFile(filename, content) {
 
 async function api(path, opts = {}) {
   const isFormData = opts.body instanceof FormData;
+  const sendToken = !authSSO && !IS_SSO_SUBPATH && !!adminToken;
   const headers = {
     'X-Relay-UI': '1',
-    ...(adminToken ? { 'X-Admin-Token': adminToken } : {}),
+    ...(sendToken ? { 'X-Admin-Token': adminToken } : {}),
     ...(isFormData ? {} : { 'Content-Type': 'application/json' }),
     ...(opts.headers || {}),
   };
-  const res = await fetch(path, { ...opts, headers });
+  const res = await fetch(apiUrl(path), { ...opts, credentials: 'same-origin', headers });
   if (res.status === 401) {
+    if (IS_SSO_SUBPATH || authSSO) {
+      const next = encodeURIComponent(`${window.location.pathname}${window.location.search}`);
+      window.location.href = `/sso/login?next=${next}`;
+      throw new Error('unauthorized');
+    }
     authTrustedIP = false;
     const hadToken = !!adminToken;
     if (hadToken) {
@@ -326,6 +359,10 @@ async function api(path, opts = {}) {
     updateAuthControls();
     showLogin(hadToken ? '当前标签页的访问令牌已失效，请重新输入' : '');
     throw new Error('unauthorized');
+  }
+  if (res.status === 403 && (IS_SSO_SUBPATH || authSSO) && path.startsWith('/api/v1/admin/overview')) {
+    window.location.href = '/sso/login?forbidden=1&app=relay';
+    throw new Error('forbidden');
   }
   if (res.status === 204) return null;
   const data = await res.json().catch(() => ({}));
@@ -346,7 +383,7 @@ function updateAuthControls() {
   const trustedBadge = document.getElementById('trusted-badge');
   const roleBadge = document.getElementById('role-badge');
   const logoutBtn = document.getElementById('logout-btn');
-  if (trustedBadge) trustedBadge.classList.toggle('hidden', !authTrustedIP || isCustomer());
+  if (trustedBadge) trustedBadge.classList.toggle('hidden', !authTrustedIP || isCustomer() || authSSO);
   if (roleBadge) {
     if (isCustomer()) {
       const label = authAccountName || authAccountID || '客户账号';
@@ -356,15 +393,31 @@ function updateAuthControls() {
         ? `客户受限账号（仅限自有接收节点 · 授权项目: ${projNames.join(', ')}）`
         : '客户受限账号（暂未分配项目，请联系管理员授权）';
       roleBadge.classList.remove('hidden');
+    } else if (authSSO) {
+      const roleTxt = authSSORole === 'super_admin' ? '超管' : (authReadOnly ? '只读' : '管理员');
+      const label = authAccountName || authAccountID || 'SSO 管理员';
+      roleBadge.textContent = `SSO · ${label} (${roleTxt})`;
+      roleBadge.title = authReadOnly
+        ? '统一认证只读管理员（仅可查看，写操作会被拦截）'
+        : '统一认证管理员（Titan SSO）';
+      roleBadge.classList.remove('hidden');
     } else {
       roleBadge.classList.add('hidden');
     }
   }
-  if (logoutBtn) logoutBtn.classList.toggle('hidden', !adminToken && !authTrustedIP);
+  if (logoutBtn) {
+    logoutBtn.classList.toggle('hidden', !adminToken && !authTrustedIP && !authSSO);
+    logoutBtn.textContent = authSSO ? '退出 SSO' : '切换 / 退出';
+    logoutBtn.title = authSSO
+      ? '注销统一认证当前设备会话并返回统一登录页'
+      : '仅退出当前标签页以切换账号，不影响其他已打开的标签页';
+  }
   if (typeof document !== 'undefined') {
     if (isCustomer()) {
       const label = authAccountName || authAccountID || '客户账号';
       document.title = `Relay Center · 客户: ${label}`;
+    } else if (authSSO) {
+      document.title = authReadOnly ? 'Relay Center · 只读管理员 (SSO)' : 'Relay Center · 管理员 (SSO)';
     } else if (adminToken || authTrustedIP) {
       document.title = 'Relay Center · 管理员';
     } else {
@@ -411,6 +464,25 @@ function applyRoleUI() {
   updateAuthControls();
 }
 
+function loadConsoleAuthInfo() {
+  if (IS_SSO_SUBPATH) return Promise.resolve(null);
+  if (!consoleAuthInfoPromise) {
+    consoleAuthInfoPromise = fetch(apiUrl('/api/v1/console/auth-info'), { credentials: 'same-origin' })
+      .then(r => {
+        if (!r.ok) {
+          consoleAuthInfoPromise = null;
+          return null;
+        }
+        return r.json();
+      })
+      .catch(() => {
+        consoleAuthInfoPromise = null;
+        return null;
+      });
+  }
+  return consoleAuthInfoPromise;
+}
+
 function showLogin(msg = '') {
   document.getElementById('login-err').textContent = msg;
   const hasDef = hasDefaultStoredToken();
@@ -419,6 +491,25 @@ function showLogin(msg = '') {
   const clearBtn = document.getElementById('clear-default-token-btn');
   if (clearBtn) clearBtn.classList.toggle('hidden', !hasDef);
   document.getElementById('login-overlay').classList.remove('hidden');
+  void loadConsoleAuthInfo().then(info => {
+    const hintBox = document.getElementById('sso-admin-hint');
+    const linkEl = document.getElementById('sso-admin-link');
+    const subEl = document.getElementById('login-subtitle');
+    const tokInput = document.getElementById('login-token');
+    if (
+      info &&
+      info.sso_only_admin_console &&
+      typeof info.sso_login_url === 'string' &&
+      /^https:\/\//i.test(info.sso_login_url) &&
+      hintBox &&
+      linkEl
+    ) {
+      linkEl.setAttribute('href', info.sso_login_url);
+      hintBox.classList.remove('hidden');
+      if (subEl) subEl.textContent = '客户请粘贴客户访问令牌登录；管理员请点击上方统一认证入口';
+      if (tokInput) tokInput.placeholder = '客户访问令牌 (rcust_...)';
+    }
+  });
 }
 
 function hideLogin() {
@@ -488,6 +579,15 @@ async function refreshAll() {
     const overview = await api(`/api/v1/admin/overview?${ovQS.toString()}`);
 
     authTrustedIP = !!overview.auth_trusted_ip;
+    authSSO = !!overview.auth_sso;
+    authReadOnly = !!overview.auth_read_only;
+    authSSORole = overview.auth_sso_role || '';
+    centerPublicURL = overview.center_public_url || '';
+    if (authSSO && adminToken) {
+      saveStoredToken('', { clearDefaultIfMatching: true, markLoggedOut: false });
+    }
+    const checkCmdEl = document.getElementById('guide-b-check-cmd');
+    if (checkCmdEl) checkCmdEl.textContent = `curl -kI ${getCenterPublicBase()}/healthz`;
     authRole = overview.auth_role || 'admin';
     authAccountID = overview.auth_account_id || '';
     authAccountName = overview.auth_account_name || '';
@@ -2795,7 +2895,7 @@ function openAssignProjectModal(projectId) {
 
 function showAccountTokenModal(account, rawToken, titleText) {
   lastAccountToken = rawToken || '';
-  lastAccountLoginURL = `${window.location.origin}/#token=${encodeURIComponent(lastAccountToken)}`;
+  lastAccountLoginURL = `${getCenterPublicBase()}/#token=${encodeURIComponent(lastAccountToken)}`;
   document.getElementById('account-token-title').textContent = titleText || `客户账号密钥: ${account.name || account.id}`;
   document.getElementById('account-token-value').textContent = lastAccountToken;
   document.getElementById('account-login-url').textContent = lastAccountLoginURL;
@@ -4330,11 +4430,10 @@ function setupEvents() {
   });
 
   // Dynamic center healthz probe command in receiver onboarding guide
-  const checkCmd = `curl -kI ${window.location.origin}/healthz`;
   const checkCmdEl = document.getElementById('guide-b-check-cmd');
-  if (checkCmdEl) checkCmdEl.textContent = checkCmd;
+  if (checkCmdEl) checkCmdEl.textContent = `curl -kI ${getCenterPublicBase()}/healthz`;
   document.getElementById('btn-copy-b-check-cmd')?.addEventListener('click', () => {
-    copyText(checkCmd, '连通性探测命令已复制到剪贴板');
+    copyText(`curl -kI ${getCenterPublicBase()}/healthz`, '连通性探测命令已复制到剪贴板');
   });
 
   // Project HTTP quick integration live snippet inputs
@@ -4416,7 +4515,22 @@ function setupEvents() {
     showToast('已清除本机默认记住的令牌（其他已打开的标签页不受影响）', 'info');
   });
 
-  document.getElementById('logout-btn').addEventListener('click', () => {
+  document.getElementById('logout-btn').addEventListener('click', async () => {
+    if (authSSO || IS_SSO_SUBPATH) {
+      try {
+        await fetch('/sso/api/logout', {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          credentials: 'same-origin',
+          body: '{}',
+        });
+      } catch {
+        // Always redirect to SSO login even if network call fails.
+      }
+      saveStoredToken('', { clearDefaultIfMatching: true, markLoggedOut: false });
+      window.location.href = '/sso/login';
+      return;
+    }
     saveStoredToken('', { markLoggedOut: true });
     authTrustedIP = false;
     authRole = 'admin';
@@ -4429,6 +4543,7 @@ function setupEvents() {
   });
 
   window.addEventListener('hashchange', () => {
+    if (IS_SSO_SUBPATH) return;
     const fromHash = readHashToken();
     if (!fromHash) return;
     saveStoredToken(fromHash, { persistDefault: !hasDefaultStoredToken() });
@@ -5363,7 +5478,7 @@ function setupEvents() {
 
 setupEvents();
 updateAuthControls();
-if (isTabLoggedOut()) {
+if (!IS_SSO_SUBPATH && isTabLoggedOut()) {
   showLogin('');
 } else {
   refreshAll();

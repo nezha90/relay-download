@@ -25,9 +25,31 @@ type internalMetaSnapshot struct {
 // requireInternalAuth authenticates internal service-to-service API requests.
 // It extracts the token from X-Internal-Token first, falling back to Authorization: Bearer,
 // and compares in constant time against cfg.InternalToken (or cfg.AdminToken when unset).
-// When no token is provided, requests directly from admin_trusted_cidrs (IP whitelist) are permitted;
-// an explicit wrong token is always rejected with 401 even from a whitelisted IP.
-// Browser Origin/CSRF checks are intentionally skipped.
+// When no token is provided, requests directly from internal_trusted_cidrs (falling back to
+// admin_trusted_cidrs when unset) are permitted, UNLESS the request came from an sso_proxy_cidrs
+// host carrying browser/reverse-proxy forwarding headers (defense-in-depth against Nginx misrouting).
+// An explicit wrong token is always rejected with 401 even from a whitelisted IP.
+// Browser Origin/CSRF checks are intentionally skipped for genuine internal service calls.
+func hasBrowserOrProxyHeaders(r *http.Request) bool {
+	for _, hdr := range []string{
+		"X-Forwarded-For",
+		"X-Real-IP",
+		"Forwarded",
+		"Origin",
+		"Referer",
+		"Sec-Fetch-Site",
+		"Cookie",
+		protocol.HeaderSSOProxySecret,
+		protocol.HeaderTitanAuthEmail,
+		protocol.HeaderTitanAuthRole,
+	} {
+		if strings.TrimSpace(r.Header.Get(hdr)) != "" {
+			return true
+		}
+	}
+	return false
+}
+
 func (s *Server) requireInternalAuth(next http.HandlerFunc) http.HandlerFunc {
 	return func(w http.ResponseWriter, r *http.Request) {
 		provided := strings.TrimSpace(r.Header.Get(protocol.HeaderInternalToken))
@@ -35,7 +57,11 @@ func (s *Server) requireInternalAuth(next http.HandlerFunc) http.HandlerFunc {
 			provided = auth.ExtractBearer(r.Header.Get("Authorization"))
 		}
 		if provided == "" {
-			if s.isTrustedAdminRequest(r) {
+			if s.isTrustedInternalRequest(r) {
+				if remoteAddrInPrefixes(r.RemoteAddr, s.ssoProxy) && hasBrowserOrProxyHeaders(r) {
+					protocol.WriteError(w, http.StatusForbidden, "proxied browser request forbidden on internal API")
+					return
+				}
 				next(w, r)
 				return
 			}
