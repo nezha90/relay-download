@@ -4518,14 +4518,25 @@ function setupEvents() {
   document.getElementById('logout-btn').addEventListener('click', async () => {
     if (authSSO || IS_SSO_SUBPATH) {
       try {
-        await fetch('/sso/api/logout', {
+        const res = await fetch('/sso/api/logout', {
           method: 'POST',
           headers: { 'Content-Type': 'application/json' },
           credentials: 'same-origin',
           body: '{}',
         });
+        if (!res.ok) {
+          let msg = '退出登录失败，请重试';
+          try {
+            const payload = await res.json();
+            const errMsg = (payload && payload.error && payload.error.message) || (payload && payload.message);
+            if (errMsg) msg = errMsg;
+          } catch {}
+          showToast(msg, 'error');
+          return;
+        }
       } catch {
-        // Always redirect to SSO login even if network call fails.
+        showToast('退出登录请求失败，请检查网络后重试', 'error');
+        return;
       }
       saveStoredToken('', { clearDefaultIfMatching: true, markLoggedOut: false });
       window.location.href = '/sso/login';

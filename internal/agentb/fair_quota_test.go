@@ -100,6 +100,20 @@ func TestComputeFairTargetsDiskAutoAndOverrides(t *testing.T) {
 	if gotMin["proj-a"] != 9 || gotMin["proj-b"] != 1 {
 		t.Fatalf("min-1 guarantee targets = %+v, want 9:1", gotMin)
 	}
+
+	// 8. Monotonicity across manualSum = 95 -> 99 -> 100 -> 120 with an auto peer (no 99->100 share cliff).
+	shares := map[string]float64{"proj-a": 1, "proj-b": 1}
+	prevA := 0
+	for _, w := range []int{95, 99, 100, 120} {
+		gotW := computeFairTargets([]string{"proj-a", "proj-b"}, 100, shares, map[string]int{"proj-a": w})
+		if gotW["proj-a"] < prevA {
+			t.Fatalf("non-monotonic target drop at weight=%d: got=%+v prevA=%d", w, gotW, prevA)
+		}
+		if gotW["proj-b"] < 1 || gotW["proj-a"]+gotW["proj-b"] != 100 {
+			t.Fatalf("invalid mixed target at weight=%d: got=%+v", w, gotW)
+		}
+		prevA = gotW["proj-a"]
+	}
 }
 
 func TestWritableDiskSharesExclusiveMixedAndWatermarkTransitions(t *testing.T) {

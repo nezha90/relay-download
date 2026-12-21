@@ -209,17 +209,15 @@ func computeFairTargets(ordered []string, totalCap int, diskShare map[string]flo
 	}
 
 	var (
-		manualIDs     []string
-		autoIDs       []string
-		manualSum     int
-		manualDiskSum float64
-		autoDiskSum   float64
+		manualIDs   []string
+		autoIDs     []string
+		manualSum   int
+		autoDiskSum float64
 	)
 	for _, p := range ordered {
 		if w := manualWeights[p]; w > 0 {
 			manualIDs = append(manualIDs, p)
 			manualSum += w
-			manualDiskSum += diskVal(p)
 		} else {
 			autoIDs = append(autoIDs, p)
 			autoDiskSum += diskVal(p)
@@ -237,22 +235,17 @@ func computeFairTargets(ordered []string, totalCap int, diskShare map[string]flo
 			weights[p] = float64(manualWeights[p])
 		}
 	default:
-		if manualSum < 100 {
-			rem := float64(100 - manualSum)
-			for _, p := range manualIDs {
-				weights[p] = float64(manualWeights[p])
-			}
-			for _, p := range autoIDs {
-				weights[p] = rem * (diskVal(p) / autoDiskSum)
-			}
-		} else {
-			avgPerDisk := float64(manualSum) / manualDiskSum
-			for _, p := range manualIDs {
-				weights[p] = float64(manualWeights[p])
-			}
-			for _, p := range autoIDs {
-				weights[p] = avgPerDisk * diskVal(p)
-			}
+		// Keep auto-project residual smoothly monotonic across manualSum = 99 -> 100:
+		// when manualSum < 100, unspecified projects split (100 - manualSum); once
+		// manualSum >= 100, unspecified projects retain a continuous 1-point residual
+		// (and the minimum 1-slot floor below) so bumping a weight from 99 to 100
+		// never causes a share cliff while preventing starvation.
+		rem := math.Max(1.0, float64(100-manualSum))
+		for _, p := range manualIDs {
+			weights[p] = float64(manualWeights[p])
+		}
+		for _, p := range autoIDs {
+			weights[p] = rem * (diskVal(p) / autoDiskSum)
 		}
 	}
 

@@ -1432,11 +1432,16 @@ func (s *Server) handleAdminListNodes(w http.ResponseWriter, r *http.Request) {
 			continue
 		}
 		diskAff := n.DiskAffinityEnabled()
-		var viewWeights map[string]int
+		var (
+			viewWeights      map[string]int
+			viewDiskProjects map[string]string
+		)
 		if principal.IsAdmin() {
 			viewWeights = cloneIntMap(n.ProjectWeights)
+			viewDiskProjects = cloneStringMap(n.DiskProjects)
 		} else {
 			viewWeights = filterProjectWeights(n.ProjectWeights, principal.AllowsProject)
+			viewDiskProjects = filterDiskProjects(n.DiskProjects, principal.AllowsProject)
 		}
 		v := protocol.LiveNodeView{
 			ID:                    n.ID,
@@ -1450,7 +1455,7 @@ func (s *Server) handleAdminListNodes(w http.ResponseWriter, r *http.Request) {
 			DiskAffinity:          &diskAff,
 			ActiveDiskWindow:      n.ActiveDiskWindow,
 			StorageDirs:           append([]string(nil), n.StorageDirs...),
-			DiskProjects:          cloneStringMap(n.DiskProjects),
+			DiskProjects:          viewDiskProjects,
 			DisabledDisks:         n.DisabledDisks,
 			UnplugLockedDisks:     n.UnplugLockedDisks,
 			DiskGen:               n.DiskGen,
@@ -1600,6 +1605,10 @@ func (s *Server) handleAdminGetNodeDisks(w http.ResponseWriter, r *http.Request)
 		return
 	}
 	aSnap, bSnap := s.hub.Snapshot()
+	viewDiskProjects := cloneStringMap(node.DiskProjects)
+	if !principal.IsAdmin() {
+		viewDiskProjects = filterDiskProjects(node.DiskProjects, principal.AllowsProject)
+	}
 	resp := map[string]any{
 		"id":                  node.ID,
 		"role":                node.Role,
@@ -1611,7 +1620,7 @@ func (s *Server) handleAdminGetNodeDisks(w http.ResponseWriter, r *http.Request)
 		"active_disk_window":  node.ActiveDiskWindow,
 		"max_disk_usage_pct":  transfer.NormalizeMaxDiskUsagePct(node.MaxDiskUsagePct),
 		"storage_dirs":        node.StorageDirs,
-		"disk_projects":       node.DiskProjects,
+		"disk_projects":       viewDiskProjects,
 		"disabled_disks":      node.DisabledDisks,
 		"unplug_locked_disks": node.UnplugLockedDisks,
 		"disks":               []protocol.DiskStatus{},
@@ -1717,6 +1726,22 @@ func filterProjectWeights(m map[string]int, allow func(string) bool) map[string]
 	for k, v := range m {
 		if v > 0 && (allow == nil || allow(k)) {
 			out[k] = v
+		}
+	}
+	if len(out) == 0 {
+		return nil
+	}
+	return out
+}
+
+func filterDiskProjects(m map[string]string, allow func(string) bool) map[string]string {
+	if len(m) == 0 {
+		return nil
+	}
+	out := make(map[string]string, len(m))
+	for dir, proj := range m {
+		if proj != "" && (allow == nil || allow(proj)) {
+			out[dir] = proj
 		}
 	}
 	if len(out) == 0 {
@@ -2238,7 +2263,7 @@ func (s *Server) handleAdminUpdateNode(w http.ResponseWriter, r *http.Request) {
 			return
 		}
 		rec.Projects = cleanProjects
-		if req.ProjectWeights == nil && len(cleanProjects) > 0 && len(rec.ProjectWeights) > 0 {
+		if len(cleanProjects) > 0 && len(rec.ProjectWeights) > 0 {
 			rec.ProjectWeights = filterProjectWeights(rec.ProjectWeights, func(p string) bool {
 				return nodeAllowsProject(cleanProjects, p)
 			})
@@ -2257,7 +2282,12 @@ func (s *Server) handleAdminUpdateNode(w http.ResponseWriter, r *http.Request) {
 		s.hub.UpdateNodeProjects(rec.ID, rec.Projects)
 	}
 	s.invalidateInternalMetaCache()
-	protocol.WriteJSON(w, http.StatusOK, rec)
+	respRec := rec
+	if !principal.IsAdmin() {
+		respRec.ProjectWeights = filterProjectWeights(rec.ProjectWeights, principal.AllowsProject)
+		respRec.DiskProjects = filterDiskProjects(rec.DiskProjects, principal.AllowsProject)
+	}
+	protocol.WriteJSON(w, http.StatusOK, respRec)
 }
 
 func (s *Server) handleAdminDeleteNode(w http.ResponseWriter, r *http.Request) {
