@@ -33,13 +33,19 @@ func TestClassifyNetProfile_OrthogonalProfilesAndHysteresis(t *testing.T) {
 		t.Fatalf("expected LearnedSweetSpot=22, got %d", s1.LearnedSweetSpot)
 	}
 	pol := BuildNetPolicy(s1, 0, "")
-	if pol.WarmStartConc != 22 || pol.SoftMaxConc != 28 || pol.DialRatePerSec != 0 || pol.IdleConnTimeoutSec != 60 || pol.ConnHint != ConnHintSticky || pol.StreamProtocol != StreamProtoH1 || pol.H2PoolConns != 10 || pol.StreamProtocolLocked {
-		t.Fatalf("unexpected cgnat_fragile policy (should default to h1 sticky + SoftMaxConc=28 + 60s idle): %+v", pol)
+	if pol.WarmStartConc != 8 || pol.SoftMaxConc != 10 || pol.DialRatePerSec != 0 || pol.IdleConnTimeoutSec != 60 || pol.ConnHint != ConnHintSticky || pol.StreamProtocol != StreamProtoH1 || pol.H2PoolConns != 10 || pol.StreamProtocolLocked {
+		t.Fatalf("unexpected cgnat_fragile h1 policy (should default to h1 sticky + SoftMaxConc=10 + WarmStart=8 + 60s idle): %+v", pol)
 	}
-	// Stream protocol override locks immediately and survives BuildNetPolicy.
+	// Learned sweet spot inside [6..10] is respected under h1.
+	s1Low := s1
+	s1Low.LearnedSweetSpot = 9
+	if polLow := BuildNetPolicy(s1Low, 0, ""); polLow.WarmStartConc != 9 || polLow.SoftMaxConc != 10 {
+		t.Fatalf("expected cgnat_fragile h1 to honor learned sweetSpot=9 within [6..10], got %+v", polLow)
+	}
+	// Stream protocol override locks immediately and preserves h2_pooled logical concurrency (SoftMaxConc=28 on 10 physical TCP sockets).
 	polH2 := BuildNetPolicy(s1, 0, StreamProtoH2Pooled)
-	if polH2.StreamProtocol != StreamProtoH2Pooled || !polH2.StreamProtocolLocked || polH2.H2PoolConns != 10 {
-		t.Fatalf("expected locked h2_pooled override, got %+v", polH2)
+	if polH2.StreamProtocol != StreamProtoH2Pooled || !polH2.StreamProtocolLocked || polH2.H2PoolConns != 10 || polH2.SoftMaxConc != 28 || polH2.WarmStartConc != 22 {
+		t.Fatalf("expected locked h2_pooled override with SoftMaxConc=28 WarmStart=22, got %+v", polH2)
 	}
 	// Manual maxConcOverride disables SoftMaxConc cap.
 	polOvr := BuildNetPolicy(s1, 64, "")

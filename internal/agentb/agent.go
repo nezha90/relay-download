@@ -1721,11 +1721,14 @@ func (a *Agent) applyDirective(dir *protocol.ReceiverDirective, legacyAllowed []
 		if a.limiter != nil {
 			a.limiter.SetRate(int64(effRateMBps * 1024 * 1024))
 		}
+		a.applyNetPolicy(dir.NetPolicy)
 		if a.adaptive != nil {
+			if a.activeStreamProtocol() != protocol.StreamProtoH2Pooled {
+				a.adaptive.SetWorkloadSmallH2Boost(false)
+			}
 			a.adaptive.Configure(dir.ConcurrencyMode, dir.MaxConcurrent, dir.SuggestedStreamCap, dir.EffectiveTargetBandwidthMbps(), effRateMBps)
 			a.adaptive.ApplyNetPolicy(dir.NetPolicy)
 		}
-		a.applyNetPolicy(dir.NetPolicy)
 		a.maybeStartActiveProbe(dir.NetPolicy)
 	}
 

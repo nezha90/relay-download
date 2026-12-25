@@ -477,3 +477,201 @@ func TestStreamConnRetiresDegradedSocketAndPreservesControlSockets(t *testing.T)
 		t.Fatalf("control-plane POST keep-alive socket must NOT be retired at StateIdle")
 	}
 }
+
+func TestHandleStreamWriteTimeoutReapsStalledPeerAndClearsKeepAliveDeadline(t *testing.T) {
+	oldTimeout := streamWriteTimeoutNs.Swap(int64(200 * time.Millisecond))
+	t.Cleanup(func() { streamWriteTimeoutNs.Store(oldTimeout) })
+
+	dir := t.TempDir()
+	caCert := filepath.Join(dir, "ca.crt")
+	caKey := filepath.Join(dir, "ca.key")
+	srvCert := filepath.Join(dir, "srv.crt")
+	srvKey := filepath.Join(dir, "srv.key")
+	if err := pki.InitCA(caCert, caKey, "test-ca", 365); err != nil {
+		t.Fatalf("InitCA: %v", err)
+	}
+	if err := pki.IssueCert(caCert, caKey, srvCert, srvKey, "a-wt", []string{"127.0.0.1"}, nil, 365); err != nil {
+		t.Fatalf("IssueCert: %v", err)
+	}
+	getFreeAddr := func() string {
+		ln, lErr := net.Listen("tcp", "127.0.0.1:0")
+		if lErr != nil {
+			t.Fatalf("net.Listen: %v", lErr)
+		}
+		addr := ln.Addr().String()
+		_ = ln.Close()
+		return addr
+	}
+	localListen := getFreeAddr()
+	publicListen := getFreeAddr()
+	jwtKey := "wt-jwt-secret-123456"
+	cfg := &Config{
+		NodeID:               "a-wt",
+		NodeName:             "a-wt",
+		PublicListen:         publicListen,
+		LocalListen:          localListen,
+		PublicAddr:           "https://" + publicListen,
+		CenterURL:            "https://127.0.0.1:1",
+		CenterToken:          "center-tok",
+		CenterSecret:         "center-secret-123456",
+		LocalToken:           "local-tok",
+		JWTSecret:            jwtKey,
+		CACert:               caCert,
+		TLSCert:              srvCert,
+		TLSKey:               srvKey,
+		DataDir:              filepath.Join(dir, "data"),
+		MaxDiskUsagePct:      99,
+		MaxConcurrentStreams: 8,
+	}
+	ag, err := New(cfg, slog.New(slog.NewTextHandler(io.Discard, nil)))
+	if err != nil {
+		t.Fatalf("New: %v", err)
+	}
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	done := make(chan error, 1)
+	go func() { done <- ag.Start(ctx) }()
+	defer func() {
+		cancel()
+		shCtx, shCancel := context.WithTimeout(context.Background(), 3*time.Second)
+		defer shCancel()
+		_ = ag.Shutdown(shCtx)
+		select {
+		case <-done:
+		case <-time.After(3 * time.Second):
+		}
+	}()
+
+	waitDeadline := time.Now().Add(5 * time.Second)
+	for {
+		stReq, _ := http.NewRequest(http.MethodGet, "http://"+localListen+"/local/v1/status", nil)
+		stReq.Header.Set(protocol.HeaderLocalToken, "local-tok")
+		if stResp, stErr := http.DefaultClient.Do(stReq); stErr == nil {
+			_ = stResp.Body.Close()
+			if stResp.StatusCode == http.StatusOK {
+				break
+			}
+		}
+		if time.Now().After(waitDeadline) {
+			t.Fatalf("timed out waiting for agent-a listeners")
+		}
+		time.Sleep(20 * time.Millisecond)
+	}
+
+	if ag.publicSrv.IdleTimeout != 180*time.Second {
+		t.Fatalf("expected publicSrv.IdleTimeout=180s to reap orphaned CGNAT sockets, got %v", ag.publicSrv.IdleTimeout)
+	}
+	if ag.publicSrv.HTTP2 == nil || ag.publicSrv.HTTP2.WriteByteTimeout != 45*time.Second || ag.publicSrv.HTTP2.SendPingTimeout != 30*time.Second {
+		t.Fatalf("expected publicSrv.HTTP2 WriteByteTimeout=45s and SendPingTimeout=30s, got %+v", ag.publicSrv.HTTP2)
+	}
+
+	// Register a 24 MiB file large enough to fill loopback TCP send+recv buffers when client stops reading.
+	payload := bytes.Repeat([]byte("W"), 24<<20)
+	sum := sha256.Sum256(payload)
+	upReq, _ := http.NewRequest(http.MethodPost, "http://"+localListen+"/local/v1/upload", bytes.NewReader(payload))
+	upReq.Header.Set(protocol.HeaderLocalToken, "local-tok")
+	upReq.Header.Set(protocol.HeaderProject, "p1")
+	upReq.Header.Set(protocol.HeaderFilename, "big.bin")
+	upReq.Header.Set(protocol.HeaderExpectedSHA256, hex.EncodeToString(sum[:]))
+	upResp, err := http.DefaultClient.Do(upReq)
+	if err != nil || upResp.StatusCode != http.StatusOK {
+		t.Fatalf("upload failed: resp=%v err=%v", upResp, err)
+	}
+	_ = upResp.Body.Close()
+
+	cTLS, err := pki.ClientTLSConfig(caCert)
+	if err != nil {
+		t.Fatalf("ClientTLSConfig: %v", err)
+	}
+	cTLS.NextProtos = []string{"http/1.1"}
+	cli := &http.Client{
+		Transport: &http.Transport{
+			TLSClientConfig:   cTLS,
+			ForceAttemptHTTP2: false,
+			TLSNextProto:      make(map[string]func(authority string, c *tls.Conn) http.RoundTripper),
+		},
+	}
+	pubBase := "https://" + publicListen
+	jwtTok, err := auth.SignAccessJWT(jwtKey, auth.AccessClaims{
+		BNodeID:   "b-1",
+		ProjectID: "p1",
+		ANodeID:   "a-wt",
+		IssuedAt:  time.Now().Unix(),
+		ExpiresAt: time.Now().Add(time.Minute).Unix(),
+	})
+	if err != nil {
+		t.Fatalf("SignAccessJWT: %v", err)
+	}
+	claimBody, _ := json.Marshal(protocol.ClaimBatchReq{ProjectID: "p1", BNodeID: "b-1", AvailableDiskBytes: 1 << 30, LeaseTTLSec: 300, MaxCount: 1})
+	cReq, _ := http.NewRequest(http.MethodPost, pubBase+"/api/v1/claim-batch", bytes.NewReader(claimBody))
+	cReq.Header.Set("Authorization", "Bearer "+jwtTok)
+	cReq.Header.Set("Content-Type", "application/json")
+	cResp, err := cli.Do(cReq)
+	if err != nil || cResp.StatusCode != http.StatusOK {
+		t.Fatalf("claim failed: resp=%v err=%v", cResp, err)
+	}
+	var cOut protocol.ClaimBatchResp
+	_ = json.NewDecoder(cResp.Body).Decode(&cOut)
+	_, _ = io.Copy(io.Discard, cResp.Body)
+	_ = cResp.Body.Close()
+	item := cOut.Items[0]
+
+	// 1. Healthy keep-alive transfer followed by an idle sleep > streamWriteTimeout (350ms > 200ms)
+	//    MUST still reuse the exact same TCP socket without hitting any stale write deadline!
+	fetch := func(rangeHdr string) (reused bool, n int64) {
+		var mu sync.Mutex
+		trace := &httptrace.ClientTrace{
+			GotConn: func(info httptrace.GotConnInfo) {
+				mu.Lock()
+				reused = info.Reused
+				mu.Unlock()
+			},
+		}
+		req, _ := http.NewRequestWithContext(httptrace.WithClientTrace(context.Background(), trace), http.MethodGet, pubBase+"/api/v1/files/"+item.FileID+"/stream", nil)
+		req.Header.Set(protocol.HeaderLeaseToken, item.LeaseToken)
+		req.Header.Set(protocol.HeaderConnHint, protocol.ConnHintSticky)
+		if rangeHdr != "" {
+			req.Header.Set("Range", rangeHdr)
+		}
+		resp, err := cli.Do(req)
+		if err != nil || (resp.StatusCode != http.StatusOK && resp.StatusCode != http.StatusPartialContent) {
+			t.Fatalf("stream failed: resp=%v err=%v", resp, err)
+		}
+		n, err = io.Copy(io.Discard, resp.Body)
+		_ = resp.Body.Close()
+		if err != nil {
+			t.Fatalf("stream body read failed: %v", err)
+		}
+		mu.Lock()
+		defer mu.Unlock()
+		return reused, n
+	}
+	_, n1 := fetch("bytes=0-2047") // <=6 KiB small buffered response exercises explicit rc.Flush() before disarm
+	if n1 != 2048 {
+		t.Fatalf("expected 2048 bytes, got %d", n1)
+	}
+	time.Sleep(350 * time.Millisecond) // strictly > streamWriteTimeout (200ms)
+	reused2, n2 := fetch("bytes=0-65535")
+	if !reused2 || n2 != 65536 {
+		t.Fatalf("expected keep-alive reuse after >streamWriteTimeout idle with cleared deadline: reused=%v n=%d", reused2, n2)
+	}
+
+	// 2. Stalled client stops reading mid-stream -> server write deadline MUST abort handleStream
+	//    and release activeStreams back to 0 within ~1s instead of hanging indefinitely.
+	stallReq, _ := http.NewRequest(http.MethodGet, pubBase+"/api/v1/files/"+item.FileID+"/stream", nil)
+	stallReq.Header.Set(protocol.HeaderLeaseToken, item.LeaseToken)
+	stallResp, err := cli.Do(stallReq)
+	if err != nil || stallResp.StatusCode != http.StatusOK {
+		t.Fatalf("stalled stream start failed: resp=%v err=%v", stallResp, err)
+	}
+	// Do NOT read stallResp.Body (simulates dead half-open CGNAT peer that never reads or sends RST).
+	defer stallResp.Body.Close()
+
+	reapDeadline := time.Now().Add(3 * time.Second)
+	for ag.activeStreams.Load() > 0 && time.Now().Before(reapDeadline) {
+		time.Sleep(25 * time.Millisecond)
+	}
+	if got := ag.activeStreams.Load(); got != 0 {
+		t.Fatalf("expected stalled handleStream to abort via streamWriteTimeout and release activeStreams=0, still %d", got)
+	}
+}

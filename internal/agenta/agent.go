@@ -229,6 +229,7 @@ func (a *Agent) Start(ctx context.Context) error {
 		Handler:           a.publicRoutes(),
 		TLSConfig:         serverTLS,
 		ReadHeaderTimeout: 30 * time.Second,
+		IdleTimeout:       180 * time.Second,
 		ConnContext: func(ctx context.Context, c net.Conn) context.Context {
 			meta := &streamConnMeta{
 				createdAt: time.Now(),
@@ -265,6 +266,9 @@ func (a *Agent) Start(ctx context.Context) error {
 			MaxReadFrameSize:              1 << 20,
 			MaxReceiveBufferPerConnection: 3 << 20,
 			MaxReceiveBufferPerStream:     3 << 20,
+			WriteByteTimeout:              45 * time.Second,
+			SendPingTimeout:               30 * time.Second,
+			PingTimeout:                   15 * time.Second,
 		},
 	}
 
@@ -1935,6 +1939,17 @@ func (a *Agent) handleClaimBatch(w http.ResponseWriter, r *http.Request) {
 	protocol.WriteJSON(w, http.StatusOK, protocol.ClaimBatchResp{Items: items})
 }
 
+// streamWriteTimeoutNs bounds how long handleStream's HTTP/1.1 socket writes (and final
+// buffered flush) can block on a half-open client socket (e.g. CGNAT silently dropping a
+// receiver's FIN/RST) before aborting and releasing streamSem, activeStreams, file handle,
+// and kernel send-buffer memory. Stored atomically so tests can override safely under -race.
+// HTTP/2 half-open sockets are reaped natively at the transport layer via publicSrv.HTTP2.WriteByteTimeout.
+var streamWriteTimeoutNs atomic.Int64
+
+func init() {
+	streamWriteTimeoutNs.Store(int64(45 * time.Second))
+}
+
 func (a *Agent) handleStream(w http.ResponseWriter, r *http.Request) {
 	if a.draining.Load() {
 		w.Header().Set(protocol.HeaderDraining, "1")
@@ -2058,6 +2073,33 @@ func (a *Agent) handleStream(w http.ResponseWriter, r *http.Request) {
 		renewEvery = 15 * time.Second
 	}
 
+	rc := http.NewResponseController(w)
+	var writeTimeout, deadlineRefresh time.Duration
+	if r.ProtoMajor == 1 {
+		writeTimeout = time.Duration(streamWriteTimeoutNs.Load())
+		if writeTimeout > 0 {
+			deadlineRefresh = writeTimeout / 4
+			if deadlineRefresh < 10*time.Millisecond {
+				deadlineRefresh = 10 * time.Millisecond
+			}
+			if deadlineRefresh > 5*time.Second {
+				deadlineRefresh = 5 * time.Second
+			}
+		}
+	}
+	var lastDeadlineSet time.Time
+	armWriteDeadline := func(force bool) {
+		if writeTimeout <= 0 {
+			return
+		}
+		if force || lastDeadlineSet.IsZero() || time.Since(lastDeadlineSet) >= deadlineRefresh {
+			now := time.Now()
+			_ = rc.SetWriteDeadline(now.Add(writeTimeout))
+			lastDeadlineSet = now
+		}
+	}
+
+	const streamWriteSubChunk = 128 << 10 // 128 KiB sub-chunks keep false-abort floor at ~2.8 KiB/s
 	for remaining > 0 {
 		if r.Context().Err() != nil {
 			return
@@ -2073,13 +2115,24 @@ func (a *Agent) handleStream(w http.ResponseWriter, r *http.Request) {
 					return
 				}
 			}
-			nw, wErr := w.Write(buf[:nr])
-			if nw > 0 {
-				remaining -= int64(nw)
-				sentSinceStart += int64(nw)
-			}
-			if wErr != nil {
-				return
+			for off := 0; off < nr; {
+				endOff := off + streamWriteSubChunk
+				if endOff > nr {
+					endOff = nr
+				}
+				armWriteDeadline(false)
+				nw, wErr := w.Write(buf[off:endOff])
+				if nw > 0 {
+					remaining -= int64(nw)
+					sentSinceStart += int64(nw)
+					off += nw
+				}
+				if wErr != nil {
+					return
+				}
+				if nw == 0 {
+					return
+				}
 			}
 			if a.StreamChunkHook != nil {
 				if flusher != nil {
@@ -2096,7 +2149,7 @@ func (a *Agent) handleStream(w http.ResponseWriter, r *http.Request) {
 				}
 			}
 			// Auto-renew lease periodically while streaming so large files never expire mid-transfer.
-			if time.Since(lastRenew) >= renewEvery {
+			if remaining > 0 && time.Since(lastRenew) >= renewEvery {
 				if _, err := a.store.RenewLease(fileID, rec.LeaseID, leaseToken, rec.ClaimedBy, leaseTTL); err != nil {
 					return
 				}
@@ -2104,11 +2157,22 @@ func (a *Agent) handleStream(w http.ResponseWriter, r *http.Request) {
 			}
 		}
 		if rErr == io.EOF {
-			return
+			break
 		}
 		if rErr != nil {
 			a.reportDiskWriteErr(diskRoot, rErr)
 			return
+		}
+	}
+
+	// Only disarm the HTTP/1.1 write deadline AFTER explicitly flushing all buffered bytes
+	// (including <=6 KiB small files still in net/http's bufio) under the active deadline.
+	// On any early/error exit (remaining > 0 or flush failure), net/http closes the connection
+	// and keeping the deadline armed ensures finishRequest() cannot hang on a dead socket.
+	if writeTimeout > 0 && remaining == 0 {
+		armWriteDeadline(true)
+		if err := rc.Flush(); err == nil || errors.Is(err, http.ErrNotSupported) {
+			_ = rc.SetWriteDeadline(time.Time{})
 		}
 	}
 }

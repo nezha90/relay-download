@@ -712,8 +712,8 @@ func TestCenterNetProfileClassificationEgressRingAndOperatorLock(t *testing.T) {
 	if lastResp.Directive == nil || lastResp.Directive.NetPolicy == nil {
 		t.Fatalf("expected NetPolicy in ReceiverDirective, got %+v", lastResp.Directive)
 	}
-	if lastResp.Directive.NetPolicy.Profile != protocol.NetProfileCGNATFragile || lastResp.Directive.NetPolicy.WarmStartConc != 22 {
-		t.Fatalf("expected cgnat_fragile with warmStart=22, got %+v", lastResp.Directive.NetPolicy)
+	if lastResp.Directive.NetPolicy.Profile != protocol.NetProfileCGNATFragile || lastResp.Directive.NetPolicy.WarmStartConc != 8 || lastResp.Directive.NetPolicy.SoftMaxConc != 10 {
+		t.Fatalf("expected cgnat_fragile with warmStart=8 softMax=10 under default h1, got %+v", lastResp.Directive.NetPolicy)
 	}
 
 	// Verify GET /api/v1/admin/nodes exposes net_snapshot with egress port span 1400.

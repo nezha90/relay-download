@@ -124,3 +124,61 @@ func TestAdaptiveSmallFileH2MultiplexingBoostAndRevert(t *testing.T) {
 		t.Fatalf("reverting from small-file boost must clamp back to SoftMaxConc=28, got %+v", reverted)
 	}
 }
+
+func TestApplyDirectiveUnpinH2ToH1ImmediatelyClampsSmallH2Boost(t *testing.T) {
+	ag, _ := newTestAgentBForIsolation(t)
+	// Raise localMaxConc from the isolation helper's 4 to 128 so smallH2Boost expands cleanly to 128.
+	ag.workGate = NewDynamicGate(128)
+	ag.streamGate = NewDynamicGate(128)
+	ag.adaptive = NewAdaptiveController(protocol.ConcurrencyAuto, 128, 128, 64, ag.workGate, ag.streamGate)
+
+	// 1. Pin h2_pooled on cgnat_fragile and enable small-file logical concurrency boost (cap=128).
+	ag.applyDirective(&protocol.ReceiverDirective{
+		ConcurrencyMode: protocol.ConcurrencyAuto,
+		NetPolicy: &protocol.NetPolicy{
+			Profile:              protocol.NetProfileCGNATFragile,
+			WarmStartConc:        16,
+			SoftMaxConc:          28,
+			StreamProtocol:       protocol.StreamProtoH2Pooled,
+			StreamProtocolLocked: true,
+			H2PoolConns:          10,
+		},
+	}, []string{"proj-1"})
+	ag.adaptive.SetWorkloadSmallH2Boost(true)
+	if got := ag.adaptive.Snapshot().MaxConcurrentCap; got != 128 {
+		t.Fatalf("expected smallH2Boost cap=128 under pinned h2_pooled, got %d", got)
+	}
+	// Simulate climbing above 10 under small-file boost before un-pinning.
+	for i := 0; i < 4; i++ {
+		cur := ag.adaptive.Snapshot()
+		ag.adaptive.RecordBytes(int64(300+i*60) << 20)
+		for j := 0; j < 200; j++ {
+			ag.adaptive.RecordCompleted()
+		}
+		ag.adaptive.Evaluate(10*time.Second, cur.EffectiveConcurrent, 0)
+	}
+	if before := ag.adaptive.Snapshot().EffectiveConcurrent; before <= 10 {
+		t.Fatalf("expected boosted h2_pooled concurrency > 10 before un-pin, got %d", before)
+	}
+
+	// 2. Un-pin back to auto h1 (SoftMaxConc=10): applyDirective MUST hot-switch transport to h1
+	//    BEFORE clearing smallH2Boost and clamping AdaptiveController to <= 10 on the exact same
+	//    heartbeat (zero 10-second window of 128-socket H1 CGNAT dial storm!).
+	ag.applyDirective(&protocol.ReceiverDirective{
+		ConcurrencyMode: protocol.ConcurrencyAuto,
+		NetPolicy: &protocol.NetPolicy{
+			Profile:        protocol.NetProfileCGNATFragile,
+			WarmStartConc:  8,
+			SoftMaxConc:    10,
+			StreamProtocol: protocol.StreamProtoH1,
+			ConnHint:       protocol.ConnHintSticky,
+		},
+	}, []string{"proj-1"})
+	snap := ag.adaptive.Snapshot()
+	if ag.activeStreamProtocol() != protocol.StreamProtoH1 {
+		t.Fatalf("expected activeStreamProtocol=h1 after un-pin, got %q", ag.activeStreamProtocol())
+	}
+	if snap.MaxConcurrentCap != 10 || snap.EffectiveConcurrent > 10 {
+		t.Fatalf("un-pinning h2_pooled -> h1 must immediately clear smallH2Boost and clamp cap/conc <= 10, got %+v", snap)
+	}
+}

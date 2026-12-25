@@ -376,9 +376,11 @@ func evaluateCandidateProfile(s NetProfileSnapshot, targetBwMbps float64) (strin
 
 func recommendedProtocolFor(profile string) string {
 	// Default to HTTP/1.1 across all profiles (including cgnat_fragile): empirically verified
-	// against 4-hour SQLite stats_intervals on Unicom 2048-port CGNAT (185ms RTT, 1.5% loss,
-	// 300-pkt reordering), 28 sticky H1 flows delivered 49–62 MiB/s sustained (109 MiB/s peak)
-	// vs 21–31 MiB/s under 10-socket h2_pooled due to cross-border HTTP/2 TCP HoL blocking.
+	// across controlled 4-way live A/B tests on Anhui Unicom 2048-port CGNAT (185ms RTT,
+	// 1.5% loss, 300-pkt reordering), low-concurrency sticky H1 (conc=10) outperformed both
+	// h1@28 (self-inflicted CGNAT dial storms & 57s domestic heartbeat drops) and 10-socket
+	// h2_pooled (HTTP/2 TCP HoL blocking: 32.1 MiB/s, 36.4% stall) across every dimension
+	// (40.1 MiB/s sustained, 0 domestic TLS errors, 1.4/m edge TLS errors, 3.7% stall, 14s max ACK gap).
 	// Operators can still explicitly pin h2_pooled per node via net_stream_protocol.
 	return StreamProtoH1
 }
@@ -400,19 +402,40 @@ func BuildNetPolicy(snap NetProfileSnapshot, maxConcOverride int, streamProtoOve
 		Mode:           mode,
 		StreamProtocol: recommendedProtocolFor(prof),
 	}
+	if sp, ok := NormalizeStreamProtocolOverride(streamProtoOverride); ok && sp != "" {
+		pol.StreamProtocol = sp
+		pol.StreamProtocolLocked = true
+	}
 
 	switch prof {
 	case NetProfileCGNATFragile:
-		warm := 20
-		if snap.LearnedSweetSpot >= 12 && snap.LearnedSweetSpot <= 24 {
-			warm = snap.LearnedSweetSpot
+		if pol.StreamProtocol == StreamProtoH2Pooled {
+			// Under explicit h2_pooled override, physical TCP sockets are already hard-bounded by
+			// H2PoolConns=10, so higher logical stream concurrency does not burn CGNAT NAT slots.
+			warm := 16
+			if snap.LearnedSweetSpot >= 8 && snap.LearnedSweetSpot <= 24 {
+				warm = snap.LearnedSweetSpot
+			}
+			pol.WarmStartConc = warm
+			if maxConcOverride <= 0 {
+				pol.SoftMaxConc = 28
+			}
+		} else {
+			// Under default 1:1 HTTP/1.1, each concurrent worker holds a physical CGNAT 5-tuple.
+			// Live A/B proof on 2048-port Unicom CGNAT showed conc=10 saturates single-flow BBR
+			// cleanly without tripping CGNAT new-session policers (0 domestic TLS timeouts,
+			// 3.7% stall, 14s max ACK gap), whereas conc=16..28 triggers self-DoS dial storms.
+			warm := 8
+			if snap.LearnedSweetSpot >= 6 && snap.LearnedSweetSpot <= 10 {
+				warm = snap.LearnedSweetSpot
+			}
+			pol.WarmStartConc = warm
+			if maxConcOverride <= 0 {
+				pol.SoftMaxConc = 10
+			}
 		}
-		pol.WarmStartConc = warm
-		if maxConcOverride <= 0 {
-			pol.SoftMaxConc = 28
-		}
-		// SoftMaxConc=28 + ConnHintSticky already bounds active TCP sockets <= 28 without
-		// queuing cold dials behind a tight token bucket that collides with the 8s watchdog.
+		// Bounded physical sockets + ConnHintSticky keep warm sockets alive without queuing
+		// cold dials behind a tight token bucket that collides with the 8s stall watchdog.
 		pol.DialRatePerSec = 0
 		pol.IdleConnTimeoutSec = 60
 		pol.ConnHint = ConnHintSticky
@@ -444,12 +467,8 @@ func BuildNetPolicy(snap NetProfileSnapshot, maxConcOverride int, streamProtoOve
 		}
 	}
 
-	if sp, ok := NormalizeStreamProtocolOverride(streamProtoOverride); ok && sp != "" {
-		pol.StreamProtocol = sp
-		pol.StreamProtocolLocked = true
-		if sp == StreamProtoH2Pooled && pol.H2PoolConns <= 0 {
-			pol.H2PoolConns = 10
-		}
+	if pol.StreamProtocol == StreamProtoH2Pooled && pol.H2PoolConns <= 0 {
+		pol.H2PoolConns = 10
 	}
 	return pol
 }
@@ -468,7 +487,10 @@ func BuildNetDiagnosis(s NetProfileSnapshot) string {
 		if s.SingleFlowP50MBps > 0 {
 			parts = append(parts, fmt.Sprintf("单流 %.1f MiB/s", s.SingleFlowP50MBps))
 		}
-		return strings.Join(parts, " · ") + "；建议低并发起步+限频保长连，如希望长期满千兆建议申请公网 IPv4 脱离 CGNAT"
+		if s.ActiveProtocol == StreamProtoH2Pooled {
+			return strings.Join(parts, " · ") + "；已手动锁定 H2 多路复用保长连，如希望长期满千兆建议申请公网 IPv4 脱离 CGNAT"
+		}
+		return strings.Join(parts, " · ") + "；已自动收敛为低并发 H1 保长连防 CGNAT 限速，如希望长期满千兆建议申请公网 IPv4 脱离 CGNAT"
 	case NetProfileHighRTTLossy:
 		return fmt.Sprintf("跨国高 RTT 多流线路（RTT %.0fms · 单流 %.1f MiB/s · 建连超时 %.1f%%）；适合 H1 多连接聚合跑满带宽",
 			s.HandshakeRTTP50Ms, s.SingleFlowP50MBps, s.TLSTimeoutPct)
