@@ -39,9 +39,9 @@ type Config struct {
 	StreamConns          int                 `yaml:"stream_conns,omitempty"`          // independent TLS 1.3 TCP sockets for h2 pool (or idle pool floor for h1)
 	StreamConnMaxAgeSec  int                 `yaml:"stream_conn_max_age_sec,omitempty"` // if >0, staggered rotation of stream transports every N seconds (evades ISP long-flow QoS throttling; 0 = keepalive forever)
 	MaxTotalStreams      int                 `yaml:"max_total_streams,omitempty"`     // global cap on simultaneous active HTTP range streams across all workers
-	ChunkConcurrency     int                 `yaml:"chunk_concurrency,omitempty"`     // parallel range streams per large file (<=1 disables chunking)
-	ChunkSizeMB          int                 `yaml:"chunk_size_mb,omitempty"`         // range chunk size in MiB (default 4; auto-scales to 16/32MiB for large files)
-	ChunkThresholdMB     int                 `yaml:"chunk_threshold_mb,omitempty"`    // minimum file size in MiB to activate parallel range chunking (default 4)
+	ChunkConcurrency     int                 `yaml:"chunk_concurrency,omitempty"`     // deprecated/ignored: single-stream per file is always enforced
+	ChunkSizeMB          int                 `yaml:"chunk_size_mb,omitempty"`         // deprecated/ignored: retained only for YAML backwards compatibility
+	ChunkThresholdMB     int                 `yaml:"chunk_threshold_mb,omitempty"`    // deprecated/ignored: retained only for YAML backwards compatibility
 	ClaimBatchSize       int                 `yaml:"claim_batch_size,omitempty"`      // max files claimed per RPC (default 32)
 	AckBatchIntervalMs   int                 `yaml:"ack_batch_interval_ms,omitempty"` // ms to buffer verified on-disk ACKs before batch-ack (default 2000)
 	AckBatchSize         int                 `yaml:"ack_batch_size,omitempty"`        // flush early once pending ACKs hit this count (default 64)

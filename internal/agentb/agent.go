@@ -63,11 +63,10 @@ type cachedDiscover struct {
 }
 
 type streamTransportSpec struct {
-	protocol        string  // "h1" | "h2_pooled"
-	h2PoolConns     int     // >0 independent H2 transports when protocol == "h2_pooled"
-	dialRatePerSec  float64 // >0 paces new TCP dials/sec
-	idleTimeoutSec  int     // >0 overrides idle conn timeout (for short NAT state tables)
-	stickyKeepAlive bool    // true uses tighter TCP keepalive & disables forced shard rotation
+	protocol        string // "h1" | "h2_pooled"
+	h2PoolConns     int    // >0 independent H2 transports when protocol == "h2_pooled"
+	idleTimeoutSec  int    // >0 overrides idle conn timeout (for short NAT state tables)
+	stickyKeepAlive bool   // true uses tighter TCP keepalive & disables forced shard rotation
 }
 
 var (
@@ -101,10 +100,9 @@ type Agent struct {
 	streamIdx            atomic.Uint64
 	limiter              *transfer.RateLimiter
 
-	workGate      *DynamicGate
-	streamGate    *DynamicGate
-	companionGate *DynamicGate
-	adaptive      *AdaptiveController
+	workGate   *DynamicGate
+	streamGate *DynamicGate
+	adaptive   *AdaptiveController
 	netTracker    *netTelemetryTracker
 	workload      *workloadProfiler
 	wakeupCh   chan string
@@ -380,7 +378,6 @@ func New(cfg *Config, logger *slog.Logger) (*Agent, error) {
 		streamSpec:      initSpec,
 		workGate:         workGate,
 		streamGate:       streamGate,
-		companionGate:    NewDynamicGate(maxCompanionFastLaneSlots),
 		adaptive:         adaptive,
 		netTracker:       newNetTelemetryTracker(),
 		workload:         newWorkloadProfiler(),
@@ -400,6 +397,7 @@ func New(cfg *Config, logger *slog.Logger) (*Agent, error) {
 		maxDiskUsagePct:  transfer.NormalizeMaxDiskUsagePct(cfg.MaxDiskUsagePct),
 		diskHealth:       diskHealth,
 	}
+	ag.pendingAckCount.Store(int64(store.PendingAckCount()))
 	upgradeClient := &http.Client{
 		Transport: &http.Transport{
 			TLSClientConfig:     clientTLS.Clone(),
@@ -549,25 +547,7 @@ func buildStreamClientsForSpec(cfg *Config, baseTLS *tls.Config, spec streamTran
 		Timeout:   3500 * time.Millisecond,
 		KeepAlive: keepAlive,
 	}
-	var dialLim *dialRateLimiter
-	if spec.dialRatePerSec > 0 {
-		burst := int(spec.dialRatePerSec) + 1
-		if burst < 2 {
-			burst = 2
-		}
-		if burst > 12 {
-			burst = 12
-		}
-		dialLim = newDialRateLimiter(spec.dialRatePerSec, burst)
-	}
-	dialCtxFn := func(ctx context.Context, network, addr string) (net.Conn, error) {
-		if dialLim != nil {
-			if err := dialLim.Wait(ctx); err != nil {
-				return nil, err
-			}
-		}
-		return streamDialer.DialContext(ctx, network, addr)
-	}
+	dialCtxFn := streamDialer.DialContext
 
 	idleTimeout := 90 * time.Second
 	if cfg != nil && cfg.StreamConnMaxAgeSec > 0 {
@@ -735,9 +715,6 @@ func (a *Agent) desiredStreamTransportSpec(pol *protocol.NetPolicy) streamTransp
 			}
 		}
 	}
-	if pol.DialRatePerSec > 0 {
-		spec.dialRatePerSec = pol.DialRatePerSec
-	}
 	if pol.IdleConnTimeoutSec > 0 {
 		spec.idleTimeoutSec = pol.IdleConnTimeoutSec
 	}
@@ -745,7 +722,7 @@ func (a *Agent) desiredStreamTransportSpec(pol *protocol.NetPolicy) streamTransp
 	return spec
 }
 
-// applyNetPolicy applies Center's active transport policy (X-Relay-Conn-Hint, dial rate pacing,
+// applyNetPolicy applies Center's active transport policy (X-Relay-Conn-Hint,
 // tight NAT keepalive, and hot-switchable h1/h2_pooled data plane with 30m anti-flap dwell)
 // without interrupting any in-flight downloads.
 func (a *Agent) applyNetPolicy(pol *protocol.NetPolicy) {
@@ -759,8 +736,10 @@ func (a *Agent) applyNetPolicy(pol *protocol.NetPolicy) {
 
 	a.streamMu.Lock()
 	a.netConnHint = hint
-	if pol != nil && pol.Profile != "" {
+	if pol != nil {
 		a.netProfileName = pol.Profile
+	} else {
+		a.netProfileName = ""
 	}
 	if a.clientTLS == nil {
 		a.streamMu.Unlock()
@@ -821,7 +800,6 @@ func (a *Agent) applyNetPolicy(pol *protocol.NetPolicy) {
 			"old_proto", oldSpec.protocol,
 			"new_proto", desired.protocol,
 			"h2_pool_conns", desired.h2PoolConns,
-			"dial_rate_per_sec", desired.dialRatePerSec,
 			"idle_timeout_sec", desired.idleTimeoutSec,
 			"sticky", desired.stickyKeepAlive,
 		)
@@ -1726,8 +1704,7 @@ func (a *Agent) applyDirective(dir *protocol.ReceiverDirective, legacyAllowed []
 			if a.activeStreamProtocol() != protocol.StreamProtoH2Pooled {
 				a.adaptive.SetWorkloadSmallH2Boost(false)
 			}
-			a.adaptive.Configure(dir.ConcurrencyMode, dir.MaxConcurrent, dir.SuggestedStreamCap, dir.EffectiveTargetBandwidthMbps(), effRateMBps)
-			a.adaptive.ApplyNetPolicy(dir.NetPolicy)
+			a.adaptive.ConfigureWithPolicy(dir.ConcurrencyMode, dir.MaxConcurrent, dir.ManualMaxConcurrent, dir.SuggestedStreamCap, dir.EffectiveTargetBandwidthMbps(), effRateMBps, dir.NetPolicy)
 		}
 		a.maybeStartActiveProbe(dir.NetPolicy)
 	}
@@ -2803,45 +2780,20 @@ func (a *Agent) scanProjectWithLimit(ctx context.Context, projectID string, maxS
 				}
 				a.workload.RecordClaimedSizes(time.Now(), sizes)
 			}
-			// Mixed-batch tiny companion fast-lane: when a batch contains BOTH normal/large media
-			// files (>256 KiB) and tiny companion files (<=256 KiB like .info.json / .vtt), route
-			// tiny companions through companionGate so their 200ms completion never drops primary
-			// workGate utilization and confuses AdaptiveController. Pure small-file batches stay on
-			// workGate normally so AdaptiveController sees full utilization.
-			// Pre-account all large files in this batch synchronously BEFORE launching goroutines
-			// so the first goroutine immediately observes the true concurrent large-file count
-			// when ElasticChunker divides streamGate budget (prevents initial-burst HDD over-chunking).
-			batchHasNonTiny := false
-			for _, dl := range dls {
-				if dl.Size > tinyCompanionMaxBytes {
-					batchHasNonTiny = true
-					break
-				}
-			}
 			for i, dl := range dls {
 				holdsSlot := i < slotsHeld
-				useCompanionLane := false
-				if batchHasNonTiny && dl.Size > 0 && dl.Size <= tinyCompanionMaxBytes && a.companionGate != nil && a.companionGate.TryAcquire() {
-					useCompanionLane = true
-					if holdsSlot {
-						a.workGate.Release()
-						holdsSlot = false
-					}
-				} else if !holdsSlot {
+				if !holdsSlot {
 					// Rare whole-group overflow (e.g. paired metadata file when reserved==1):
 					// acquire an extra slot if free; otherwise run unslotted without over-releasing.
 					holdsSlot = a.workGate.TryAcquire()
 				}
 				a.incProjectInFlight(dl.ProjectID)
 				a.wg.Add(1)
-				go func(item ActiveDownload, releaseWorkSlot, releaseCompSlot bool) {
+				go func(item ActiveDownload, releaseWorkSlot bool) {
 					defer func() {
 						a.decProjectInFlight(item.ProjectID)
 						if releaseWorkSlot {
 							a.workGate.Release()
-						}
-						if releaseCompSlot && a.companionGate != nil {
-							a.companionGate.Release()
 						}
 						a.wg.Done()
 						// Immediately check for more queued files on completion.
@@ -2852,7 +2804,7 @@ func (a *Agent) scanProjectWithLimit(ctx context.Context, projectID string, maxS
 						}
 					}()
 					a.runDownload(ctx, item)
-				}(dl, holdsSlot, useCompanionLane)
+				}(dl, holdsSlot)
 			}
 
 			if len(claimed) < reserved {
@@ -2886,7 +2838,7 @@ func (a *Agent) availableDiskFor(dir string) uint64 {
 
 var (
 	discoverRPCTimeout = 6 * time.Second
-	claimRPCTimeout    = 8 * time.Second
+	claimRPCTimeout    = 10 * time.Second
 )
 
 func (a *Agent) discover(ctx context.Context, projectID string) (*protocol.DiscoverResp, error) {
@@ -3010,9 +2962,13 @@ func (a *Agent) runDownload(ctx context.Context, dl ActiveDownload) {
 	defer a.diskHealth.EndIO(diskRoot)
 
 	// Background lease renewer so even slow SHA256 hashing or brief reconnects never lose the lease.
+	var leaseExpNano atomic.Int64
+	if !dl.LeaseExpiresAt.IsZero() {
+		leaseExpNano.Store(dl.LeaseExpiresAt.UnixNano())
+	}
 	renewCtx, stopRenew := context.WithCancel(ctx)
 	defer stopRenew()
-	go a.leaseRenewLoop(renewCtx, &dl)
+	go a.leaseRenewLoop(renewCtx, &dl, &leaseExpNano)
 
 	if err := a.diskHealth.SafeMkdirAll(diskRoot, filepath.Dir(dl.PartPath), !a.isDiskRootDisabled(diskRoot)); err != nil {
 		a.logger.Error("create tmp dir failed (disk unavailable)", "root", diskRoot, "err", err)
@@ -3110,7 +3066,8 @@ func (a *Agent) runDownload(ctx context.Context, dl ActiveDownload) {
 			consecutiveNoProgress++
 			// If the dispatch server powered off or became unreachable, bound retries so worker slots
 			// are freed promptly for healthy dispatch nodes (un-ACKed file stays safe on dispatch disk).
-			if consecutiveNoProgress >= maxConsecutiveNoProgress || (!dl.LeaseExpiresAt.IsZero() && time.Now().After(dl.LeaseExpiresAt)) {
+			expNano := leaseExpNano.Load()
+			if consecutiveNoProgress >= maxConsecutiveNoProgress || (expNano > 0 && time.Now().UnixNano() > expNano) {
 				a.logger.Warn("dispatch node unreachable after retries, releasing worker slot to protect other downloads",
 					"file_id", dl.FileID, "a_node", dl.ANodeID, "attempts", consecutiveNoProgress, "err", streamErr)
 				a.markPeerUnreachable(dl.ProjectID, dl.ANodeID)
@@ -3220,7 +3177,9 @@ func (a *Agent) runDownload(ctx context.Context, dl ActiveDownload) {
 		DestDir:    filepath.Dir(targetPath),
 		CreatedAt:  time.Now().UTC(),
 	}
-	_ = a.store.CompleteActiveAndQueueAck(dl.FileID, ack)
+	if err := a.store.CompleteActiveAndQueueAck(dl.FileID, ack); err != nil {
+		a.logger.Error("persist completed ack failed", "file_id", dl.FileID, "err", err)
+	}
 	ackThresh := a.cfg.AckBatchSize
 	if a.workload != nil {
 		if tier, _ := a.workload.Classify(time.Now()); tier == WorkloadSmall && ackThresh < maxDynamicAckBatch {
@@ -3411,7 +3370,7 @@ func (a *Agent) streamOnce(ctx context.Context, dl ActiveDownload, offset int64)
 	}
 }
 
-func (a *Agent) leaseRenewLoop(ctx context.Context, dl *ActiveDownload) {
+func (a *Agent) leaseRenewLoop(ctx context.Context, dl *ActiveDownload, leaseExpNano *atomic.Int64) {
 	interval := time.Duration(dl.LeaseTTLSec/3) * time.Second
 	if interval < 2*time.Second {
 		interval = 2 * time.Second
@@ -3442,7 +3401,24 @@ func (a *Agent) leaseRenewLoop(ctx context.Context, dl *ActiveDownload) {
 			req.Header.Set(protocol.HeaderLeaseToken, dl.LeaseToken)
 			resp, err := a.doClaim(a.withTLSTrace(req, ctx, dl.ANodeID))
 			if err == nil {
+				status := resp.StatusCode
+				if status == http.StatusOK && leaseExpNano != nil {
+					var rResp protocol.RenewResp
+					if decErr := json.NewDecoder(io.LimitReader(resp.Body, 4096)).Decode(&rResp); decErr == nil && !rResp.LeaseExpiresAt.IsZero() {
+						next := rResp.LeaseExpiresAt.UnixNano()
+						for {
+							cur := leaseExpNano.Load()
+							if next <= cur || leaseExpNano.CompareAndSwap(cur, next) {
+								break
+							}
+						}
+					}
+				}
 				drainAndCloseBody(resp.Body)
+				if status == http.StatusNotFound || status == http.StatusConflict || status == http.StatusGone {
+					rCancel()
+					return
+				}
 			}
 			rCancel()
 		}
@@ -3483,13 +3459,15 @@ func (a *Agent) sendNack(ctx context.Context, dl ActiveDownload, reason string) 
 		Reason:  reason,
 	})
 	u := strings.TrimRight(dl.PublicAddr, "/") + "/api/v1/files/" + url.PathEscape(dl.FileID) + "/nack"
-	req, err := http.NewRequestWithContext(ctx, http.MethodPost, u, bytes.NewReader(body))
+	rCtx, cancel := context.WithTimeout(ctx, claimRPCTimeout)
+	defer cancel()
+	req, err := http.NewRequestWithContext(rCtx, http.MethodPost, u, bytes.NewReader(body))
 	if err != nil {
 		return err
 	}
 	req.Header.Set("Content-Type", "application/json")
 	req.Header.Set(protocol.HeaderLeaseToken, dl.LeaseToken)
-	resp, err := a.doAPI(a.withTLSTrace(req, ctx, dl.ANodeID))
+	resp, err := a.doClaim(a.withTLSTrace(req, ctx, dl.ANodeID))
 	if err != nil {
 		return err
 	}
@@ -3960,7 +3938,13 @@ func (a *Agent) sendHeartbeat(ctx context.Context) {
 	a.setPaused(hbResp.Paused || (hbResp.Directive != nil && hbResp.Directive.Paused))
 	a.applyDirective(hbResp.Directive, hbResp.AllowedProjects)
 	if hbResp.Upgrade != nil && a.updater != nil {
-		a.updater.HandleDirective(ctx, hbResp.Upgrade)
+		upgCtx := ctx
+		a.runMu.Lock()
+		if a.runCtx != nil {
+			upgCtx = a.runCtx
+		}
+		a.runMu.Unlock()
+		a.updater.HandleDirective(upgCtx, hbResp.Upgrade)
 	}
 }
 

@@ -425,7 +425,7 @@ func TestAdaptiveLeftOfKneeFailedTrimPivotsUpwardAndNeverDeadlocks(t *testing.T)
 	sg := NewDynamicGate(200)
 	ac := NewAdaptiveController(protocol.ConcurrencyAuto, 200, 200, 64, wg, sg)
 	ac.Configure(protocol.ConcurrencyAuto, 0, 0, 1000, 0)
-	ac.ApplyWarmStartOnce(60)
+	ac.ApplyNetPolicy(&protocol.NetPolicy{WarmStartConc: 60})
 
 	// Seed bestGoodput = 100 MiB/s and park in cruising at 60.
 	ac.RecordBytes(1000 << 20)
@@ -476,7 +476,7 @@ func TestAdaptiveLeftOfKneeFailedTrimPivotsUpwardAndNeverDeadlocks(t *testing.T)
 	sg2 := NewDynamicGate(200)
 	ac2 := NewAdaptiveController(protocol.ConcurrencyAuto, 200, 200, 64, wg2, sg2)
 	ac2.Configure(protocol.ConcurrencyAuto, 0, 0, 1000, 0)
-	ac2.ApplyWarmStartOnce(60)
+	ac2.ApplyNetPolicy(&protocol.NetPolicy{WarmStartConc: 60})
 	ac2.RecordBytes(1000 << 20)
 	ac2.Evaluate(10*time.Second, 60, 0)
 	ac2.RecordBytes(600 << 20)
@@ -526,7 +526,7 @@ func TestAdaptiveSoftBandNoChainTrimOnJitter(t *testing.T) {
 	sg := NewDynamicGate(128)
 	ac := NewAdaptiveController(protocol.ConcurrencyAuto, 128, 128, 64, wg, sg)
 	ac.Configure(protocol.ConcurrencyAuto, 0, 0, 1000, 0)
-	ac.ApplyWarmStartOnce(128)
+	ac.ApplyNetPolicy(&protocol.NetPolicy{WarmStartConc: 128})
 
 	// Cruise at 128 pulling 108 MiB/s (~906 Mbps, inside soft band [850..1150 Mbps]).
 	ac.RecordBytes(1080 << 20)
@@ -546,5 +546,61 @@ func TestAdaptiveSoftBandNoChainTrimOnJitter(t *testing.T) {
 	after := ac.Evaluate(10*time.Second, trimmed.EffectiveConcurrent, 0)
 	if after.State != "cruising" || after.EffectiveConcurrent != trimmed.EffectiveConcurrent {
 		t.Fatalf("inSoftBand +4%% jitter must NOT chain-cut further: trimmed=%d after=%+v", trimmed.EffectiveConcurrent, after)
+	}
+}
+
+func TestAdaptiveInSoftBandUpwardReprobeNotStarvedByDownwardTrim(t *testing.T) {
+	// Negative spec: inside inSoftBand (reprobeEpochs=18), post-trim trimCooldownEpochs MUST be
+	// strictly > 18 (24) so upward reprobe at epoch 18 fires instead of being permanently starved
+	// by downward trim winning every 18 epochs.
+	wg := NewDynamicGate(128)
+	sg := NewDynamicGate(128)
+	ac := NewAdaptiveController(protocol.ConcurrencyAuto, 128, 128, 64, wg, sg)
+	ac.ConfigureWithPolicy(protocol.ConcurrencyAuto, 0, false, 0, 1000, 0, &protocol.NetPolicy{
+		Profile:       protocol.NetProfileStandard,
+		WarmStartConc: 80,
+	})
+
+	// Seed cruising inside soft band (~108 MiB/s = 906 Mbps, within [850..1150 Mbps]).
+	ac.RecordBytes(1080 << 20)
+	ac.Evaluate(10*time.Second, 80, 0)
+	// Trigger plateau -> cruising at 80.
+	ac.RecordBytes(1080 << 20)
+	ac.Evaluate(10*time.Second, ac.Snapshot().EffectiveConcurrent, 0)
+	// Run 6 flat cruising epochs -> triggers downward trim (80 -> 72).
+	var snap AdaptiveSnapshot
+	for i := 0; i < 6; i++ {
+		c := ac.Snapshot().EffectiveConcurrent
+		ac.RecordBytes(1080 << 20)
+		snap = ac.Evaluate(10*time.Second, c, 0)
+	}
+	if snap.State != "probing" || snap.EffectiveConcurrent >= 80 {
+		t.Fatalf("expected downward trim below 80, got %+v", snap)
+	}
+	trimmedConc := snap.EffectiveConcurrent
+	// Accept downward trim (flat 108 MiB/s -> cruising at trimmedConc with trimCooldownEpochs=24).
+	ac.RecordBytes(1080 << 20)
+	snap = ac.Evaluate(10*time.Second, trimmedConc, 0)
+	if snap.State != "cruising" || snap.EffectiveConcurrent != trimmedConc {
+		t.Fatalf("expected accepted trim cruising at %d, got %+v", trimmedConc, snap)
+	}
+
+	// Run 18 flat cruising epochs inside inSoftBand: epoch 18 MUST probe UPWARD (> trimmedConc),
+	// NOT trim downward again!
+	probedUp := false
+	for i := 0; i < 18; i++ {
+		c := ac.Snapshot().EffectiveConcurrent
+		ac.RecordBytes(1080 << 20)
+		snap = ac.Evaluate(10*time.Second, c, 0)
+		if snap.EffectiveConcurrent < trimmedConc {
+			t.Fatalf("downward trim starved upward reprobe at cruising epoch %d: %+v", i+1, snap)
+		}
+		if snap.State == "probing" && snap.EffectiveConcurrent > trimmedConc {
+			probedUp = true
+			break
+		}
+	}
+	if !probedUp {
+		t.Fatalf("expected inSoftBand upward reprobe to fire by epoch 18, final=%+v", snap)
 	}
 }

@@ -25,7 +25,6 @@ const (
 	workloadSampleMaxAgeSec          = 120
 	maxDynamicClaimBatch             = 256 // matches agent-a handleClaimBatch ceiling
 	maxDynamicAckBatch               = 256 // safely within agent-a handleBatchAck 512 ceiling
-	maxCompanionFastLaneSlots        = 32
 )
 
 // ClassifyFileSizeTier maps a representative file size (bytes) to its orthogonal WorkloadTier.

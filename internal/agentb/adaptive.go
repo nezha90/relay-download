@@ -148,9 +148,10 @@ type AdaptiveController struct {
 	streamRatio         float64
 	minConc             int
 	maxCap              int
-	maxConcOverride     int
-	softMaxConc         int  // >0 advisory profile ceiling when maxConcOverride == 0 (auto-breaks out >115% target BW)
-	smallH2Boost        bool // true on WorkloadSmall + h2_pooled: expands logical workGate ceiling while physical H2 TCP pool stays fixed
+	manualMaxConc       bool   // true ONLY when operator explicitly set node max_concurrent_override
+	softMaxConc         int    // >0 advisory profile ceiling when !manualMaxConc
+	softMaxProfile      string // active NetPolicy.Profile owning softMaxConc (e.g. cgnat_fragile never auto-breaks out)
+	smallH2Boost        bool   // true on WorkloadSmall + h2_pooled: expands logical workGate ceiling while physical H2 TCP pool stays fixed
 	suggestedStreamCap  int
 	targetBandwidthMbps float64 // soft reference ceiling in Mbps (default 1000; 0 = disabled)
 	hardRateLimitMBps   float64 // effective hard rate limit in MiB/s (0 = unlimited)
@@ -307,7 +308,20 @@ func (c *AdaptiveController) RecordError() {
 
 // Configure updates runtime bounds, mode, soft reference bandwidth (Mbps; 0=disabled),
 // and effective hard rate limit (MiB/s; 0=unlimited) pushed from Center directives without restart.
+// Any positive maxConcOverride passed directly here is treated as an explicit manual override.
 func (c *AdaptiveController) Configure(mode string, maxConcOverride, suggestedStreamCap int, targetBandwidthMbps, hardRateLimitMBps float64) {
+	c.configureInternal(mode, maxConcOverride, maxConcOverride > 0, suggestedStreamCap, targetBandwidthMbps, hardRateLimitMBps, false, nil)
+}
+
+// ConfigureWithPolicy atomically updates runtime bounds, bandwidth limits, and Center's
+// network-profile NetPolicy in a single mutex acquisition so gates never transiently overshoot
+// between Configure and ApplyNetPolicy, and project-level MaxConcurrent caps (manualMaxConc=false)
+// never bypass CGNAT SoftMaxConc.
+func (c *AdaptiveController) ConfigureWithPolicy(mode string, maxConc int, manualMaxConc bool, suggestedStreamCap int, targetBandwidthMbps, hardRateLimitMBps float64, pol *protocol.NetPolicy) {
+	c.configureInternal(mode, maxConc, manualMaxConc && maxConc > 0, suggestedStreamCap, targetBandwidthMbps, hardRateLimitMBps, true, pol)
+}
+
+func (c *AdaptiveController) configureInternal(mode string, maxConc int, manualMaxConc bool, suggestedStreamCap int, targetBandwidthMbps, hardRateLimitMBps float64, applyPol bool, pol *protocol.NetPolicy) {
 	if c == nil {
 		return
 	}
@@ -318,13 +332,13 @@ func (c *AdaptiveController) Configure(mode string, maxConcOverride, suggestedSt
 		c.mode = mode
 	}
 	newCap := c.localMaxConc
-	if maxConcOverride > 0 {
-		newCap = maxConcOverride
+	if maxConc > 0 {
+		newCap = maxConc
 		if newCap > 1024 {
 			newCap = 1024
 		}
 	}
-	c.maxConcOverride = maxConcOverride
+	c.manualMaxConc = manualMaxConc
 	c.maxCap = newCap
 	c.minConc = computeMinConc(newCap)
 	c.suggestedStreamCap = suggestedStreamCap
@@ -337,6 +351,11 @@ func (c *AdaptiveController) Configure(mode string, maxConcOverride, suggestedSt
 	c.targetBandwidthMbps = targetBandwidthMbps
 	c.hardRateLimitMBps = hardRateLimitMBps
 
+	warm := 0
+	if applyPol {
+		warm = c.setNetPolicyFieldsLocked(pol)
+	}
+
 	effCap := c.effectiveCapLocked()
 	effMin := c.effectiveMinLocked(effCap)
 	if c.mode == protocol.ConcurrencyManual {
@@ -346,6 +365,13 @@ func (c *AdaptiveController) Configure(mode string, maxConcOverride, suggestedSt
 		c.probeDir = 0
 		c.reason = "手动固定并发"
 	} else {
+		if warm > 0 && !c.warmStartApplied && !c.evaluatedOnce {
+			clamped := clampInt(warm, effMin, effCap)
+			c.warmStartApplied = true
+			c.currentConc = clamped
+			c.sweetSpot = clamped
+			c.probePrevConc = clamped
+		}
 		if c.currentConc > effCap {
 			c.currentConc = effCap
 		}
@@ -377,14 +403,16 @@ func (c *AdaptiveController) Configure(mode string, maxConcOverride, suggestedSt
 }
 
 // effectiveCapLocked returns the active concurrency upper bound. Manual mode and explicit
-// max_concurrent_override always win. Otherwise an advisory SoftMaxConc from Center's network
-// profile bounds concurrency UNLESS live goodput breaks out >115% above target_bandwidth_mbps
-// (with no hard rate limit), so line upgrades (2.5G/10G) are never artificially capped.
+// operator max_concurrent_override always win. Otherwise an advisory SoftMaxConc from Center's
+// network profile bounds concurrency. For non-CGNAT profiles (e.g. constrained), live goodput
+// breaking out >115% above target_bandwidth_mbps unlocks maxCap so line upgrades (2.5G/10G)
+// are never artificially capped; cgnat_fragile NEVER breaks out of SoftMaxConc on H1 because
+// doing so exhausts the NAT PBA port table and induces TLS handshake storms.
 func (c *AdaptiveController) effectiveCapLocked() int {
-	if c.mode == protocol.ConcurrencyManual || c.maxConcOverride > 0 || c.softMaxConc <= 0 || c.softMaxConc >= c.maxCap {
+	if c.mode == protocol.ConcurrencyManual || c.manualMaxConc || c.softMaxConc <= 0 || c.softMaxConc >= c.maxCap {
 		return c.maxCap
 	}
-	if c.hardRateLimitMBps <= 0 {
+	if c.hardRateLimitMBps <= 0 && c.softMaxProfile != protocol.NetProfileCGNATFragile {
 		if softRef := c.effectiveSoftRefBpsLocked(); softRef > 0 && c.ewmaGoodput > softRef*1.15 {
 			return c.maxCap
 		}
@@ -447,6 +475,25 @@ func (c *AdaptiveController) effectiveMinLocked(effCap int) int {
 	return m
 }
 
+func (c *AdaptiveController) setNetPolicyFieldsLocked(pol *protocol.NetPolicy) int {
+	softCap := 0
+	warm := 0
+	profile := ""
+	if pol != nil {
+		if pol.SoftMaxConc > 0 {
+			softCap = pol.SoftMaxConc
+			if softCap > 1024 {
+				softCap = 1024
+			}
+		}
+		warm = pol.WarmStartConc
+		profile = pol.Profile
+	}
+	c.softMaxConc = softCap
+	c.softMaxProfile = profile
+	return warm
+}
+
 // ApplyNetPolicy applies Center's network-profile advisory ceiling (SoftMaxConc) and one-shot
 // boot warm-start concurrency without overriding explicit operator concurrency overrides.
 func (c *AdaptiveController) ApplyNetPolicy(pol *protocol.NetPolicy) {
@@ -456,18 +503,7 @@ func (c *AdaptiveController) ApplyNetPolicy(pol *protocol.NetPolicy) {
 	c.mu.Lock()
 	defer c.mu.Unlock()
 
-	softCap := 0
-	warm := 0
-	if pol != nil {
-		if pol.SoftMaxConc > 0 {
-			softCap = pol.SoftMaxConc
-			if softCap > 1024 {
-				softCap = 1024
-			}
-		}
-		warm = pol.WarmStartConc
-	}
-	c.softMaxConc = softCap
+	warm := c.setNetPolicyFieldsLocked(pol)
 	if c.mode != protocol.ConcurrencyAuto {
 		return
 	}
@@ -533,29 +569,6 @@ func (c *AdaptiveController) applyGatesLocked() {
 	if c.streamGate != nil {
 		c.streamGate.SetLimit(c.currentStreams)
 	}
-}
-
-// ApplyWarmStartOnce gently overrides the initial 60% warm-start concurrency using Center's
-// learned sweetSpot / network-profile policy ONLY once before the first Evaluate epoch runs,
-// preventing fresh boots/OTA restarts from flooding CGNAT or lossy WAN links.
-func (c *AdaptiveController) ApplyWarmStartOnce(warmStartConc int) {
-	if c == nil || warmStartConc <= 0 {
-		return
-	}
-	c.mu.Lock()
-	defer c.mu.Unlock()
-	if c.warmStartApplied || c.evaluatedOnce || c.mode != protocol.ConcurrencyAuto {
-		return
-	}
-	effCap := c.effectiveCapLocked()
-	effMin := c.effectiveMinLocked(effCap)
-	clamped := clampInt(warmStartConc, effMin, effCap)
-	c.warmStartApplied = true
-	c.currentConc = clamped
-	c.sweetSpot = clamped
-	c.probePrevConc = clamped
-	c.currentStreams = computeStreamLimit(c.currentConc, c.streamRatio, max(c.localMaxStreams, c.maxCap), c.suggestedStreamCap)
-	c.applyGatesLocked()
 }
 
 // TelemetryStats returns smoothed live goodput, current sweetSpot, best peak Mbps, and state
@@ -868,10 +881,16 @@ func (c *AdaptiveController) EvaluateWithStreams(dt time.Duration, inFlight, str
 
 	// Currently in "probing" state: branch cleanly by direction (downward trim vs upward climb).
 	if c.probeDir < 0 {
+		// Keep post-trim cooldown strictly greater than upward reprobeEpochs (18 vs 6 normally;
+		// 24 vs 18 inside inSoftBand) so upward reprobe is never starved by downward trim.
+		postTrimCooldown := 18
+		if inSoftBand {
+			postTrimCooldown = 24
+		}
 		// Evaluate downward trim against BOTH raw epoch goodput and EWMA so EWMA inertia
 		// (55% prior-epoch carry-over) can never mask a -5%..-6% real speed loss and ratchet
 		// concurrency down repeatedly. When already saturating >=85% of soft ceiling (inSoftBand),
-		// NEVER chain-cut immediately on +/-4% WAN jitter (accept one step + enforce 3-min cooldown).
+		// NEVER chain-cut immediately on +/-4% WAN jitter (accept one step + enforce cooldown).
 		if !inSoftBand && c.probeBaseGoodput > 0 && goodput >= c.probeBaseGoodput*1.06 && c.ewmaGoodput >= c.probeBaseGoodput*1.03 {
 			// Lower concurrency genuinely INCREASED throughput (+6% raw) -> congestion relief confirmed!
 			if c.ewmaGoodput > c.bestGoodput {
@@ -890,15 +909,13 @@ func (c *AdaptiveController) EvaluateWithStreams(dt time.Duration, inFlight, str
 				c.state = "cruising"
 				c.probeDir = 0
 				c.cruiseEpochs = 0
-				c.trimCooldownEpochs = 18
+				c.trimCooldownEpochs = postTrimCooldown
 				c.reason = "已达最小最优并发，稳态巡航"
 			}
 		} else if c.probeBaseGoodput <= 0 ||
 			(goodput >= c.probeBaseGoodput*0.97 && c.ewmaGoodput >= c.probeBaseGoodput*0.985 &&
 				(prevBestGoodput <= 0 || goodput >= prevBestGoodput*0.94)) {
-			// Raw throughput held within 97% (and within 90% of peak) with fewer sockets -> accept!
-			// Set trimCooldownEpochs=18 (> reprobeEpochs=6) so below-ceiling links probe upward
-			// before attempting another downward trim instead of ratcheting downward indefinitely.
+			// Raw throughput held within 97% (and within 94% of peak) with fewer sockets -> accept!
 			if c.ewmaGoodput > c.bestGoodput {
 				c.bestGoodput = c.ewmaGoodput
 			}
@@ -906,7 +923,7 @@ func (c *AdaptiveController) EvaluateWithStreams(dt time.Duration, inFlight, str
 			c.state = "cruising"
 			c.probeDir = 0
 			c.cruiseEpochs = 0
-			c.trimCooldownEpochs = 18
+			c.trimCooldownEpochs = postTrimCooldown
 			c.reason = "瘦身验证无降速，锁定更低并发巡航"
 		} else {
 			// Real throughput dropped >3% -> true knee or left-of-knee found, restore prior concurrency.
@@ -916,7 +933,7 @@ func (c *AdaptiveController) EvaluateWithStreams(dt time.Duration, inFlight, str
 			c.probePrevConc = restore
 			c.cruiseEpochs = 0
 			c.lowGoodputStreak = 0
-			c.trimCooldownEpochs = 18
+			c.trimCooldownEpochs = postTrimCooldown
 			if restore < effCap && !inSoftBand && c.bestGoodput > 0 && c.ewmaGoodput < c.bestGoodput*0.85 {
 				// Empirically proved cutting concurrency HURTS while still below 85% of historical
 				// peak (e.g. WAN per-flow speed dropped on high_rtt_lossy or h2_pooled starved

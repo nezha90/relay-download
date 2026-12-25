@@ -3,11 +3,11 @@ package agentb
 import (
 	"context"
 	"crypto/tls"
+	"encoding/json"
 	"errors"
 	"net/http"
 	"net/http/httptest"
 	"path/filepath"
-	"sync"
 	"sync/atomic"
 	"testing"
 	"time"
@@ -58,7 +58,7 @@ func TestNetTelemetryTrackerSlidingWindowAndMedians(t *testing.T) {
 	}
 }
 
-func TestAdaptiveApplyWarmStartOnceAppliesBeforeFirstEvaluateOnly(t *testing.T) {
+func TestAdaptiveWarmStartViaNetPolicyAppliesBeforeFirstEvaluateOnly(t *testing.T) {
 	wg := NewDynamicGate(128)
 	sg := NewDynamicGate(128)
 	ac := NewAdaptiveController(protocol.ConcurrencyAuto, 128, 128, 64, wg, sg)
@@ -68,28 +68,30 @@ func TestAdaptiveApplyWarmStartOnceAppliesBeforeFirstEvaluateOnly(t *testing.T) 
 
 	// 1. Even after Snapshot() and Configure() (which run on initial heartbeat before first Evaluate!),
 	//    learned/profile warm-start (e.g. 22 for cgnat_fragile) MUST override 76 cleanly!
-	ac.Configure(protocol.ConcurrencyAuto, 0, 0, 1000, 0)
-	ac.ApplyWarmStartOnce(22)
+	ac.ConfigureWithPolicy(protocol.ConcurrencyAuto, 0, false, 0, 1000, 0, &protocol.NetPolicy{
+		Profile:       protocol.NetProfileCGNATFragile,
+		WarmStartConc: 22,
+	})
 	if got := ac.Snapshot().EffectiveConcurrent; got != 22 || wg.Limit() != 22 {
-		t.Fatalf("expected ApplyWarmStartOnce(22) -> 22, got snap=%d gate=%d", got, wg.Limit())
+		t.Fatalf("expected WarmStartConc=22 -> 22, got snap=%d gate=%d", got, wg.Limit())
 	}
 
 	// 2. Subsequent calls must NOT reset concurrency after it was already applied.
-	ac.ApplyWarmStartOnce(40)
+	ac.ApplyNetPolicy(&protocol.NetPolicy{WarmStartConc: 40})
 	if got := ac.Snapshot().EffectiveConcurrent; got != 22 {
-		t.Fatalf("second ApplyWarmStartOnce must be a no-op, got %d", got)
+		t.Fatalf("second WarmStartConc must be a no-op, got %d", got)
 	}
 
-	// 3. After Evaluate has run, ApplyWarmStartOnce must NEVER disturb active tuning.
+	// 3. After Evaluate has run, ApplyNetPolicy WarmStartConc must NEVER disturb active tuning.
 	wg2 := NewDynamicGate(128)
 	sg2 := NewDynamicGate(128)
 	ac2 := NewAdaptiveController(protocol.ConcurrencyAuto, 128, 128, 64, wg2, sg2)
 	ac2.RecordBytes(400 << 20)
 	ac2.Evaluate(10*time.Second, 76, 0)
 	before := ac2.Snapshot().EffectiveConcurrent
-	ac2.ApplyWarmStartOnce(22)
+	ac2.ApplyNetPolicy(&protocol.NetPolicy{WarmStartConc: 22})
 	if got := ac2.Snapshot().EffectiveConcurrent; got != before {
-		t.Fatalf("ApplyWarmStartOnce after Evaluate must be a no-op: before=%d got=%d", before, got)
+		t.Fatalf("WarmStartConc after Evaluate must be a no-op: before=%d got=%d", before, got)
 	}
 }
 
@@ -97,87 +99,59 @@ func TestAdaptiveSoftMaxConcOverrideAndBreakout(t *testing.T) {
 	wg := NewDynamicGate(128)
 	sg := NewDynamicGate(128)
 	ac := NewAdaptiveController(protocol.ConcurrencyAuto, 128, 128, 64, wg, sg)
-	ac.Configure(protocol.ConcurrencyAuto, 0, 0, 1000, 0)
-
-	// 1. SoftMaxConc=28 + WarmStartConc=12 clamps cap to 28 and starts gently at 12.
-	ac.ApplyNetPolicy(&protocol.NetPolicy{
+	ac.ConfigureWithPolicy(protocol.ConcurrencyAuto, 60, false, 0, 1000, 0, &protocol.NetPolicy{
 		Profile:       protocol.NetProfileCGNATFragile,
 		WarmStartConc: 12,
 		SoftMaxConc:   28,
 	})
+
+	// 1. Project-level cap (maxConc=60, manualMaxConc=false) MUST STILL respect CGNAT SoftMaxConc=28!
 	snap := ac.Snapshot()
 	if snap.EffectiveConcurrent != 12 || snap.MaxConcurrentCap != 28 {
-		t.Fatalf("expected conc=12 cap=28 under SoftMaxConc, got %+v", snap)
+		t.Fatalf("project cap (manualMaxConc=false) must respect SoftMaxConc=28, got %+v", snap)
 	}
 
-	// Climb repeatedly at modest speed (40 MiB/s -> 320 Mbps < 1150 Mbps): must never exceed SoftMaxConc=28.
-	for i := 0; i < 12; i++ {
-		ac.RecordBytes(int64(400+i*25) << 20)
+	// Even when throughput exceeds 115% of a low target_bandwidth_mbps (e.g. 100 Mbps -> 12.5 MiB/s),
+	// cgnat_fragile MUST NEVER break out of SoftMaxConc=28 and flood the NAT PBA port table!
+	ac.ConfigureWithPolicy(protocol.ConcurrencyAuto, 60, false, 0, 100, 0, &protocol.NetPolicy{
+		Profile:       protocol.NetProfileCGNATFragile,
+		WarmStartConc: 12,
+		SoftMaxConc:   28,
+	})
+	for i := 0; i < 6; i++ {
+		ac.RecordBytes(600 << 20) // 60 MiB/s = 480 Mbps >> 115 Mbps
 		snap = ac.Evaluate(10*time.Second, snap.EffectiveConcurrent, 0)
 	}
 	if snap.EffectiveConcurrent > 28 || snap.MaxConcurrentCap != 28 {
-		t.Fatalf("below-breakout link must respect SoftMaxConc=28, got %+v", snap)
+		t.Fatalf("cgnat_fragile must NEVER break out of SoftMaxConc=28 on >115%% target BW, got %+v", snap)
 	}
 
-	// 2. Explicit manual max_concurrent_override (64) MUST always win over SoftMaxConc=28!
-	ac.Configure(protocol.ConcurrencyAuto, 64, 0, 1000, 0)
+	// 2. Explicit manual max_concurrent_override (manualMaxConc=true, 64) MUST always win over SoftMaxConc=28!
+	ac.ConfigureWithPolicy(protocol.ConcurrencyAuto, 64, true, 0, 1000, 0, &protocol.NetPolicy{
+		Profile:       protocol.NetProfileCGNATFragile,
+		WarmStartConc: 12,
+		SoftMaxConc:   28,
+	})
 	if got := ac.Snapshot().MaxConcurrentCap; got != 64 {
 		t.Fatalf("manual max_concurrent_override=64 must beat SoftMaxConc=28, got cap=%d", got)
 	}
 
-	// 3. Bandwidth-upgrade breakout (>115% of 1000 Mbps = >143.75 MiB/s with no hard rate limit)
-	//    MUST automatically unlock SoftMaxConc=28 so 2.5G/10G upgrades are never capped!
+	// 3. Non-CGNAT profile (e.g. constrained) bandwidth-upgrade breakout (>115% of 1000 Mbps)
+	//    MUST still unlock SoftMaxConc so 2.5G/10G upgrades are never artificially capped!
 	wg2 := NewDynamicGate(128)
 	sg2 := NewDynamicGate(128)
 	ac2 := NewAdaptiveController(protocol.ConcurrencyAuto, 128, 128, 64, wg2, sg2)
-	ac2.Configure(protocol.ConcurrencyAuto, 0, 0, 1000, 0)
-	ac2.ApplyNetPolicy(&protocol.NetPolicy{Profile: protocol.NetProfileCGNATFragile, WarmStartConc: 20, SoftMaxConc: 28})
-	// Feed 200 MiB/s (1600 Mbps > 1150 Mbps) -> EWMA crosses 115% breakout!
+	ac2.ConfigureWithPolicy(protocol.ConcurrencyAuto, 0, false, 0, 1000, 0, &protocol.NetPolicy{
+		Profile:       protocol.NetProfileConstrained,
+		WarmStartConc: 20,
+		SoftMaxConc:   28,
+	})
 	for i := 0; i < 4; i++ {
-		ac2.RecordBytes(2000 << 20)
+		ac2.RecordBytes(2000 << 20) // 200 MiB/s (1600 Mbps > 1150 Mbps)
 		snap = ac2.Evaluate(10*time.Second, snap.EffectiveConcurrent, 0)
 	}
 	if snap.MaxConcurrentCap != 128 {
-		t.Fatalf("expected >115%% target BW breakout to unlock SoftMaxConc -> 128, got %+v", snap)
-	}
-}
-
-func TestDialRateLimiterPacingAndCancelRefund(t *testing.T) {
-	// 20/s (50ms per token), burst 2 -> 6 dials need 4 extra tokens -> >= 150ms.
-	lim := newDialRateLimiter(20.0, 2)
-	start := time.Now()
-	var wg sync.WaitGroup
-	for i := 0; i < 6; i++ {
-		wg.Add(1)
-		go func() {
-			defer wg.Done()
-			if err := lim.Wait(context.Background()); err != nil {
-				t.Errorf("Wait failed: %v", err)
-			}
-		}()
-	}
-	wg.Wait()
-	if elapsed := time.Since(start); elapsed < 140*time.Millisecond {
-		t.Fatalf("expected 6 dials at 20/s burst 2 to take >=140ms, took %v", elapsed)
-	}
-
-	// Canceled context must abort promptly and refund its token so next healthy dial isn't penalized.
-	lim2 := newDialRateLimiter(5.0, 1) // 200ms per token
-	if err := lim2.Wait(context.Background()); err != nil {
-		t.Fatalf("first burst token failed: %v", err)
-	}
-	cCtx, cancel := context.WithTimeout(context.Background(), 20*time.Millisecond)
-	defer cancel()
-	if err := lim2.Wait(cCtx); !errors.Is(err, context.DeadlineExceeded) {
-		t.Fatalf("expected context deadline exceeded, got %v", err)
-	}
-	// Because canceled waiter refunded its token, next healthy dial only waits <=230ms (1 slot, not 2!).
-	t1 := time.Now()
-	if err := lim2.Wait(context.Background()); err != nil {
-		t.Fatalf("healthy dial after cancel failed: %v", err)
-	}
-	if d := time.Since(t1); d > 300*time.Millisecond {
-		t.Fatalf("canceled waiter leaked token (healthy dial took %v, expected <=250ms)", d)
+		t.Fatalf("expected non-CGNAT >115%% target BW breakout to unlock SoftMaxConc -> 128, got %+v", snap)
 	}
 }
 
@@ -403,7 +377,7 @@ func TestAdaptiveUpwardProbeSymmetryLargeFileErrorAndStreamUtil(t *testing.T) {
 	sg := NewDynamicGate(200)
 	ac := NewAdaptiveController(protocol.ConcurrencyAuto, 200, 200, 64, wg, sg)
 	ac.Configure(protocol.ConcurrencyAuto, 0, 0, 1000, 0)
-	ac.ApplyWarmStartOnce(32)
+	ac.ApplyNetPolicy(&protocol.NetPolicy{WarmStartConc: 32})
 
 	ac.RecordBytes(300 << 20) // 30 MiB/s baseline -> probes 32 -> 38
 	s1 := ac.Evaluate(10*time.Second, 32, 0)
@@ -537,5 +511,69 @@ func TestStreamOnceMidBodyStallEvictsH2SlotAndRecordsStall(t *testing.T) {
 	}
 	if slot1After != slot1Before {
 		t.Fatalf("healthy sibling H2 slot 1 must remain untouched")
+	}
+}
+
+func TestLeaseRenewLoopUpdatesExpiryAndStopsOn409(t *testing.T) {
+	var hits atomic.Int32
+	extendedExp := time.Now().Add(15 * time.Minute).UTC().Truncate(time.Second)
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		n := hits.Add(1)
+		if n == 1 {
+			w.Header().Set("Content-Type", "application/json")
+			_ = json.NewEncoder(w).Encode(protocol.RenewResp{
+				LeaseExpiresAt: extendedExp,
+			})
+			return
+		}
+		w.WriteHeader(http.StatusConflict)
+	}))
+	defer srv.Close()
+
+	ag := &Agent{
+		cfg:         &Config{NodeID: "b-renew"},
+		claimClient: srv.Client(),
+	}
+	var expNano atomic.Int64
+	initExp := time.Now().Add(30 * time.Second).UnixNano()
+	expNano.Store(initExp)
+
+	ctx, cancel := context.WithTimeout(context.Background(), 6*time.Second)
+	defer cancel()
+	done := make(chan struct{})
+	go func() {
+		defer close(done)
+		ag.leaseRenewLoop(ctx, &ActiveDownload{
+			FileID:      "f-1",
+			ANodeID:     "a-1",
+			PublicAddr:  srv.URL,
+			LeaseID:     "lease-1",
+			LeaseToken:  "tok",
+			LeaseTTLSec: 6, // interval = 2s
+		}, &expNano)
+	}()
+
+	select {
+	case <-done:
+	case <-ctx.Done():
+		t.Fatalf("expected leaseRenewLoop to terminate on HTTP 409, hits=%d", hits.Load())
+	}
+	if got := expNano.Load(); got != extendedExp.UnixNano() {
+		t.Fatalf("expected leaseExpNano to advance to %v, got %v", extendedExp, time.Unix(0, got))
+	}
+	if hits.Load() != 2 {
+		t.Fatalf("expected exactly 2 renew calls (200 then 409 stop), got %d", hits.Load())
+	}
+}
+
+func TestApplyNetPolicyClearsStaleProfileName(t *testing.T) {
+	ag := &Agent{cfg: &Config{NodeID: "b-clear"}}
+	ag.applyNetPolicy(&protocol.NetPolicy{Profile: protocol.NetProfileCGNATFragile})
+	if got := ag.activeNetProfile(); got != protocol.NetProfileCGNATFragile {
+		t.Fatalf("expected cgnat_fragile, got %q", got)
+	}
+	ag.applyNetPolicy(nil)
+	if got := ag.activeNetProfile(); got != "" {
+		t.Fatalf("expected nil NetPolicy to clear stale profile name, got %q", got)
 	}
 }
