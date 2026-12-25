@@ -310,7 +310,7 @@ func (s *Server) handleNodeDownloadRelease(w http.ResponseWriter, r *http.Reques
 func (s *Server) handleAdminBatchUpgrade(w http.ResponseWriter, r *http.Request) {
 	principal := principalFromRequest(r)
 	var req protocol.BatchUpgradeReq
-	if err := protocol.DecodeJSON(r.Body, &req); err != nil {
+	if err := s.decodeAdminJSON(r, &req); err != nil {
 		protocol.WriteError(w, http.StatusBadRequest, "invalid json")
 		return
 	}
@@ -424,7 +424,7 @@ func (s *Server) handleAdminCancelUpgrade(w http.ResponseWriter, r *http.Request
 
 func (s *Server) handleAdminDeployPrecheck(w http.ResponseWriter, r *http.Request) {
 	var req protocol.DeployPrecheckReq
-	if err := protocol.DecodeJSON(r.Body, &req); err != nil {
+	if err := s.decodeAdminJSON(r, &req); err != nil {
 		protocol.WriteError(w, http.StatusBadRequest, "invalid json")
 		return
 	}
@@ -451,7 +451,7 @@ func (s *Server) handleAdminDeployPrecheck(w http.ResponseWriter, r *http.Reques
 
 func (s *Server) handleAdminDeployAgentA(w http.ResponseWriter, r *http.Request) {
 	var req protocol.DeployAgentAReq
-	if err := protocol.DecodeJSON(r.Body, &req); err != nil {
+	if err := s.decodeAdminJSON(r, &req); err != nil {
 		protocol.WriteError(w, http.StatusBadRequest, "invalid json")
 		return
 	}
@@ -688,7 +688,8 @@ func (s *Server) handleAdminGetDeployTask(w http.ResponseWriter, r *http.Request
 		protocol.WriteError(w, http.StatusNotFound, "deploy task not found")
 		return
 	}
-	if principalFromRequest(r).ReadOnly {
+	p := principalFromRequest(r)
+	if p.ReadOnly || (p.SSOAuth && p.SSORole != "super_admin") {
 		t.LocalToken = ""
 	}
 	protocol.WriteJSON(w, http.StatusOK, t)
@@ -697,7 +698,7 @@ func (s *Server) handleAdminGetDeployTask(w http.ResponseWriter, r *http.Request
 func (s *Server) handleAdminAgentBInstallScript(w http.ResponseWriter, r *http.Request) {
 	principal := principalFromRequest(r)
 	var req protocol.AgentBScriptReq
-	if err := protocol.DecodeJSON(r.Body, &req); err != nil {
+	if err := s.decodeAdminJSON(r, &req); err != nil {
 		protocol.WriteError(w, http.StatusBadRequest, "invalid json")
 		return
 	}
@@ -789,7 +790,7 @@ func (s *Server) handleAdminAgentBInstallScript(w http.ResponseWriter, r *http.R
 
 func (s *Server) handleAdminAgentAInstallScript(w http.ResponseWriter, r *http.Request) {
 	var req protocol.AgentAScriptReq
-	if err := protocol.DecodeJSON(r.Body, &req); err != nil {
+	if err := s.decodeAdminJSON(r, &req); err != nil {
 		protocol.WriteError(w, http.StatusBadRequest, "invalid json")
 		return
 	}

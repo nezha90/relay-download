@@ -26,6 +26,7 @@ type consolePrincipal struct {
 	ReadOnly    bool
 	SSORole     string // viewer | admin | super_admin
 	SSOEmail    string
+	Channel     string // "sso" | "ops_unix" | "customer" | "token" | "trusted_ip"
 }
 
 func (p consolePrincipal) IsAdmin() bool {
@@ -113,6 +114,7 @@ func (s *Server) authenticateSSOProxy(r *http.Request) (consolePrincipal, bool) 
 		ReadOnly:    ssoRole == "viewer",
 		SSORole:     ssoRole,
 		SSOEmail:    email,
+		Channel:     "sso",
 	}, true
 }
 
@@ -134,6 +136,7 @@ func (s *Server) authenticateConsole(r *http.Request) (consolePrincipal, bool) {
 				Role:        protocol.AccountRoleAdmin,
 				AccountName: "管理员",
 				TrustedIP:   s.isTrustedAdminRequest(r),
+				Channel:     "token",
 			}, true
 		}
 		if acc, err := s.store.AuthenticateAccount(r.Context(), tok); err == nil && acc != nil {
@@ -143,6 +146,7 @@ func (s *Server) authenticateConsole(r *http.Request) (consolePrincipal, bool) {
 				AccountName: acc.Name,
 				Projects:    append([]string(nil), acc.Projects...),
 				TrustedIP:   false,
+				Channel:     "customer",
 			}, true
 		}
 		return consolePrincipal{}, false
@@ -154,6 +158,7 @@ func (s *Server) authenticateConsole(r *http.Request) (consolePrincipal, bool) {
 			Role:        protocol.AccountRoleAdmin,
 			AccountName: "管理员",
 			TrustedIP:   true,
+			Channel:     "trusted_ip",
 		}, true
 	}
 	return consolePrincipal{}, false
@@ -169,10 +174,11 @@ func isSafeHTTPMethod(method string) bool {
 	}
 }
 
-// requireConsole allows both super-admin (or SSO admin/viewer) and enabled customer accounts,
-// injecting consolePrincipal into context.
+// requireConsole allows both admin/super_admin (or SSO viewer on GET) and enabled customer accounts,
+// injecting consolePrincipal into context and auditing all mutations and sensitive reads.
 func (s *Server) requireConsole(next http.HandlerFunc) http.HandlerFunc {
 	return func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Cache-Control", "no-store")
 		p, ok := s.authenticateConsole(r)
 		if !ok {
 			if err := checkAdminCSRF(r); err != nil {
@@ -204,17 +210,42 @@ func (s *Server) requireConsole(next http.HandlerFunc) http.HandlerFunc {
 			}
 		}
 		ctx := context.WithValue(r.Context(), principalCtxKey{}, p)
-		next(w, r.WithContext(ctx))
+		actor := p.SSOEmail
+		if actor == "" {
+			actor = p.AccountID
+		}
+		if actor == "" {
+			actor = p.AccountName
+		}
+		channel := p.Channel
+		if channel == "" {
+			channel = "console"
+		}
+		s.serveAndAuditAdmin(w, r.WithContext(ctx), next, p, channel, actor, "", r.RemoteAddr)
 	}
 }
 
-// requireSuperAdmin strictly permits only admin principals (SSO admin/super_admin, or viewer on GET);
+// requireAdmin strictly permits only admin principals (SSO admin/super_admin, or viewer on GET);
 // customer accounts always receive 403 Forbidden, and SSO viewers are blocked on mutations by requireConsole.
-func (s *Server) requireSuperAdmin(next http.HandlerFunc) http.HandlerFunc {
+func (s *Server) requireAdmin(next http.HandlerFunc) http.HandlerFunc {
 	return s.requireConsole(func(w http.ResponseWriter, r *http.Request) {
 		p := principalFromRequest(r)
 		if !p.IsAdmin() {
 			protocol.WriteError(w, http.StatusForbidden, "admin privileges required")
+			return
+		}
+		next(w, r)
+	})
+}
+
+// requireStrictSuperAdmin guards high-blast-radius endpoints (account management, release uploads/deletes,
+// SSH deployment, and secret-bearing install script generation): under SSO authentication, only super_admin
+// may mutate (regular SSO admin receives 403).
+func (s *Server) requireStrictSuperAdmin(next http.HandlerFunc) http.HandlerFunc {
+	return s.requireAdmin(func(w http.ResponseWriter, r *http.Request) {
+		p := principalFromRequest(r)
+		if p.SSOAuth && !isSafeHTTPMethod(r.Method) && p.SSORole != "super_admin" {
+			protocol.WriteError(w, http.StatusForbidden, "需要超级管理员权限")
 			return
 		}
 		next(w, r)
@@ -245,7 +276,7 @@ func (s *Server) handleAdminListAccounts(w http.ResponseWriter, r *http.Request)
 
 func (s *Server) handleAdminCreateAccount(w http.ResponseWriter, r *http.Request) {
 	var req createAccountReq
-	if err := protocol.DecodeJSON(r.Body, &req); err != nil {
+	if err := s.decodeAdminJSON(r, &req); err != nil {
 		protocol.WriteError(w, http.StatusBadRequest, "invalid json")
 		return
 	}
@@ -273,9 +304,18 @@ func (s *Server) handleAdminCreateAccount(w http.ResponseWriter, r *http.Request
 		protocol.WriteError(w, http.StatusBadRequest, "custom token must be at least 16 characters")
 		return
 	}
-	if auth.EqualConstantTime(rawToken, s.cfg.AdminToken) {
-		protocol.WriteError(w, http.StatusBadRequest, "customer token cannot equal admin token")
-		return
+	for _, reserved := range []string{
+		s.cfg.AdminToken,
+		s.cfg.InternalToken,
+		s.cfg.OpsToken,
+		s.cfg.SSOProxySecret,
+		s.cfg.JWTSecret,
+		s.cfg.CenterSecret,
+	} {
+		if o := strings.TrimSpace(reserved); o != "" && auth.EqualConstantTime(rawToken, o) {
+			protocol.WriteError(w, http.StatusBadRequest, "customer token cannot reuse a server secret")
+			return
+		}
 	}
 
 	rec := protocol.AccountRecord{
@@ -313,7 +353,7 @@ func (s *Server) handleAdminUpdateAccount(w http.ResponseWriter, r *http.Request
 		return
 	}
 	var req updateAccountReq
-	if err := protocol.DecodeJSON(r.Body, &req); err != nil {
+	if err := s.decodeAdminJSON(r, &req); err != nil {
 		protocol.WriteError(w, http.StatusBadRequest, "invalid json")
 		return
 	}
@@ -377,7 +417,7 @@ func (s *Server) handleAdminAssignProjectAccounts(w http.ResponseWriter, r *http
 	var req struct {
 		AccountIDs []string `json:"account_ids"`
 	}
-	if err := protocol.DecodeJSON(r.Body, &req); err != nil {
+	if err := s.decodeAdminJSON(r, &req); err != nil {
 		protocol.WriteError(w, http.StatusBadRequest, "invalid json")
 		return
 	}

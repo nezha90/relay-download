@@ -10,6 +10,8 @@ import (
 	"time"
 
 	"gopkg.in/yaml.v3"
+
+	"relay-download/internal/auth"
 )
 
 type Config struct {
@@ -133,6 +135,20 @@ func (c *Config) Validate() error {
 		u, uerr := url.Parse(rawPub)
 		if rawPub == "" || uerr != nil || !strings.EqualFold(u.Scheme, "https") || u.Host == "" || u.User != nil {
 			return fmt.Errorf("public_url must be a valid https:// URL when sso_proxy_cidrs is configured")
+		}
+	}
+	if intTok := strings.TrimSpace(c.InternalToken); intTok != "" {
+		if c.SSOOnlyAdminConsole && auth.EqualConstantTime(intTok, strings.TrimSpace(c.AdminToken)) {
+			return errors.New("internal_token must not reuse admin_token when sso_only_admin_console is enabled")
+		}
+		for name, other := range map[string]string{
+			"sso_proxy_secret": c.SSOProxySecret,
+			"jwt_secret":       c.JWTSecret,
+			"center_secret":    c.CenterSecret,
+		} {
+			if o := strings.TrimSpace(other); o != "" && auth.EqualConstantTime(intTok, o) {
+				return fmt.Errorf("internal_token must not reuse %s", name)
+			}
 		}
 	}
 	if _, err := ValidateOpsSocketConfig(c.opsSocketConfig()); err != nil {

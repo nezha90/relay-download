@@ -69,7 +69,7 @@ func (s *Server) requireInternalAuth(next http.HandlerFunc) http.HandlerFunc {
 			return
 		}
 		expected := strings.TrimSpace(s.cfg.InternalToken)
-		if expected == "" {
+		if expected == "" && !s.cfg.SSOOnlyAdminConsole {
 			expected = strings.TrimSpace(s.cfg.AdminToken)
 		}
 		if expected == "" || !auth.EqualConstantTime(provided, expected) {

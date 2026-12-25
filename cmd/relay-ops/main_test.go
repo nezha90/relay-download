@@ -37,6 +37,32 @@ func TestLoadOpsConfigFromEnvFile(t *testing.T) {
 	if sock := loadOpsSocketPath("", envPath); sock != "/run/relay-center/ops.sock" {
 		t.Fatalf("loadOpsSocketPath = %q, want /run/relay-center/ops.sock", sock)
 	}
+
+	// Group/world-readable env file MUST be rejected.
+	if err := os.Chmod(envPath, 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := loadOpsToken("", envPath); err == nil {
+		t.Fatalf("expected error for insecure 0644 ops env file")
+	}
+}
+
+func TestDefaultActorNamePrefersSudoUser(t *testing.T) {
+	t.Setenv("RELAY_OPS_ACTOR", "")
+	t.Setenv("SUDO_USER", "alice")
+	t.Setenv("USER", "root")
+	if got := defaultActorName(); got != "sudo:alice" {
+		t.Fatalf("defaultActorName = %q, want sudo:alice", got)
+	}
+	t.Setenv("SUDO_USER", "")
+	t.Setenv("USER", "bob")
+	if got := defaultActorName(); got != "ssh:bob" {
+		t.Fatalf("defaultActorName = %q, want ssh:bob", got)
+	}
+	t.Setenv("RELAY_OPS_ACTOR", "bot:ci")
+	if got := defaultActorName(); got != "bot:ci" {
+		t.Fatalf("defaultActorName = %q, want bot:ci", got)
+	}
 }
 
 func TestValidateOpsAPIPath(t *testing.T) {
@@ -250,5 +276,14 @@ func TestRelayOpsCLI_EndToEndAndFootgunGuards(t *testing.T) {
 	}
 	if !strings.Contains(buf.String(), `"status": 204`) {
 		t.Fatalf("expected 204 status JSON, got: %s", buf.String())
+	}
+
+	// 7. audit subcommand lists persisted ops mutations.
+	buf.Reset()
+	if err := runCLI([]string{"audit", "--token-file", envPath, "--limit", "10"}, &buf); err != nil {
+		t.Fatalf("audit failed: %v", err)
+	}
+	if !strings.Contains(buf.String(), "cleanup cli integration test") {
+		t.Fatalf("expected audit output to include mutation reason, got: %s", buf.String())
 	}
 }

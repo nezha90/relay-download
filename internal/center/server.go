@@ -285,6 +285,8 @@ func (s *Server) Start(ctx context.Context) error {
 		Handler:           s.routes(),
 		TLSConfig:         serverTLS,
 		ReadHeaderTimeout: 30 * time.Second,
+		IdleTimeout:       60 * time.Second,
+		MaxHeaderBytes:    1 << 20,
 	}
 
 	go s.dedupCleanupLoop(ctx)
@@ -399,7 +401,7 @@ func (s *Server) routes() http.Handler {
 	mux.HandleFunc("GET /api/v1/console/auth-info", s.handleConsoleAuthInfo)
 
 	// Console & Admin Web UI API (shared SSOT route registration with local ops Unix socket)
-	s.registerAdminRoutes(mux, s.requireConsole, s.requireSuperAdmin)
+	s.registerAdminRoutes(mux, s.requireConsole, s.requireAdmin, s.requireStrictSuperAdmin)
 
 	// Embedded Web UI
 	webSub, err := fs.Sub(embeddedWeb, "web")
@@ -411,13 +413,13 @@ func (s *Server) routes() http.Handler {
 
 // registerAdminRoutes wires all /api/v1/admin/* endpoints once so both the HTTPS console
 // and the local-only Unix socket ops server expose identical handlers with zero drift.
-func (s *Server) registerAdminRoutes(mux *http.ServeMux, wrapConsole, wrapSuperAdmin func(http.HandlerFunc) http.HandlerFunc) {
-	// Overview, projects, nodes, disks, and stats
+func (s *Server) registerAdminRoutes(mux *http.ServeMux, wrapConsole, wrapAdmin, wrapStrictSuperAdmin func(http.HandlerFunc) http.HandlerFunc) {
+	// Overview, projects, nodes, disks, stats, and audit logs
 	mux.HandleFunc("GET /api/v1/admin/overview", wrapConsole(s.handleAdminOverview))
 	mux.HandleFunc("GET /api/v1/admin/projects", wrapConsole(s.handleAdminListProjects))
-	mux.HandleFunc("POST /api/v1/admin/projects", wrapSuperAdmin(s.handleAdminUpsertProject))
-	mux.HandleFunc("PUT /api/v1/admin/projects/{id}/accounts", wrapSuperAdmin(s.handleAdminAssignProjectAccounts))
-	mux.HandleFunc("DELETE /api/v1/admin/projects/{id}", wrapSuperAdmin(s.handleAdminDeleteProject))
+	mux.HandleFunc("POST /api/v1/admin/projects", wrapAdmin(s.handleAdminUpsertProject))
+	mux.HandleFunc("PUT /api/v1/admin/projects/{id}/accounts", wrapAdmin(s.handleAdminAssignProjectAccounts))
+	mux.HandleFunc("DELETE /api/v1/admin/projects/{id}", wrapStrictSuperAdmin(s.handleAdminDeleteProject))
 	mux.HandleFunc("GET /api/v1/admin/nodes", wrapConsole(s.handleAdminListNodes))
 	mux.HandleFunc("GET /api/v1/admin/nodes/{id}/disks", wrapConsole(s.handleAdminGetNodeDisks))
 	mux.HandleFunc("POST /api/v1/admin/nodes", wrapConsole(s.handleAdminCreateNode))
@@ -425,26 +427,27 @@ func (s *Server) registerAdminRoutes(mux *http.ServeMux, wrapConsole, wrapSuperA
 	mux.HandleFunc("DELETE /api/v1/admin/nodes/{id}", wrapConsole(s.handleAdminDeleteNode))
 	mux.HandleFunc("GET /api/v1/admin/stats/intervals", wrapConsole(s.handleAdminIntervalStats))
 	mux.HandleFunc("GET /api/v1/admin/stats/daily", wrapConsole(s.handleAdminDailyStats))
+	mux.HandleFunc("GET /api/v1/admin/audit-logs", wrapAdmin(s.handleAdminListAuditLogs))
 
 	// Releases, Batch Upgrades & One-Click Deployment API
 	mux.HandleFunc("GET /api/v1/admin/releases", wrapConsole(s.handleAdminListReleases))
-	mux.HandleFunc("POST /api/v1/admin/releases", wrapSuperAdmin(s.handleAdminUploadRelease))
-	mux.HandleFunc("DELETE /api/v1/admin/releases/{id}", wrapSuperAdmin(s.handleAdminDeleteRelease))
+	mux.HandleFunc("POST /api/v1/admin/releases", wrapStrictSuperAdmin(s.handleAdminUploadRelease))
+	mux.HandleFunc("DELETE /api/v1/admin/releases/{id}", wrapStrictSuperAdmin(s.handleAdminDeleteRelease))
 	mux.HandleFunc("POST /api/v1/admin/upgrades", wrapConsole(s.handleAdminBatchUpgrade))
 	mux.HandleFunc("DELETE /api/v1/admin/upgrades/{id}", wrapConsole(s.handleAdminCancelUpgrade))
-	mux.HandleFunc("POST /api/v1/admin/deploy/precheck", wrapSuperAdmin(s.handleAdminDeployPrecheck))
-	mux.HandleFunc("POST /api/v1/admin/deploy/agent-a", wrapSuperAdmin(s.handleAdminDeployAgentA))
-	mux.HandleFunc("GET /api/v1/admin/deploy/tasks", wrapSuperAdmin(s.handleAdminListDeployTasks))
-	mux.HandleFunc("GET /api/v1/admin/deploy/tasks/{id}", wrapSuperAdmin(s.handleAdminGetDeployTask))
-	mux.HandleFunc("POST /api/v1/admin/deploy/agent-a-script", wrapSuperAdmin(s.handleAdminAgentAInstallScript))
+	mux.HandleFunc("POST /api/v1/admin/deploy/precheck", wrapStrictSuperAdmin(s.handleAdminDeployPrecheck))
+	mux.HandleFunc("POST /api/v1/admin/deploy/agent-a", wrapStrictSuperAdmin(s.handleAdminDeployAgentA))
+	mux.HandleFunc("GET /api/v1/admin/deploy/tasks", wrapAdmin(s.handleAdminListDeployTasks))
+	mux.HandleFunc("GET /api/v1/admin/deploy/tasks/{id}", wrapAdmin(s.handleAdminGetDeployTask))
+	mux.HandleFunc("POST /api/v1/admin/deploy/agent-a-script", wrapStrictSuperAdmin(s.handleAdminAgentAInstallScript))
 	mux.HandleFunc("POST /api/v1/admin/deploy/agent-b-script", wrapConsole(s.handleAdminAgentBInstallScript))
 
-	// Customer Account Management API (Super-Admin only)
-	mux.HandleFunc("GET /api/v1/admin/accounts", wrapSuperAdmin(s.handleAdminListAccounts))
-	mux.HandleFunc("POST /api/v1/admin/accounts", wrapSuperAdmin(s.handleAdminCreateAccount))
-	mux.HandleFunc("PUT /api/v1/admin/accounts/{id}", wrapSuperAdmin(s.handleAdminUpdateAccount))
-	mux.HandleFunc("POST /api/v1/admin/accounts/{id}/rotate", wrapSuperAdmin(s.handleAdminRotateAccountToken))
-	mux.HandleFunc("DELETE /api/v1/admin/accounts/{id}", wrapSuperAdmin(s.handleAdminDeleteAccount))
+	// Customer Account Management API (reads for admin/viewer dashboard; mutations require super_admin under SSO)
+	mux.HandleFunc("GET /api/v1/admin/accounts", wrapAdmin(s.handleAdminListAccounts))
+	mux.HandleFunc("POST /api/v1/admin/accounts", wrapStrictSuperAdmin(s.handleAdminCreateAccount))
+	mux.HandleFunc("PUT /api/v1/admin/accounts/{id}", wrapStrictSuperAdmin(s.handleAdminUpdateAccount))
+	mux.HandleFunc("POST /api/v1/admin/accounts/{id}/rotate", wrapStrictSuperAdmin(s.handleAdminRotateAccountToken))
+	mux.HandleFunc("DELETE /api/v1/admin/accounts/{id}", wrapStrictSuperAdmin(s.handleAdminDeleteAccount))
 }
 
 type nodeHandler func(w http.ResponseWriter, r *http.Request, node *StoredNode)
@@ -1352,7 +1355,7 @@ func (s *Server) handleAdminListProjects(w http.ResponseWriter, r *http.Request)
 
 func (s *Server) handleAdminUpsertProject(w http.ResponseWriter, r *http.Request) {
 	var p protocol.Project
-	if err := protocol.DecodeJSON(r.Body, &p); err != nil {
+	if err := s.decodeAdminJSON(r, &p); err != nil {
 		protocol.WriteError(w, http.StatusBadRequest, "invalid json")
 		return
 	}
@@ -1887,7 +1890,7 @@ func cleanProjectIDList(raw []string) ([]string, error) {
 func (s *Server) handleAdminCreateNode(w http.ResponseWriter, r *http.Request) {
 	principal := principalFromRequest(r)
 	var req createNodeReq
-	if err := protocol.DecodeJSON(r.Body, &req); err != nil {
+	if err := s.decodeAdminJSON(r, &req); err != nil {
 		protocol.WriteError(w, http.StatusBadRequest, "invalid json")
 		return
 	}
@@ -2117,7 +2120,7 @@ func (s *Server) handleAdminUpdateNode(w http.ResponseWriter, r *http.Request) {
 	}
 
 	var req updateNodeReq
-	if err := protocol.DecodeJSON(r.Body, &req); err != nil {
+	if err := s.decodeAdminJSON(r, &req); err != nil {
 		protocol.WriteError(w, http.StatusBadRequest, "invalid json")
 		return
 	}
@@ -2410,6 +2413,21 @@ func (s *Server) handleAdminDailyStats(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	protocol.WriteJSON(w, http.StatusOK, stats)
+}
+
+func (s *Server) handleAdminListAuditLogs(w http.ResponseWriter, r *http.Request) {
+	limit := 100
+	if raw := strings.TrimSpace(r.URL.Query().Get("limit")); raw != "" {
+		if n, err := strconv.Atoi(raw); err == nil && n > 0 && n <= 500 {
+			limit = n
+		}
+	}
+	logs, err := s.store.ListAdminAuditLogs(r.Context(), limit)
+	if err != nil {
+		protocol.WriteError(w, http.StatusInternalServerError, err.Error())
+		return
+	}
+	protocol.WriteJSON(w, http.StatusOK, logs)
 }
 
 func nodeAllowsProject(allowed []string, projectID string) bool {

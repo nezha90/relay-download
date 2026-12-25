@@ -75,6 +75,8 @@ func runCLI(args []string, out io.Writer) error {
 		return runSimpleGET(ctx, "accounts", "/api/v1/admin/accounts", args[1:], out)
 	case "releases":
 		return runSimpleGET(ctx, "releases", "/api/v1/admin/releases", args[1:], out)
+	case "audit":
+		return runAudit(ctx, args[1:], out)
 	case "stats":
 		if len(args) < 2 {
 			printUsage(os.Stderr)
@@ -108,6 +110,7 @@ Commands:
   relay-ops projects
   relay-ops accounts
   relay-ops releases
+  relay-ops audit [--limit 50]
   relay-ops stats intervals [--hours 24] [--bucket-minutes 30] [--project-id <id>] [--a-node-id <id>] [--b-node-id <id>]
   relay-ops stats daily [--days 14] [--project-id <id>]
   relay-ops api [--method GET|POST|PUT|DELETE] --path </api/v1/admin/...> [--data '<json>' | --data-file <path>] [--reason <text>]`)
@@ -121,6 +124,9 @@ func rejectExtraArgs(fs *flag.FlagSet) error {
 }
 
 func makeClient(g globalFlags, requireReason bool) (*OpsClient, error) {
+	if strings.TrimSpace(g.Token) != "" {
+		fmt.Fprintln(os.Stderr, "WARN: passing --token on command line exposes secrets in process argv; prefer --token-file or RELAY_OPS_INTERNAL_TOKEN")
+	}
 	tok, err := loadOpsToken(g.Token, g.TokenFile)
 	if err != nil {
 		return nil, err
@@ -293,6 +299,33 @@ func runDisks(ctx context.Context, args []string, out io.Writer) error {
 		return err
 	}
 	endpoint := "/api/v1/admin/nodes/" + url.PathEscape(nodeID) + "/disks"
+	status, body, err := c.DoRaw(ctx, http.MethodGet, endpoint, nil)
+	if err != nil {
+		return err
+	}
+	return writePrettyJSON(out, status, body)
+}
+
+func runAudit(ctx context.Context, args []string, out io.Writer) error {
+	fs := flag.NewFlagSet("audit", flag.ContinueOnError)
+	var g globalFlags
+	var limit int
+	addGlobalFlags(fs, &g)
+	fs.IntVar(&limit, "limit", 50, "Maximum number of audit entries to return (1..500)")
+	if err := fs.Parse(args); err != nil {
+		return err
+	}
+	if err := rejectExtraArgs(fs); err != nil {
+		return err
+	}
+	c, err := makeClient(g, false)
+	if err != nil {
+		return err
+	}
+	endpoint := "/api/v1/admin/audit-logs"
+	if limit > 0 {
+		endpoint += "?limit=" + strconv.Itoa(limit)
+	}
 	status, body, err := c.DoRaw(ctx, http.MethodGet, endpoint, nil)
 	if err != nil {
 		return err

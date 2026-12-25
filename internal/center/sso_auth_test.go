@@ -112,6 +112,23 @@ func TestConfigValidation_SSOOnlyFailClosed(t *testing.T) {
 	if err := cfg4.Validate(); err == nil {
 		t.Fatalf("expected validation error on non-HTTPS sso_login_url")
 	}
+
+	// Reusing admin_token as internal_token under sso_only_admin_console MUST fail closed.
+	cfg5 := &Config{
+		TLSCert:             "c.crt",
+		TLSKey:              "c.key",
+		JWTSecret:           "j",
+		CenterSecret:        "s",
+		AdminToken:          "same-secret-token",
+		InternalToken:       "same-secret-token",
+		PublicURL:           "https://117.55.199.204:8440",
+		SSOProxyCIDRs:       []string{"117.55.199.205/32"},
+		SSOProxySecret:      "sec",
+		SSOOnlyAdminConsole: true,
+	}
+	if err := cfg5.Validate(); err == nil {
+		t.Fatalf("expected validation error when internal_token reuses admin_token under sso_only_admin_console")
+	}
 }
 
 func TestSSOProxyAuth_AdminViewerSpoofingCustomerAndInternalIsolation(t *testing.T) {
@@ -343,5 +360,66 @@ func TestSSOProxyAuth_AdminViewerSpoofingCustomerAndInternalIsolation(t *testing
 	h.ServeHTTP(recViewerTask, reqViewerTask)
 	if recViewerTask.Code != http.StatusOK || strings.Contains(recViewerTask.Body.String(), "top-secret-local-tok") {
 		t.Fatalf("viewer deploy task leaked LocalToken: %d %s", recViewerTask.Code, recViewerTask.Body.String())
+	}
+
+	// 13. Under sso_only_admin_console, legacy static admin_token MUST NOT authenticate /api/v1/internal/* when internal_token is unset.
+	reqIntLegacyTok := httptest.NewRequest(http.MethodGet, "/api/v1/internal/backlog", nil)
+	reqIntLegacyTok.RemoteAddr = "203.0.113.55:54335"
+	reqIntLegacyTok.Header.Set(protocol.HeaderInternalToken, "legacy-static-admin-token")
+	recIntLegacyTok := httptest.NewRecorder()
+	h.ServeHTTP(recIntLegacyTok, reqIntLegacyTok)
+	if recIntLegacyTok.Code != http.StatusUnauthorized {
+		t.Fatalf("legacy admin_token on /api/v1/internal/* under sso_only_admin_console expected 401, got %d", recIntLegacyTok.Code)
+	}
+
+	// 14. Regular SSO admin (non-super_admin) CANNOT mutate high-risk super_admin routes (accounts/releases/deploy/*) or read DeployTask.LocalToken.
+	reqAdminAcct := httptest.NewRequest(http.MethodPost, "/api/v1/admin/accounts", strings.NewReader(`{"id":"cust-sneaky","name":"Sneaky"}`))
+	reqAdminAcct.Host = "www.encaqad653.com"
+	reqAdminAcct.RemoteAddr = "117.55.199.205:54336"
+	reqAdminAcct.Header.Set("Content-Type", "application/json")
+	reqAdminAcct.Header.Set("Origin", "https://www.encaqad653.com")
+	reqAdminAcct.Header.Set(protocol.HeaderSSOProxySecret, "proxy-shared-secret-xyz")
+	reqAdminAcct.Header.Set(protocol.HeaderTitanAuthEmail, "regular-admin@example.com")
+	reqAdminAcct.Header.Set(protocol.HeaderTitanAuthRole, "admin")
+	recAdminAcct := httptest.NewRecorder()
+	h.ServeHTTP(recAdminAcct, reqAdminAcct)
+	if recAdminAcct.Code != http.StatusForbidden {
+		t.Fatalf("regular SSO admin POST /accounts expected 403, got %d body=%s", recAdminAcct.Code, recAdminAcct.Body.String())
+	}
+
+	reqAdminTask := httptest.NewRequest(http.MethodGet, "/api/v1/admin/deploy/tasks/task-secret", nil)
+	reqAdminTask.RemoteAddr = "117.55.199.205:54337"
+	reqAdminTask.Header.Set(protocol.HeaderSSOProxySecret, "proxy-shared-secret-xyz")
+	reqAdminTask.Header.Set(protocol.HeaderTitanAuthEmail, "regular-admin@example.com")
+	reqAdminTask.Header.Set(protocol.HeaderTitanAuthRole, "admin")
+	recAdminTask := httptest.NewRecorder()
+	h.ServeHTTP(recAdminTask, reqAdminTask)
+	if recAdminTask.Code != http.StatusOK || strings.Contains(recAdminTask.Body.String(), "top-secret-local-tok") {
+		t.Fatalf("regular SSO admin deploy task leaked LocalToken: %d %s", recAdminTask.Code, recAdminTask.Body.String())
+	}
+
+	// 15. SSO super_admin mutation persists an audit log entry in SQLite with channel="sso" and sets Cache-Control: no-store.
+	reqSuperAcct := httptest.NewRequest(http.MethodPost, "/api/v1/admin/accounts", strings.NewReader(`{"id":"cust-audited","name":"Audited"}`))
+	reqSuperAcct.Host = "www.encaqad653.com"
+	reqSuperAcct.RemoteAddr = "117.55.199.205:54338"
+	reqSuperAcct.Header.Set("Content-Type", "application/json")
+	reqSuperAcct.Header.Set("Origin", "https://www.encaqad653.com")
+	reqSuperAcct.Header.Set(protocol.HeaderSSOProxySecret, "proxy-shared-secret-xyz")
+	reqSuperAcct.Header.Set(protocol.HeaderTitanAuthEmail, "boss@example.com")
+	reqSuperAcct.Header.Set(protocol.HeaderTitanAuthRole, "super_admin")
+	recSuperAcct := httptest.NewRecorder()
+	h.ServeHTTP(recSuperAcct, reqSuperAcct)
+	if recSuperAcct.Code != http.StatusOK {
+		t.Fatalf("super_admin POST /accounts expected 200, got %d body=%s", recSuperAcct.Code, recSuperAcct.Body.String())
+	}
+	if recSuperAcct.Header().Get("Cache-Control") != "no-store" {
+		t.Fatalf("expected Cache-Control: no-store on admin API response, got %q", recSuperAcct.Header().Get("Cache-Control"))
+	}
+	auditLogs, err := srv.Store().ListAdminAuditLogs(context.Background(), 10)
+	if err != nil || len(auditLogs) == 0 {
+		t.Fatalf("expected persisted SSO audit log, got len=%d err=%v", len(auditLogs), err)
+	}
+	if auditLogs[0].Channel != "sso" || auditLogs[0].Actor != "boss@example.com" || auditLogs[0].Role != "super_admin" || auditLogs[0].Path != "/api/v1/admin/accounts" {
+		t.Fatalf("unexpected SSO audit log entry: %+v", auditLogs[0])
 	}
 }

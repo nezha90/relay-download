@@ -46,9 +46,15 @@ func TestValidateOpsSocketConfig_FailClosed(t *testing.T) {
 		"relative/ops.sock",
 		"/tmp/ops.sock",
 		"/private/tmp/ops.sock",
+		"/var/tmp/ops.sock",
+		"/dev/shm/ops.sock",
 		"/run/ops.sock",
 		"/var/run/ops.sock",
 		"/etc/ops.sock",
+		"/root/ops.sock",
+		"/home/ops.sock",
+		"/usr/ops.sock",
+		"/opt/ops.sock",
 		"/ops.sock",
 	} {
 		if _, err := ValidateOpsSocketConfig(OpsSocketConfig{
@@ -360,6 +366,18 @@ func TestOpsSocket_EndToEndAuthAuditAndIsolation(t *testing.T) {
 		t.Fatalf("unauthorized peer UID got %d, want 403", recUID.Code)
 	}
 
+	// 3b. Linux SO_PEERCRED extraction error MUST fail closed with 403 (never fall back to allow).
+	reqCredErr := httptest.NewRequest(http.MethodGet, "/ops/health", nil)
+	reqCredErr.Header.Set(protocol.HeaderOpsToken, opsToken)
+	reqCredErr = reqCredErr.WithContext(context.WithValue(reqCredErr.Context(), opsPeerContextKey, opsPeerInfo{
+		Label: "unix:cred_error", CredFailed: true,
+	}))
+	recCredErr := httptest.NewRecorder()
+	srv.opsRoutes().ServeHTTP(recCredErr, reqCredErr)
+	if recCredErr.Code != http.StatusForbidden {
+		t.Fatalf("failed SO_PEERCRED extraction got %d, want 403 fail-closed", recCredErr.Code)
+	}
+
 	// 4. Read endpoints succeed without X-Ops-Reason and expose live in-memory B-node disk metrics.
 	resp, body := doOps(http.MethodGet, "/ops/health", "", map[string]string{
 		protocol.HeaderOpsToken: opsToken,
@@ -434,7 +452,17 @@ func TestOpsSocket_EndToEndAuthAuditAndIsolation(t *testing.T) {
 		t.Fatalf("mutation with control char reason got %d, want 400", recCtrl.Code)
 	}
 
-	// 6. Valid mutation succeeds via SSOT handler and emits structured audit log.
+	// 5b. Strict JSON decoding on ops.sock rejects unknown field typos (e.g. {"pause":true}) with 400.
+	resp, _ = doOps(http.MethodPut, "/api/v1/admin/nodes/b-nas5sf", `{"pause":true}`, map[string]string{
+		protocol.HeaderOpsToken:  opsToken,
+		protocol.HeaderOpsActor:  "ssh:nezha",
+		protocol.HeaderOpsReason: "typo test",
+	})
+	if resp.StatusCode != http.StatusBadRequest {
+		t.Fatalf("ops unknown JSON field typo got %d, want 400", resp.StatusCode)
+	}
+
+	// 6. Valid mutation succeeds via SSOT handler, sets Cache-Control: no-store, and persists SQLite audit log.
 	resp, body = doOps(http.MethodPost, "/api/v1/admin/projects", projPayload, map[string]string{
 		protocol.HeaderOpsToken:  opsToken,
 		protocol.HeaderOpsActor:  "ssh:nezha",
@@ -443,13 +471,48 @@ func TestOpsSocket_EndToEndAuthAuditAndIsolation(t *testing.T) {
 	if resp.StatusCode != http.StatusOK {
 		t.Fatalf("valid POST project got %d: %s", resp.StatusCode, string(body))
 	}
+	if gotCC := resp.Header.Get("Cache-Control"); gotCC != "no-store" {
+		t.Fatalf("ops response Cache-Control = %q, want no-store", gotCC)
+	}
 	p, err := srv.store.GetProject(ctx, "ops-test-proj")
 	if err != nil || p.Name != "Ops Test" {
 		t.Fatalf("project not persisted via ops socket: p=%+v err=%v", p, err)
 	}
 	logs := logBuf.String()
-	if !strings.Contains(logs, "ops api mutation") || !strings.Contains(logs, "ssh:nezha") || !strings.Contains(logs, "ops verification test") {
+	if !strings.Contains(logs, "admin api audit") || !strings.Contains(logs, "ssh:nezha") || !strings.Contains(logs, "ops verification test") {
 		t.Fatalf("expected structured ops audit log, got: %s", logs)
+	}
+	auditRows, err := srv.store.ListAdminAuditLogs(ctx, 20)
+	if err != nil || len(auditRows) == 0 {
+		t.Fatalf("expected persisted SQLite audit rows, got len=%d err=%v", len(auditRows), err)
+	}
+	if auditRows[0].Channel != "ops_unix" || auditRows[0].Actor != "ssh:nezha" || auditRows[0].Reason != "ops verification test" || auditRows[0].Status != http.StatusOK {
+		t.Fatalf("unexpected persisted ops audit row: %+v", auditRows[0])
+	}
+
+	// 6b. Sensitive GET /api/v1/admin/deploy/tasks/{id} on ops.sock is also audited.
+	srv.deployMu.Lock()
+	srv.deployTasks["ops-task-1"] = &protocol.DeployTask{ID: "ops-task-1", LocalToken: "secret-tok-1"}
+	srv.deployOrder = append(srv.deployOrder, "ops-task-1")
+	srv.deployMu.Unlock()
+	resp, _ = doOps(http.MethodGet, "/api/v1/admin/deploy/tasks/ops-task-1", "", map[string]string{
+		protocol.HeaderOpsToken: opsToken,
+		protocol.HeaderOpsActor: "ssh:nezha",
+	})
+	if resp.StatusCode != http.StatusOK {
+		t.Fatalf("GET deploy task on ops.sock got %d, want 200", resp.StatusCode)
+	}
+	auditRows, _ = srv.store.ListAdminAuditLogs(ctx, 5)
+	if len(auditRows) == 0 || auditRows[0].Path != "/api/v1/admin/deploy/tasks/ops-task-1" || auditRows[0].Method != http.MethodGet {
+		t.Fatalf("expected GET deploy task to be audited, got top=%+v", auditRows)
+	}
+
+	// 6c. GET /api/v1/admin/audit-logs exposes persisted audit history via ops.sock.
+	resp, body = doOps(http.MethodGet, "/api/v1/admin/audit-logs?limit=10", "", map[string]string{
+		protocol.HeaderOpsToken: opsToken,
+	})
+	if resp.StatusCode != http.StatusOK || !strings.Contains(string(body), "ops verification test") {
+		t.Fatalf("GET /api/v1/admin/audit-logs got %d body=%s", resp.StatusCode, string(body))
 	}
 
 	// 7. DELETE returning 204 works cleanly and audits status=204.

@@ -29,9 +29,10 @@ type opsPeerCtxKey int
 const opsPeerContextKey = opsPeerCtxKey(0)
 
 type opsPeerInfo struct {
-	Label  string
-	UID    uint32
-	HasUID bool
+	Label      string
+	UID        uint32
+	HasUID     bool
+	CredFailed bool
 }
 
 func getOpsPeerInfo(ctx context.Context) opsPeerInfo {
@@ -43,7 +44,8 @@ func getOpsPeerInfo(ctx context.Context) opsPeerInfo {
 
 func isForbiddenSharedOpsSocketParentDir(parentDir string) bool {
 	switch filepath.Clean(parentDir) {
-	case "/", "/tmp", "/private/tmp", "/run", "/var/run", "/private/var/run", "/var", "/etc", ".":
+	case "/", "/tmp", "/private/tmp", "/var/tmp", "/private/var/tmp", "/dev/shm",
+		"/run", "/var/run", "/private/var/run", "/var", "/etc", "/root", "/home", "/usr", "/opt", ".":
 		return true
 	default:
 		return false
@@ -279,8 +281,71 @@ func (s *Server) opsRoutes() http.Handler {
 	mux := http.NewServeMux()
 	mux.HandleFunc("GET /ops/health", s.handleOpsHealth)
 	passthrough := func(next http.HandlerFunc) http.HandlerFunc { return next }
-	s.registerAdminRoutes(mux, passthrough, passthrough)
+	s.registerAdminRoutes(mux, passthrough, passthrough, passthrough)
 	return s.opsAuthMiddleware(mux)
+}
+
+func (s *Server) decodeAdminJSON(r *http.Request, dst any) error {
+	if principalFromRequest(r).Channel == "ops_unix" {
+		return protocol.DecodeJSONStrict(r.Body, dst)
+	}
+	return protocol.DecodeJSON(r.Body, dst)
+}
+
+func shouldAuditAdminRequest(r *http.Request, p consolePrincipal) bool {
+	if !isSafeHTTPMethod(r.Method) {
+		return true
+	}
+	// Audit sensitive GETs that can return one-time secrets (DeployTask.LocalToken).
+	if r.Method == http.MethodGet &&
+		strings.HasPrefix(r.URL.Path, "/api/v1/admin/deploy/tasks/") &&
+		!p.ReadOnly && (!p.SSOAuth || p.SSORole == "super_admin") {
+		return true
+	}
+	return false
+}
+
+func (s *Server) serveAndAuditAdmin(w http.ResponseWriter, r *http.Request, next http.Handler, p consolePrincipal, channel, actor, reason, peer string) {
+	if !shouldAuditAdminRequest(r, p) {
+		next.ServeHTTP(w, r)
+		return
+	}
+	start := time.Now()
+	rec := &opsStatusRecorder{ResponseWriter: w, status: http.StatusOK}
+	next.ServeHTTP(rec, r)
+	durMs := time.Since(start).Milliseconds()
+
+	role := p.Role
+	if p.SSORole != "" {
+		role = p.SSORole
+	}
+	s.logger.Info("admin api audit",
+		"channel", channel,
+		"method", r.Method,
+		"path", r.URL.Path,
+		"actor", actor,
+		"role", role,
+		"reason", reason,
+		"peer", peer,
+		"status", rec.status,
+		"duration_ms", durMs,
+	)
+	auditCtx, auditCancel := context.WithTimeout(context.Background(), 3*time.Second)
+	defer auditCancel()
+	if err := s.store.RecordAdminAuditLog(auditCtx, protocol.AdminAuditLogRecord{
+		CreatedAt:  time.Now().UTC(),
+		Channel:    channel,
+		Actor:      actor,
+		Role:       role,
+		Reason:     reason,
+		Peer:       peer,
+		Method:     r.Method,
+		Path:       r.URL.Path,
+		Status:     rec.status,
+		DurationMs: durMs,
+	}); err != nil {
+		s.logger.Warn("persist admin audit log failed", "channel", channel, "path", r.URL.Path, "actor", actor, "err", err)
+	}
 }
 
 func (s *Server) opsAuthMiddleware(next http.Handler) http.Handler {
@@ -288,9 +353,10 @@ func (s *Server) opsAuthMiddleware(next http.Handler) http.Handler {
 	euid := uint32(os.Geteuid())
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		w.Header().Set("X-Content-Type-Options", "nosniff")
+		w.Header().Set("Cache-Control", "no-store")
 
 		peer := getOpsPeerInfo(r.Context())
-		if peer.HasUID && peer.UID != 0 && peer.UID != euid {
+		if peer.CredFailed || (peer.HasUID && peer.UID != 0 && peer.UID != euid) {
 			protocol.WriteError(w, http.StatusForbidden, "peer uid not authorized for ops Unix socket")
 			return
 		}
@@ -342,26 +408,10 @@ func (s *Server) opsAuthMiddleware(next http.Handler) http.Handler {
 			SSOAuth:     false,
 			ReadOnly:    false,
 			SSORole:     "super_admin",
+			Channel:     "ops_unix",
 		}
 		ctx := context.WithValue(r.Context(), principalCtxKey{}, principal)
-
-		if safeMethod {
-			next.ServeHTTP(w, r.WithContext(ctx))
-			return
-		}
-
-		start := time.Now()
-		rec := &opsStatusRecorder{ResponseWriter: w, status: http.StatusOK}
-		next.ServeHTTP(rec, r.WithContext(ctx))
-		s.logger.Info("ops api mutation",
-			"method", r.Method,
-			"path", r.URL.Path,
-			"actor", actor,
-			"reason", rawReason,
-			"peer", peer.Label,
-			"status", rec.status,
-			"duration_ms", time.Since(start).Milliseconds(),
-		)
+		s.serveAndAuditAdmin(w, r.WithContext(ctx), next, principal, "ops_unix", actor, rawReason, peer.Label)
 	})
 }
 

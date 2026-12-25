@@ -190,6 +190,21 @@ CREATE TABLE IF NOT EXISTS accounts (
 	created_at TIMESTAMP NOT NULL,
 	last_used_at TIMESTAMP
 );
+
+CREATE TABLE IF NOT EXISTS admin_audit_logs (
+	id INTEGER PRIMARY KEY AUTOINCREMENT,
+	created_at TIMESTAMP NOT NULL,
+	channel TEXT NOT NULL,
+	actor TEXT NOT NULL,
+	role TEXT NOT NULL DEFAULT '',
+	reason TEXT NOT NULL DEFAULT '',
+	peer TEXT NOT NULL DEFAULT '',
+	method TEXT NOT NULL,
+	path TEXT NOT NULL,
+	status INTEGER NOT NULL,
+	duration_ms INTEGER NOT NULL DEFAULT 0
+);
+CREATE INDEX IF NOT EXISTS idx_admin_audit_logs_created ON admin_audit_logs(created_at DESC, id DESC);
 `
 	if _, err := db.Exec(schema); err != nil {
 		return err
@@ -1851,4 +1866,48 @@ FROM accounts WHERE token_hash = ?
 		a.LastUsedAt = &now
 	}
 	return a, nil
+}
+
+func (s *Store) RecordAdminAuditLog(ctx context.Context, rec protocol.AdminAuditLogRecord) error {
+	if s == nil || s.db == nil {
+		return nil
+	}
+	ts := rec.CreatedAt
+	if ts.IsZero() {
+		ts = time.Now().UTC()
+	}
+	_, err := s.db.ExecContext(ctx, `
+INSERT INTO admin_audit_logs (created_at, channel, actor, role, reason, peer, method, path, status, duration_ms)
+VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+`, ts.UTC(), rec.Channel, rec.Actor, rec.Role, rec.Reason, rec.Peer, rec.Method, rec.Path, rec.Status, rec.DurationMs)
+	return err
+}
+
+func (s *Store) ListAdminAuditLogs(ctx context.Context, limit int) ([]protocol.AdminAuditLogRecord, error) {
+	if limit <= 0 {
+		limit = 100
+	}
+	if limit > 500 {
+		limit = 500
+	}
+	rows, err := s.db.QueryContext(ctx, `
+SELECT id, created_at, channel, actor, role, reason, peer, method, path, status, duration_ms
+FROM admin_audit_logs
+ORDER BY id DESC
+LIMIT ?
+`, limit)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	out := make([]protocol.AdminAuditLogRecord, 0, limit)
+	for rows.Next() {
+		var r protocol.AdminAuditLogRecord
+		if err := rows.Scan(&r.ID, &r.CreatedAt, &r.Channel, &r.Actor, &r.Role, &r.Reason, &r.Peer, &r.Method, &r.Path, &r.Status, &r.DurationMs); err != nil {
+			return nil, err
+		}
+		r.CreatedAt = r.CreatedAt.UTC()
+		out = append(out, r)
+	}
+	return out, rows.Err()
 }

@@ -51,6 +51,9 @@ func NewOpsClient(socketPath, token, actor, reason string, timeout time.Duration
 		HTTPClient: &http.Client{
 			Transport: tr,
 			Timeout:   timeout,
+			CheckRedirect: func(*http.Request, []*http.Request) error {
+				return http.ErrUseLastResponse
+			},
 		},
 	}
 }
@@ -144,6 +147,15 @@ func parseKeyFromEnvFile(filePath, key string) (string, error) {
 	}
 	defer f.Close()
 
+	if fi, statErr := f.Stat(); statErr == nil {
+		if !fi.Mode().IsRegular() {
+			return "", fmt.Errorf("ops env file %q must be a regular file", filePath)
+		}
+		if perm := fi.Mode().Perm(); perm&0o077 != 0 {
+			return "", fmt.Errorf("ops env file %q has insecure permissions %04o (must not be group/world accessible; chmod 600)", filePath, perm)
+		}
+	}
+
 	sc := bufio.NewScanner(f)
 	for sc.Scan() {
 		line := strings.TrimSpace(sc.Text())
@@ -173,10 +185,13 @@ func defaultActorName() string {
 	if a := strings.TrimSpace(os.Getenv("RELAY_OPS_ACTOR")); a != "" {
 		return a
 	}
+	if su := strings.TrimSpace(os.Getenv("SUDO_USER")); su != "" && su != "root" {
+		return "sudo:" + su
+	}
 	if u := strings.TrimSpace(os.Getenv("USER")); u != "" {
 		return "ssh:" + u
 	}
-	return "ssh:root"
+	return fmt.Sprintf("uid:%d", os.Geteuid())
 }
 
 func validateOpsAPIPath(raw string) (string, error) {

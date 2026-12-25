@@ -874,3 +874,17 @@ type InternalBacklogResp struct {
 	Projects    []InternalProjectBacklog `json:"projects"`
 	ANodes      []InternalANodeBacklog   `json:"a_nodes"`
 }
+
+type AdminAuditLogRecord struct {
+	ID         int64     `json:"id"`
+	CreatedAt  time.Time `json:"created_at"`
+	Channel    string    `json:"channel"` // "sso" | "ops_unix" | "customer" | "token" | "trusted_ip"
+	Actor      string    `json:"actor"`
+	Role       string    `json:"role,omitempty"`
+	Reason     string    `json:"reason,omitempty"`
+	Peer       string    `json:"peer,omitempty"`
+	Method     string    `json:"method"`
+	Path       string    `json:"path"`
+	Status     int       `json:"status"`
+	DurationMs int64     `json:"duration_ms"`
+}
