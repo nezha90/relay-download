@@ -92,7 +92,7 @@ func TestAdaptiveControllerProbeCruiseBackoffAndManual(t *testing.T) {
 	}
 
 	// 4. Switching to manual mode via Center directive locks exact override cap.
-	ac.Configure(protocol.ConcurrencyManual, 88, 120)
+	ac.Configure(protocol.ConcurrencyManual, 88, 120, 1000, 0)
 	s5 := ac.Snapshot()
 	if s5.Mode != protocol.ConcurrencyManual || s5.EffectiveConcurrent != 88 || s5.EffectiveStreams != 120 {
 		t.Fatalf("unexpected manual override snapshot: %+v", s5)
@@ -170,5 +170,181 @@ func TestAdaptiveHighErrsResistsTransientLossWhileBackingOffOnErrorStorm(t *test
 	s2 := ac.Evaluate(10*time.Second, s1.EffectiveConcurrent, 0)
 	if s2.State != "backoff" || s2.EffectiveConcurrent >= s1.EffectiveConcurrent {
 		t.Fatalf("severe error storm must trigger AIMD backoff: %+v (prev=%d)", s2, s1.EffectiveConcurrent)
+	}
+}
+
+func TestAdaptiveBelowCapCongestionDoesNotEscalateAndEscapesCollapse(t *testing.T) {
+	wg := NewDynamicGate(128)
+	sg := NewDynamicGate(128)
+	ac := NewAdaptiveController(protocol.ConcurrencyAuto, 128, 128, 64, wg, sg)
+
+	// Warm-start at 76, establish 60 MiB/s baseline, hit plateau to park in cruising at 76 (< 128).
+	ac.RecordBytes(600 << 20)
+	ac.RecordCompleted()
+	s1 := ac.Evaluate(10*time.Second, 74, 0) // 76 -> 90
+	ac.RecordBytes(580 << 20)
+	ac.RecordCompleted()
+	s2 := ac.Evaluate(10*time.Second, s1.EffectiveConcurrent, 0) // plateau -> park at 76
+	if s2.State != "cruising" || s2.EffectiveConcurrent != 76 {
+		t.Fatalf("expected cruising at 76/128, got %+v", s2)
+	}
+
+	// 1. Moderate sustained dip (~45 MiB/s < 85% of 60 MiB/s) MUST NEVER escalate concurrency above 76!
+	for i := 0; i < 4; i++ {
+		ac.RecordBytes(440 << 20)
+		ac.RecordCompleted()
+		cur := ac.Evaluate(10*time.Second, ac.Snapshot().EffectiveConcurrent, 0)
+		if cur.EffectiveConcurrent > 76 {
+			t.Fatalf("BUG REGRESSION: throughput dip escalated concurrency %d > 76 (epoch %d, %+v)", cur.EffectiveConcurrent, i, cur)
+		}
+	}
+
+	// 2. Severe congestion collapse (< 55% of bestGoodput) BELOW maxCap (e.g. 64 < 128) MUST proactively step down.
+	wg2 := NewDynamicGate(128)
+	sg2 := NewDynamicGate(128)
+	ac2 := NewAdaptiveController(protocol.ConcurrencyAuto, 128, 128, 64, wg2, sg2)
+	ac2.RecordBytes(600 << 20)
+	ac2.Evaluate(10*time.Second, 76, 0)
+	ac2.RecordBytes(590 << 20)
+	parked := ac2.Evaluate(10*time.Second, ac2.Snapshot().EffectiveConcurrent, 0)
+	if parked.State != "cruising" || parked.EffectiveConcurrent != 76 {
+		t.Fatalf("expected cruising at 76, got %+v", parked)
+	}
+	for i := 0; i < 4; i++ {
+		ac2.RecordBytes(100 << 20) // ~10 MiB/s collapse
+		ac2.Evaluate(10*time.Second, 74, 0)
+	}
+	if after := ac2.Snapshot(); after.EffectiveConcurrent >= 60 {
+		t.Fatalf("expected below-cap congestion collapse to step down well below 76, got %+v", after)
+	}
+}
+
+func TestAdaptiveUnderUtilizedCongestionStepsDownWhileLightQueueDoesNot(t *testing.T) {
+	// 1. Under-utilized congestion stall (inFlight=30 of 76, util=0.39 < 0.65) with severe collapse MUST step down.
+	wg := NewDynamicGate(128)
+	sg := NewDynamicGate(128)
+	ac := NewAdaptiveController(protocol.ConcurrencyAuto, 128, 128, 64, wg, sg)
+	ac.RecordBytes(600 << 20)
+	ac.Evaluate(10*time.Second, 76, 0)
+	ac.RecordBytes(590 << 20)
+	ac.Evaluate(10*time.Second, ac.Snapshot().EffectiveConcurrent, 0) // parked at 76
+
+	for i := 0; i < 4; i++ {
+		ac.RecordBytes(80 << 20) // severe collapse
+		ac.Evaluate(10*time.Second, 30, 0)
+	}
+	if after := ac.Snapshot(); after.EffectiveConcurrent >= 60 {
+		t.Fatalf("expected congested partial-utilization stall to step down from 76, got %+v", after)
+	}
+
+	// 2. Truly light/draining queue (inFlight=2 < minConc) must NOT collapse concurrency.
+	wg2 := NewDynamicGate(128)
+	sg2 := NewDynamicGate(128)
+	ac2 := NewAdaptiveController(protocol.ConcurrencyAuto, 128, 128, 64, wg2, sg2)
+	ac2.RecordBytes(600 << 20)
+	ac2.Evaluate(10*time.Second, 76, 0)
+	ac2.RecordBytes(590 << 20)
+	ac2.Evaluate(10*time.Second, ac2.Snapshot().EffectiveConcurrent, 0) // parked at 76
+
+	for i := 0; i < 6; i++ {
+		ac2.RecordBytes(5 << 20)
+		ac2.Evaluate(10*time.Second, 2, 0)
+	}
+	if after := ac2.Snapshot(); after.EffectiveConcurrent != 76 {
+		t.Fatalf("light queue (inFlight=2) must not collapse concurrency, got %+v", after)
+	}
+}
+
+func TestAdaptiveDownwardTrimRescuesCongestedWarmStartAndRestoresOnDrop(t *testing.T) {
+	// 1. Link warm-starts congested at 76 (35 MiB/s), where lowering concurrency actually boosts speed to 60 MiB/s.
+	wg := NewDynamicGate(128)
+	sg := NewDynamicGate(128)
+	ac := NewAdaptiveController(protocol.ConcurrencyAuto, 128, 128, 64, wg, sg)
+
+	// Epoch 1..2: 76 -> 90 drops -> parks in cruising at 76.
+	ac.RecordBytes(350 << 20)
+	ac.Evaluate(10*time.Second, 76, 0)
+	ac.RecordBytes(300 << 20)
+	sPark := ac.Evaluate(10*time.Second, ac.Snapshot().EffectiveConcurrent, 0)
+	if sPark.State != "cruising" || sPark.EffectiveConcurrent != 76 {
+		t.Fatalf("expected cruising at 76, got %+v", sPark)
+	}
+
+	// Flat cruise for 6 epochs -> triggers downward trim (-12% -> 66).
+	for i := 0; i < 6; i++ {
+		ac.RecordBytes(340 << 20)
+		ac.Evaluate(10*time.Second, 74, 0)
+	}
+	sTrim := ac.Snapshot()
+	if sTrim.EffectiveConcurrent >= 76 || sTrim.State != "probing" {
+		t.Fatalf("expected downward trim probe below 76 after flat cruise, got %+v", sTrim)
+	}
+
+	// Lower concurrency boosts throughput -> controller keeps trimming down toward congestion-free sweet spot!
+	prev := sTrim.EffectiveConcurrent
+	for i := 0; i < 3; i++ {
+		ac.RecordBytes(int64(480+i*80) << 20)
+		cur := ac.Evaluate(10*time.Second, prev, 0)
+		if cur.EffectiveConcurrent >= prev {
+			t.Fatalf("expected continued downward trim while throughput rises on relief: prev=%d cur=%+v", prev, cur)
+		}
+		prev = cur.EffectiveConcurrent
+	}
+
+	// 2. When downward trim reduces throughput >3%, controller MUST immediately restore prior concurrency.
+	wg2 := NewDynamicGate(128)
+	sg2 := NewDynamicGate(128)
+	ac2 := NewAdaptiveController(protocol.ConcurrencyAuto, 128, 128, 64, wg2, sg2)
+	ac2.RecordBytes(500 << 20)
+	ac2.Evaluate(10*time.Second, 76, 0)
+	ac2.RecordBytes(490 << 20)
+	ac2.Evaluate(10*time.Second, ac2.Snapshot().EffectiveConcurrent, 0) // parked at 76
+	for i := 0; i < 6; i++ {
+		ac2.RecordBytes(495 << 20)
+		ac2.Evaluate(10*time.Second, 74, 0)
+	}
+	trimmed := ac2.Snapshot()
+	if trimmed.EffectiveConcurrent >= 76 {
+		t.Fatalf("expected trim start below 76, got %+v", trimmed)
+	}
+	ac2.RecordBytes(350 << 20) // drops >3% -> must restore 76!
+	restored := ac2.Evaluate(10*time.Second, trimmed.EffectiveConcurrent, 0)
+	if restored.EffectiveConcurrent != 76 || restored.State != "cruising" {
+		t.Fatalf("expected immediate restore to 76 on trim speed drop, got %+v", restored)
+	}
+}
+
+func TestAdaptiveSoftBandwidthCeilingFineTuneBreakoutAndHardRateLinkage(t *testing.T) {
+	// 1. Inside 85%..115% of 1000 Mbps (106.25..143.75 MB/s), upward step shrinks to fine-tune (<=6).
+	wg := NewDynamicGate(200)
+	sg := NewDynamicGate(400)
+	ac := NewAdaptiveController(protocol.ConcurrencyAuto, 200, 400, 64, wg, sg)
+	// Warm-start is 120. Record 115 MB/s (920 Mbps -> in 85%..115% of 1000 Mbps).
+	ac.RecordBytes(1150 * 1000 * 1000) // 115 MB/s over 10s
+	s1 := ac.Evaluate(10*time.Second, 118, 0)
+	stepInBand := s1.EffectiveConcurrent - 120
+	if stepInBand < 2 || stepInBand > 6 {
+		t.Fatalf("expected micro fine-tune step [2..6] inside 1Gbps soft band, got +%d (%+v)", stepInBand, s1)
+	}
+
+	// 2. Breakout on 2.5G/10G link: if real throughput crosses 1150 Mbps (>143.75 MB/s), controller
+	//    must NOT cap speed and must resume normal fast climbing (+18%).
+	ac.RecordBytes(2200 * 1000 * 1000) // 220 MB/s (~1.76 Gbps, EWMA -> ~162 MB/s > 143.75 MB/s)
+	s2 := ac.Evaluate(10*time.Second, s1.EffectiveConcurrent, 0)
+	stepBreakout := s2.EffectiveConcurrent - s1.EffectiveConcurrent
+	if stepBreakout <= 6 {
+		t.Fatalf("expected normal fast climb breakout above 1.15 Gbps, got +%d (%+v)", stepBreakout, s2)
+	}
+
+	// 3. Hard rate_limit_mbps linkage: with 50 MiB/s hard limit, controller enters soft fine-tune at 45+ MiB/s
+	//    even when target_bandwidth_mbps is 1000 Mbps.
+	wg2 := NewDynamicGate(200)
+	sg2 := NewDynamicGate(400)
+	ac2 := NewAdaptiveController(protocol.ConcurrencyAuto, 200, 400, 64, wg2, sg2)
+	ac2.Configure(protocol.ConcurrencyAuto, 0, 0, 1000, 50)
+	ac2.RecordBytes(490 << 20) // 49 MiB/s (>= 85% of 50 MiB/s hard cap)
+	sr := ac2.Evaluate(10*time.Second, 118, 0)
+	if sr.EffectiveConcurrent-120 > 6 {
+		t.Fatalf("expected fine-tune step when hitting 50 MiB/s hard rate limit, got +%d (%+v)", sr.EffectiveConcurrent-120, sr)
 	}
 }

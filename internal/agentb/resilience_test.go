@@ -287,3 +287,213 @@ func TestDiscoverCacheRejectsExpiredJWTFallback(t *testing.T) {
 		t.Fatalf("expected discoverCached not to serve near-expired JWT when Center fails")
 	}
 }
+
+func TestSolePeerClaimTimeoutRetriesFreshSocketWithout15sBlackout(t *testing.T) {
+	ag, _ := newTestAgentBForIsolation(t)
+
+	origClaimTO := claimRPCTimeout
+	origCooldown := solePeerClaimCooldown
+	claimRPCTimeout = 120 * time.Millisecond
+	solePeerClaimCooldown = 250 * time.Millisecond
+	t.Cleanup(func() {
+		claimRPCTimeout = origClaimTO
+		solePeerClaimCooldown = origCooldown
+	})
+
+	var (
+		claimAttempts atomic.Int32
+		mu            sync.Mutex
+		addrs         []string
+		release       = make(chan struct{})
+	)
+	soleA := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path != "/api/v1/claim-batch" {
+			w.WriteHeader(http.StatusNotFound)
+			return
+		}
+		n := claimAttempts.Add(1)
+		mu.Lock()
+		addrs = append(addrs, r.RemoteAddr)
+		mu.Unlock()
+		if n == 1 {
+			// Simulate CGNAT blackholed TCP socket timing out on first claim-batch.
+			select {
+			case <-release:
+			case <-r.Context().Done():
+			}
+			return
+		}
+		// Retry on fresh 5-tuple succeeds cleanly with 204 No Content.
+		w.WriteHeader(http.StatusNoContent)
+	}))
+	defer func() {
+		close(release)
+		soleA.Close()
+	}()
+
+	jwtTok, err := auth.SignAccessJWT("test-secret", auth.AccessClaims{
+		BNodeID:   "b-iso-1",
+		ProjectID: "proj-sole",
+		ANodeID:   "a-sole",
+		IssuedAt:  time.Now().Unix(),
+		ExpiresAt: time.Now().Add(15 * time.Minute).Unix(),
+	})
+	if err != nil {
+		t.Fatalf("SignAccessJWT: %v", err)
+	}
+
+	centerSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		protocol.WriteJSON(w, http.StatusOK, protocol.DiscoverResp{
+			ProjectID:      "proj-sole",
+			LeaseTTLSec:    300,
+			ConflictPolicy: protocol.ConflictOverwrite,
+			Candidates: []protocol.DiscoverCandidate{
+				{ANodeID: "a-sole", PublicAddr: soleA.URL, ReadyCount: 100, AccessJWT: jwtTok},
+			},
+		})
+	}))
+	defer centerSrv.Close()
+
+	ag.cfg.CenterURL = centerSrv.URL
+	ag.apiClient = centerSrv.Client()
+	ag.hbClient = centerSrv.Client()
+
+	start := time.Now()
+	ag.scanProject(context.Background(), "proj-sole")
+	elapsed := time.Since(start)
+
+	if claimAttempts.Load() != 2 {
+		t.Fatalf("expected sole-peer claim to retry once immediately (2 attempts), got %d", claimAttempts.Load())
+	}
+	if elapsed > 1*time.Second {
+		t.Fatalf("sole-peer fresh-socket retry took too long: %v", elapsed)
+	}
+	if ag.isPeerDead("a-sole") {
+		t.Fatalf("sole peer must NOT be marked dead when fresh-socket retry succeeds")
+	}
+	mu.Lock()
+	if len(addrs) != 2 || addrs[0] == addrs[1] {
+		t.Fatalf("expected retry to use a fresh TCP socket, got %v", addrs)
+	}
+	mu.Unlock()
+
+	// Verify when BOTH attempts fail on sole peer, cooldown is short (solePeerClaimCooldown), NOT 15s.
+	deadA := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {}))
+	deadURL := deadA.URL
+	deadA.Close()
+	ag.discMu.Lock()
+	ag.discCache["proj-sole-down"] = cachedDiscover{
+		resp: &protocol.DiscoverResp{
+			ProjectID:   "proj-sole-down",
+			LeaseTTLSec: 300,
+			Candidates: []protocol.DiscoverCandidate{
+				{ANodeID: "a-sole-down", PublicAddr: deadURL, ReadyCount: 10, AccessJWT: jwtTok},
+			},
+		},
+		expiresAt:  time.Now().Add(time.Minute),
+		staleUntil: time.Now().Add(10 * time.Minute),
+	}
+	ag.discMu.Unlock()
+
+	ag.scanProject(context.Background(), "proj-sole-down")
+	if !ag.isPeerDead("a-sole-down") {
+		t.Fatalf("expected short cooldown after both sole-peer attempts fail")
+	}
+	time.Sleep(300 * time.Millisecond)
+	if ag.isPeerDead("a-sole-down") {
+		t.Fatalf("expected sole-peer short cooldown (%v) to expire quickly, not 15s", solePeerClaimCooldown)
+	}
+}
+
+func TestDiscoverStaleWhileRevalidateNonBlockingAndInvalidationGuard(t *testing.T) {
+	ag, _ := newTestAgentBForIsolation(t)
+
+	origTTL := discoverCacheTTL
+	origDiscTO := discoverRPCTimeout
+	discoverCacheTTL = 40 * time.Millisecond
+	discoverRPCTimeout = 2 * time.Second
+	t.Cleanup(func() {
+		discoverCacheTTL = origTTL
+		discoverRPCTimeout = origDiscTO
+	})
+
+	jwtTok, err := auth.SignAccessJWT("test-secret", auth.AccessClaims{
+		BNodeID:   "b-iso-1",
+		ProjectID: "proj-swr",
+		ANodeID:   "a-1",
+		IssuedAt:  time.Now().Unix(),
+		ExpiresAt: time.Now().Add(15 * time.Minute).Unix(),
+	})
+	if err != nil {
+		t.Fatalf("SignAccessJWT: %v", err)
+	}
+
+	var (
+		calls         atomic.Int32
+		slowGate      = make(chan struct{})
+		closeSlowOnce sync.Once
+		closeSlow     = func() { closeSlowOnce.Do(func() { close(slowGate) }) }
+		inSlowRefresh = make(chan struct{}, 1)
+	)
+	centerSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		n := calls.Add(1)
+		if n == 2 {
+			select {
+			case inSlowRefresh <- struct{}{}:
+			default:
+			}
+			<-slowGate
+		}
+		protocol.WriteJSON(w, http.StatusOK, protocol.DiscoverResp{
+			ProjectID:   "proj-swr",
+			LeaseTTLSec: 300,
+			Candidates: []protocol.DiscoverCandidate{
+				{ANodeID: "a-1", PublicAddr: "https://127.0.0.1:8443", ReadyCount: int(n * 10), AccessJWT: jwtTok},
+			},
+		})
+	}))
+	defer func() {
+		closeSlow()
+		centerSrv.Close()
+		ag.bgWG.Wait()
+	}()
+
+	ag.cfg.CenterURL = centerSrv.URL
+	ag.apiClient = centerSrv.Client()
+
+	// 1. Initial sync discover populates cache.
+	d1, err := ag.discoverCached(context.Background(), "proj-swr")
+	if err != nil || d1.Candidates[0].ReadyCount != 10 {
+		t.Fatalf("initial discover: d=%+v err=%v", d1, err)
+	}
+
+	// 2. Wait for periodic TTL expiry (non-zero expiresAt), call discoverCached -> MUST return immediately
+	//    without blocking on slow Center call #2!
+	time.Sleep(55 * time.Millisecond)
+	start := time.Now()
+	d2, err := ag.discoverCached(context.Background(), "proj-swr")
+	if err != nil || d2.Candidates[0].ReadyCount != 10 {
+		t.Fatalf("stale-while-revalidate discover: d=%+v err=%v", d2, err)
+	}
+	if elapsed := time.Since(start); elapsed > 100*time.Millisecond {
+		t.Fatalf("expected non-blocking stale-while-revalidate, took %v", elapsed)
+	}
+
+	// 3. Wait until background refresh #2 is in-flight, then invalidateDiscover (simulating 401 JWT expiry).
+	//    When #2 completes, it MUST NOT resurrect the invalidated cache entry!
+	select {
+	case <-inSlowRefresh:
+	case <-time.After(time.Second):
+		t.Fatalf("expected background discover refresh to start")
+	}
+	ag.invalidateDiscover("proj-swr")
+	closeSlow()
+	ag.bgWG.Wait()
+
+	ag.discMu.Lock()
+	_, resurrected := ag.discCache["proj-swr"]
+	ag.discMu.Unlock()
+	if resurrected {
+		t.Fatalf("in-flight background discover refresh resurrected a 401-invalidated cache entry")
+	}
+}

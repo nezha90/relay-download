@@ -124,10 +124,13 @@ type AdaptiveSnapshot struct {
 
 // AdaptiveController implements a closed-loop BBR/Gradient + AIMD concurrency controller:
 // - Probes upward while throughput scales with concurrency
-// - Locks into a steady cruise sweet spot when the link or disk saturates (plateau detection)
-// - Steps back immediately (AIMD multiplicative decrease) on 503 backpressure, high timeout/error
-//   rate, or syncfs pending-ACK disk backlog
-// - Periodically re-probes every 60s to reclaim bandwidth freed by peer nodes or network changes.
+// - Soft-brakes into fine-tune steps near target_bandwidth_mbps (default 1000 Mbps, 0=disabled;
+//   never hard-caps throughput, automatically breaks out if real speed exceeds 115% of reference)
+// - Links with hard rate_limit_mbps so rate-limited nodes never pile up excess sockets
+// - Periodically trims concurrency downward to find the minimum concurrency that saturates the link
+// - Proactively escapes severe congestion collapse at ANY concurrency above minConc
+// - Steps back immediately (AIMD multiplicative decrease) on 503 backpressure, sustained error
+//   storms, or pending-ACK disk backlog.
 type AdaptiveController struct {
 	workGate   *DynamicGate
 	streamGate *DynamicGate
@@ -137,28 +140,33 @@ type AdaptiveController struct {
 	epochBackpressure atomic.Int64
 	epochErrors       atomic.Int64
 
-	mu                 sync.Mutex
-	mode               string
-	localMaxConc       int
-	localMaxStreams    int
-	ackBatchSize       int
-	streamRatio        float64
-	minConc            int
-	maxCap             int
-	suggestedStreamCap int
+	mu                  sync.Mutex
+	mode                string
+	localMaxConc        int
+	localMaxStreams     int
+	ackBatchSize        int
+	streamRatio         float64
+	minConc             int
+	maxCap              int
+	suggestedStreamCap  int
+	targetBandwidthMbps float64 // soft reference ceiling in Mbps (default 1000; 0 = disabled)
+	hardRateLimitMBps   float64 // effective hard rate limit in MiB/s (0 = unlimited)
 
-	currentConc      int
-	currentStreams   int
-	sweetSpot        int
-	state            string
-	reason           string
-	ewmaGoodput      float64
-	bestGoodput      float64
-	probeBaseGoodput float64
-	cooldownEpochs   int
-	cruiseEpochs     int
-	lowGoodputStreak int
-	cliffStreak      int
+	currentConc        int
+	currentStreams     int
+	sweetSpot          int
+	state              string
+	reason             string
+	ewmaGoodput        float64
+	bestGoodput        float64
+	probeBaseGoodput   float64
+	probeDir           int // +1 = upward probe, -1 = downward trim probe, 0 = cruise/idle
+	probePrevConc      int
+	cooldownEpochs     int
+	cruiseEpochs       int
+	trimCooldownEpochs int
+	lowGoodputStreak   int
+	cliffStreak        int
 }
 
 func NewAdaptiveController(mode string, localMaxConc, localMaxStreams, ackBatchSize int, workGate, streamGate *DynamicGate) *AdaptiveController {
@@ -185,6 +193,7 @@ func NewAdaptiveController(mode string, localMaxConc, localMaxStreams, ackBatchS
 	initConc := localMaxConc
 	state := "manual"
 	reason := "固定并发上限"
+	probeDir := 0
 	if mode == protocol.ConcurrencyAuto {
 		// Warm start at 60% of cap (at least minConc) so high-RTT WAN links hit peak throughput rapidly.
 		initConc = (localMaxConc * 3) / 5
@@ -195,6 +204,7 @@ func NewAdaptiveController(mode string, localMaxConc, localMaxStreams, ackBatchS
 			initConc = localMaxConc
 		}
 		state = "probing"
+		probeDir = 1
 		reason = "启动探优中"
 	}
 	initStreams := computeStreamLimit(initConc, ratio, localMaxStreams, 0)
@@ -205,20 +215,23 @@ func NewAdaptiveController(mode string, localMaxConc, localMaxStreams, ackBatchS
 		streamGate.SetLimit(initStreams)
 	}
 	return &AdaptiveController{
-		workGate:        workGate,
-		streamGate:      streamGate,
-		mode:            mode,
-		localMaxConc:    localMaxConc,
-		localMaxStreams: localMaxStreams,
-		ackBatchSize:    ackBatchSize,
-		streamRatio:     ratio,
-		minConc:         minC,
-		maxCap:          localMaxConc,
-		currentConc:     initConc,
-		currentStreams:  initStreams,
-		sweetSpot:       initConc,
-		state:           state,
-		reason:          reason,
+		workGate:            workGate,
+		streamGate:          streamGate,
+		mode:                mode,
+		localMaxConc:        localMaxConc,
+		localMaxStreams:     localMaxStreams,
+		ackBatchSize:        ackBatchSize,
+		streamRatio:         ratio,
+		minConc:             minC,
+		maxCap:              localMaxConc,
+		targetBandwidthMbps: protocol.DefaultTargetBandwidthMbps,
+		currentConc:         initConc,
+		currentStreams:      initStreams,
+		sweetSpot:           initConc,
+		state:               state,
+		reason:              reason,
+		probeDir:            probeDir,
+		probePrevConc:       initConc,
 	}
 }
 
@@ -287,8 +300,9 @@ func (c *AdaptiveController) RecordError() {
 	}
 }
 
-// Configure updates runtime bounds and mode pushed from Center directives without restart.
-func (c *AdaptiveController) Configure(mode string, maxConcOverride, suggestedStreamCap int) {
+// Configure updates runtime bounds, mode, soft reference bandwidth (Mbps; 0=disabled),
+// and effective hard rate limit (MiB/s; 0=unlimited) pushed from Center directives without restart.
+func (c *AdaptiveController) Configure(mode string, maxConcOverride, suggestedStreamCap int, targetBandwidthMbps, hardRateLimitMBps float64) {
 	if c == nil {
 		return
 	}
@@ -308,11 +322,20 @@ func (c *AdaptiveController) Configure(mode string, maxConcOverride, suggestedSt
 	c.maxCap = newCap
 	c.minConc = computeMinConc(newCap)
 	c.suggestedStreamCap = suggestedStreamCap
+	if targetBandwidthMbps < 0 || math.IsNaN(targetBandwidthMbps) || math.IsInf(targetBandwidthMbps, 0) {
+		targetBandwidthMbps = 0
+	}
+	if hardRateLimitMBps < 0 || math.IsNaN(hardRateLimitMBps) || math.IsInf(hardRateLimitMBps, 0) {
+		hardRateLimitMBps = 0
+	}
+	c.targetBandwidthMbps = targetBandwidthMbps
+	c.hardRateLimitMBps = hardRateLimitMBps
 
 	if c.mode == protocol.ConcurrencyManual {
 		c.currentConc = newCap
 		c.sweetSpot = newCap
 		c.state = "manual"
+		c.probeDir = 0
 		c.reason = "手动固定并发"
 	} else {
 		if c.currentConc > newCap {
@@ -324,14 +347,42 @@ func (c *AdaptiveController) Configure(mode string, maxConcOverride, suggestedSt
 		if c.sweetSpot > newCap {
 			c.sweetSpot = newCap
 		}
+		if c.sweetSpot < c.minConc {
+			c.sweetSpot = c.minConc
+		}
+		if c.probePrevConc > newCap {
+			c.probePrevConc = newCap
+		}
+		if c.probePrevConc < c.minConc {
+			c.probePrevConc = c.minConc
+		}
 		if c.state == "manual" {
 			c.state = "probing"
+			c.probeDir = 1
+			c.probePrevConc = c.currentConc
 			c.reason = "已切换智能自适应，探优中"
 			c.probeBaseGoodput = 0
 		}
 	}
 	c.currentStreams = computeStreamLimit(c.currentConc, c.streamRatio, max(c.localMaxStreams, c.maxCap), c.suggestedStreamCap)
 	c.applyGatesLocked()
+}
+
+// effectiveSoftRefBpsLocked returns the effective soft reference ceiling in bytes/sec,
+// taking the tighter of target_bandwidth_mbps (decimal Mbps) and hard rate_limit_mbps (MiB/s).
+// Zero means soft-ceiling fine-tuning is disabled.
+func (c *AdaptiveController) effectiveSoftRefBpsLocked() float64 {
+	var ref float64
+	if c.targetBandwidthMbps > 0 {
+		ref = c.targetBandwidthMbps * 125_000.0
+	}
+	if c.hardRateLimitMBps > 0 {
+		hard := c.hardRateLimitMBps * 1024.0 * 1024.0
+		if ref <= 0 || hard < ref {
+			ref = hard
+		}
+	}
+	return ref
 }
 
 func (c *AdaptiveController) applyGatesLocked() {
@@ -398,6 +449,9 @@ func (c *AdaptiveController) Evaluate(dt time.Duration, inFlight int, pendingAck
 	} else {
 		c.ewmaGoodput = 0.45*goodput + 0.55*c.ewmaGoodput
 	}
+	// Capture pre-decay bestGoodput so flat steady-state plateaus don't look like "growth"
+	// solely because of the 0.996 per-epoch peak decay.
+	prevBestGoodput := c.bestGoodput
 	// Gentle decay on historical peak so long-term network shifts are re-learned.
 	c.bestGoodput *= 0.996
 
@@ -417,8 +471,11 @@ func (c *AdaptiveController) Evaluate(dt time.Duration, inFlight int, pendingAck
 		c.currentConc = next
 		c.sweetSpot = next
 		c.state = "backoff"
+		c.probeDir = 0
+		c.probePrevConc = next
 		c.cooldownEpochs = 1
 		c.cruiseEpochs = 0
+		c.lowGoodputStreak = 0
 		c.cliffStreak = 0
 		c.probeBaseGoodput = c.ewmaGoodput
 		switch {
@@ -434,20 +491,26 @@ func (c *AdaptiveController) Evaluate(dt time.Duration, inFlight int, pendingAck
 		return c.snapshotLocked()
 	}
 
-	// 2. Post-backoff stabilization cooldown.
+	// 2. Post-backoff / post-escape stabilization cooldown.
 	if c.cooldownEpochs > 0 {
 		c.cooldownEpochs--
 		if c.cooldownEpochs == 0 {
 			c.state = "probing"
+			c.probeDir = 1
+			c.probePrevConc = c.currentConc
 			c.probeBaseGoodput = c.ewmaGoodput
 			c.reason = "退避稳定，恢复平滑探优"
 		}
 		return c.snapshotLocked()
 	}
 
-	// 3. Idle / under-utilized guard: do not inflate concurrency when queue isn't busy.
+	// 3. Idle / under-utilized guard: never inflate concurrency when queue isn't busy,
+	//    but DO still escape severe congestion collapse when a meaningful active workload
+	//    (inFlight >= minConc && util >= 0.25) stalls below 55% of bestGoodput.
 	if bytes == 0 && inFlight == 0 {
 		c.state = "cruising"
+		c.probeDir = 0
+		c.lowGoodputStreak = 0
 		c.reason = "队列空闲待命"
 		return c.snapshotLocked()
 	}
@@ -456,32 +519,84 @@ func (c *AdaptiveController) Evaluate(dt time.Duration, inFlight int, pendingAck
 		if c.ewmaGoodput > c.bestGoodput {
 			c.bestGoodput = c.ewmaGoodput
 			c.sweetSpot = c.currentConc
+			c.lowGoodputStreak = 0
+		} else if inFlight >= c.minConc && util >= 0.25 && c.currentConc > c.minConc &&
+			c.bestGoodput > 0 && c.ewmaGoodput < c.bestGoodput*0.55 {
+			c.lowGoodputStreak++
+			if c.lowGoodputStreak >= 3 {
+				next := int(math.Floor(float64(c.currentConc) * 0.65))
+				if next < c.minConc {
+					next = c.minConc
+				}
+				c.currentConc = next
+				c.sweetSpot = next
+				c.bestGoodput = c.ewmaGoodput
+				c.probeBaseGoodput = c.ewmaGoodput
+				c.probePrevConc = next
+				c.state = "cruising"
+				c.probeDir = 0
+				c.cooldownEpochs = 1
+				c.cruiseEpochs = 0
+				c.lowGoodputStreak = 0
+				c.cliffStreak = 0
+				c.reason = "低利用率伴随吞吐骤降，主动降载避拥塞"
+				c.currentStreams = computeStreamLimit(c.currentConc, c.streamRatio, max(c.localMaxStreams, c.maxCap), c.suggestedStreamCap)
+				c.applyGatesLocked()
+				return c.snapshotLocked()
+			}
+		} else {
+			c.lowGoodputStreak = 0
 		}
 		c.state = "cruising"
+		c.probeDir = 0
 		c.reason = "当前并发充足，稳态巡航"
 		return c.snapshotLocked()
 	}
 
-	// 4. Saturated & healthy: gradient hill-climbing & plateau cruise using smoothed EWMA goodput
-	// so normal file-size / WAN burst variance never triggers premature rollbacks.
+	// Soft reference ceiling regime:
+	// - Below 85% of softRefBps -> normal climbing
+	// - Inside [85%, 115%] of softRefBps (or >= 85% of hard rate limit) -> fine-tune micro-steps + longer reprobe + downward trim
+	// - Above 115% of softRefBps (without hard rate limit) -> auto-breakout (e.g. 2.5G/10G NIC with default 1000 Mbps ref)
+	softRefBps := c.effectiveSoftRefBpsLocked()
+	inSoftBand := softRefBps > 0 && c.ewmaGoodput >= softRefBps*0.85 && c.ewmaGoodput <= softRefBps*1.15
+	if c.hardRateLimitMBps > 0 {
+		hardBps := c.hardRateLimitMBps * 1024.0 * 1024.0
+		if c.ewmaGoodput >= hardBps*0.85 {
+			inSoftBand = true
+		}
+	}
+
+	// 4. Saturated & healthy: gradient hill-climbing, soft-ceiling fine-tuning, downward trim,
+	//    and generalized congestion escape using smoothed EWMA goodput.
 	if c.state == "cruising" {
 		c.cruiseEpochs++
+		if c.trimCooldownEpochs > 0 {
+			c.trimCooldownEpochs--
+		}
+		grew := false
 		if c.bestGoodput > 0 && c.ewmaGoodput < c.bestGoodput*0.85 {
 			c.lowGoodputStreak++
 		} else {
 			c.lowGoodputStreak = 0
+			if prevBestGoodput > 0 && c.ewmaGoodput > prevBestGoodput*1.01 {
+				grew = true
+			}
 			if c.ewmaGoodput > c.bestGoodput {
 				c.bestGoodput = c.ewmaGoodput
 				c.sweetSpot = c.currentConc
 			}
 		}
-		// Ceiling congestion escape: if pinned at maxCap while throughput severely collapses
-		// (e.g., high-loss WAN peak causing heavy TCP retransmissions without HTTP 503s),
-		// proactively step down to relieve self-inflicted queueing; periodic upward re-probes
-		// reclaim maxCap as soon as network conditions recover.
-		if c.currentConc >= c.maxCap && c.currentConc > c.minConc &&
+
+		// Generalized congestion escape: at ANY concurrency above minConc (not only maxCap!),
+		// if throughput collapses severely (<55% of bestGoodput for 3 epochs) without HTTP 503s
+		// (e.g. CGNAT/WAN packet-loss congestion), proactively step down to relieve queueing.
+		if c.currentConc > c.minConc &&
 			c.lowGoodputStreak >= 3 && c.bestGoodput > 0 && c.ewmaGoodput < c.bestGoodput*0.55 {
-			next := int(math.Floor(float64(c.currentConc) * 0.55))
+			factor := 0.65
+			if c.currentConc >= c.maxCap {
+				factor = 0.55
+			}
+			next := int(math.Floor(float64(c.currentConc) * factor))
 			if next < c.minConc {
 				next = c.minConc
 			}
@@ -489,47 +604,146 @@ func (c *AdaptiveController) Evaluate(dt time.Duration, inFlight int, pendingAck
 			c.sweetSpot = next
 			c.bestGoodput = c.ewmaGoodput
 			c.probeBaseGoodput = c.ewmaGoodput
+			c.probePrevConc = next
+			c.probeDir = 0
 			c.cooldownEpochs = 1
 			c.cruiseEpochs = 0
 			c.lowGoodputStreak = 0
 			c.cliffStreak = 0
-			c.reason = "满载吞吐骤降，主动降载避拥塞"
+			c.reason = "吞吐骤降，主动降载避拥塞"
 			c.currentStreams = computeStreamLimit(c.currentConc, c.streamRatio, max(c.localMaxStreams, c.maxCap), c.suggestedStreamCap)
 			c.applyGatesLocked()
 			return c.snapshotLocked()
 		}
-		// Re-probe periodically (every 6 epochs ~60s) or promptly if sustained throughput dip while saturated.
-		if c.currentConc < c.maxCap && (c.cruiseEpochs >= 6 || c.lowGoodputStreak >= 2) {
+
+		// Moderate sustained dip (55%..85% of bestGoodput for 3 epochs) while above minConc:
+		// NEVER escalate concurrency into congestion; instead probe downward (-15%) to test if
+		// shedding sockets restores throughput.
+		if c.currentConc > c.minConc && c.lowGoodputStreak >= 3 &&
+			c.bestGoodput > 0 && c.ewmaGoodput >= c.bestGoodput*0.55 {
+			c.startDownwardTrimLocked(0.15, "吞吐持续偏低，尝试降并发排拥塞")
+			return c.snapshotLocked()
+		}
+
+		// Periodic downward trim while flat & saturated: sheds redundant sockets (and rescues
+		// links that warm-started above their CGNAT/router knee) with zero throughput sacrifice.
+		if c.lowGoodputStreak == 0 && !grew && c.trimCooldownEpochs == 0 &&
+			c.currentConc > c.minConc && c.cruiseEpochs >= 6 {
+			trimFrac := 0.12
+			if inSoftBand {
+				trimFrac = 0.10
+			}
+			c.startDownwardTrimLocked(trimFrac, "反向瘦身探优，寻找最小满速并发")
+			return c.snapshotLocked()
+		}
+
+		// Periodic upward re-probe ONLY when healthy (lowGoodputStreak == 0) to reclaim freed
+		// bandwidth or break out of a 1 Gbps soft reference on 2.5G/10G links.
+		reprobeEpochs := 6
+		if inSoftBand {
+			reprobeEpochs = 18
+		}
+		if c.currentConc < c.maxCap && c.lowGoodputStreak == 0 && c.cruiseEpochs >= reprobeEpochs {
 			c.cruiseEpochs = 0
-			c.lowGoodputStreak = 0
 			c.cliffStreak = 0
 			c.probeBaseGoodput = c.ewmaGoodput
+			c.probePrevConc = c.currentConc
 			c.sweetSpot = c.currentConc
-			step := clampInt(int(math.Ceil(float64(c.currentConc)*0.15)), 4, 48)
+			c.probeDir = 1
+			var step int
+			if inSoftBand {
+				step = clampInt(int(math.Ceil(float64(c.currentConc)*0.05)), 2, 6)
+				c.reason = "近参考上限微幅探优"
+			} else {
+				step = clampInt(int(math.Ceil(float64(c.currentConc)*0.15)), 4, 48)
+				c.reason = "周期探优，检测可用剩余带宽"
+			}
 			c.currentConc = min(c.maxCap, c.currentConc+step)
 			c.state = "probing"
-			c.reason = "周期探优，检测可用剩余带宽"
 			c.currentStreams = computeStreamLimit(c.currentConc, c.streamRatio, max(c.localMaxStreams, c.maxCap), c.suggestedStreamCap)
 			c.applyGatesLocked()
 		}
 		return c.snapshotLocked()
 	}
 
-	// Currently in "probing" state: compare smoothed EWMA goodput against pre-probe baseline.
-	if c.probeBaseGoodput <= 0 || c.ewmaGoodput >= c.probeBaseGoodput*1.02 {
+	// Currently in "probing" state: branch cleanly by direction (downward trim vs upward climb).
+	if c.probeDir < 0 {
+		if c.probeBaseGoodput > 0 && c.ewmaGoodput >= c.probeBaseGoodput*1.02 {
+			// Lower concurrency actually INCREASED throughput -> congestion relief confirmed!
+			if c.ewmaGoodput > c.bestGoodput {
+				c.bestGoodput = c.ewmaGoodput
+			}
+			c.sweetSpot = c.currentConc
+			c.probeBaseGoodput = c.ewmaGoodput
+			c.probePrevConc = c.currentConc
+			if c.currentConc > c.minConc {
+				step := clampInt(int(math.Ceil(float64(c.currentConc)*0.15)), 2, 24)
+				c.currentConc = max(c.minConc, c.currentConc-step)
+				c.state = "probing"
+				c.probeDir = -1
+				c.reason = "降并发后吞吐反升，继续瘦身避拥塞"
+			} else {
+				c.state = "cruising"
+				c.probeDir = 0
+				c.cruiseEpochs = 0
+				c.trimCooldownEpochs = 6
+				c.reason = "已达最小最优并发，稳态巡航"
+			}
+		} else if c.probeBaseGoodput <= 0 || c.ewmaGoodput >= c.probeBaseGoodput*0.97 {
+			// Throughput held within 97% with fewer sockets -> accept leaner concurrency!
+			if c.ewmaGoodput > c.bestGoodput {
+				c.bestGoodput = c.ewmaGoodput
+			}
+			c.sweetSpot = c.currentConc
+			c.state = "cruising"
+			c.probeDir = 0
+			c.cruiseEpochs = 0
+			c.trimCooldownEpochs = 6
+			c.reason = "瘦身验证无降速，锁定更低并发巡航"
+		} else {
+			// Throughput dropped >3% -> true knee found, restore prior concurrency immediately.
+			restore := clampInt(c.probePrevConc, c.minConc, c.maxCap)
+			c.currentConc = restore
+			c.sweetSpot = restore
+			c.state = "cruising"
+			c.probeDir = 0
+			c.cruiseEpochs = 0
+			c.trimCooldownEpochs = 18
+			c.reason = "瘦身触发降速，回调至最优巡航"
+		}
+		c.currentStreams = computeStreamLimit(c.currentConc, c.streamRatio, max(c.localMaxStreams, c.maxCap), c.suggestedStreamCap)
+		c.applyGatesLocked()
+		return c.snapshotLocked()
+	}
+
+	// Upward probing: compare smoothed EWMA goodput against pre-probe baseline.
+	gainThresh := 1.02
+	if inSoftBand {
+		gainThresh = 1.04
+	}
+	if c.probeBaseGoodput <= 0 || c.ewmaGoodput >= c.probeBaseGoodput*gainThresh {
 		c.cliffStreak = 0
 		if c.ewmaGoodput > c.bestGoodput {
 			c.bestGoodput = c.ewmaGoodput
 		}
 		c.sweetSpot = c.currentConc
 		c.probeBaseGoodput = c.ewmaGoodput
+		c.probePrevConc = c.currentConc
 		if c.currentConc < c.maxCap {
-			step := clampInt(int(math.Ceil(float64(c.currentConc)*0.18)), 4, 48)
+			var step int
+			if inSoftBand {
+				step = clampInt(int(math.Ceil(float64(c.currentConc)*0.05)), 2, 6)
+				c.reason = "近参考上限微调探优"
+			} else {
+				step = clampInt(int(math.Ceil(float64(c.currentConc)*0.18)), 4, 48)
+				c.reason = "吞吐随并发提升，继续探优"
+			}
 			c.currentConc = min(c.maxCap, c.currentConc+step)
 			c.state = "probing"
-			c.reason = "吞吐随并发提升，继续探优"
+			c.probeDir = 1
 		} else {
 			c.state = "cruising"
+			c.probeDir = 0
 			c.cruiseEpochs = 0
 			c.reason = "已达上限且健康，稳态巡航"
 		}
@@ -545,26 +759,52 @@ func (c *AdaptiveController) Evaluate(dt time.Duration, inFlight int, pendingAck
 				back = c.minConc
 			}
 			c.currentConc = back
+			c.sweetSpot = back
+			c.probePrevConc = back
 			c.state = "cruising"
+			c.probeDir = 0
 			c.cooldownEpochs = 1
 			c.cruiseEpochs = 0
 			c.cliffStreak = 0
+			c.trimCooldownEpochs = 0
 			c.reason = "检测到拥塞拐点，回调至最优并发"
 		}
 	} else {
-		// Plateau (0.80 .. 1.02): bandwidth ceiling saturated -> park at optimal sweetSpot.
+		// Plateau (0.80 .. gainThresh): bandwidth ceiling saturated -> park at optimal sweetSpot.
 		c.cliffStreak = 0
 		if c.sweetSpot >= c.minConc && c.sweetSpot <= c.currentConc {
 			c.currentConc = c.sweetSpot
 		}
+		c.probePrevConc = c.currentConc
 		c.state = "cruising"
+		c.probeDir = 0
 		c.cruiseEpochs = 0
-		c.reason = "带宽趋于饱和，锁定最优巡航"
+		if inSoftBand {
+			c.reason = "已近参考带宽上限，锁定最优巡航"
+		} else {
+			c.reason = "带宽趋于饱和，锁定最优巡航"
+		}
 	}
 
 	c.currentStreams = computeStreamLimit(c.currentConc, c.streamRatio, max(c.localMaxStreams, c.maxCap), c.suggestedStreamCap)
 	c.applyGatesLocked()
 	return c.snapshotLocked()
+}
+
+func (c *AdaptiveController) startDownwardTrimLocked(frac float64, reason string) {
+	c.cruiseEpochs = 0
+	c.lowGoodputStreak = 0
+	c.cliffStreak = 0
+	c.probeBaseGoodput = c.ewmaGoodput
+	c.probePrevConc = c.currentConc
+	c.sweetSpot = c.currentConc
+	c.probeDir = -1
+	step := clampInt(int(math.Ceil(float64(c.currentConc)*frac)), 2, 24)
+	c.currentConc = max(c.minConc, c.currentConc-step)
+	c.state = "probing"
+	c.reason = reason
+	c.currentStreams = computeStreamLimit(c.currentConc, c.streamRatio, max(c.localMaxStreams, c.maxCap), c.suggestedStreamCap)
+	c.applyGatesLocked()
 }
 
 func (c *AdaptiveController) snapshotLocked() AdaptiveSnapshot {

@@ -36,6 +36,20 @@ import (
 
 var errPeerDraining = errors.New("dispatch node is shutting down")
 
+type httpStatusError struct {
+	op   string
+	code int
+}
+
+func (e *httpStatusError) Error() string {
+	return fmt.Sprintf("%s returned HTTP %d", e.op, e.code)
+}
+
+func isHTTPStatusError(err error) bool {
+	var se *httpStatusError
+	return errors.As(err, &se)
+}
+
 type ackBackoffState struct {
 	failures  int
 	nextRetry time.Time
@@ -45,6 +59,8 @@ type cachedDiscover struct {
 	resp       *protocol.DiscoverResp
 	expiresAt  time.Time
 	staleUntil time.Time
+	gen        uint64
+	refreshing bool
 }
 
 type Agent struct {
@@ -72,6 +88,7 @@ type Agent struct {
 
 	discMu    sync.Mutex
 	discCache map[string]cachedDiscover
+	discGen   uint64
 
 	peerMu         sync.Mutex
 	peerCooldown   map[string]time.Time
@@ -200,6 +217,12 @@ func New(cfg *Config, logger *slog.Logger) (*Agent, error) {
 		Timeout:   10 * time.Second,
 		KeepAlive: 30 * time.Second,
 	}
+	// Short dial/TLS timeouts for CGNAT-resilient control & h1 data-plane sockets:
+	// healthy WAN handshakes finish in <1s; a 5-6s stall indicates a blackholed NAT 5-tuple.
+	cgnatDialer := &net.Dialer{
+		Timeout:   5 * time.Second,
+		KeepAlive: 15 * time.Second,
+	}
 	makeAPIClient := func() *http.Client {
 		// Use TLS 1.3 + HTTP/1.1 multi-socket keep-alive pool for control-plane RPCs
 		// (claim-batch, batch-ack, discover, renew, heartbeat) so a single lossy TCP socket
@@ -210,15 +233,15 @@ func New(cfg *Config, logger *slog.Logger) (*Agent, error) {
 		return &http.Client{
 			Timeout: 30 * time.Second,
 			Transport: &http.Transport{
-				DialContext:           fastDialer.DialContext,
+				DialContext:           cgnatDialer.DialContext,
 				TLSClientConfig:       apiTLS,
 				ForceAttemptHTTP2:     false,
 				TLSNextProto:          make(map[string]func(authority string, c *tls.Conn) http.RoundTripper),
 				MaxIdleConns:          64,
 				MaxIdleConnsPerHost:   16,
 				IdleConnTimeout:       apiIdleTimeout,
-				TLSHandshakeTimeout:   10 * time.Second,
-				ResponseHeaderTimeout: 15 * time.Second,
+				TLSHandshakeTimeout:   5 * time.Second,
+				ResponseHeaderTimeout: 10 * time.Second,
 			},
 		}
 	}
@@ -321,15 +344,15 @@ func New(cfg *Config, logger *slog.Logger) (*Agent, error) {
 			h1TLS.ClientSessionCache = tls.NewLRUClientSessionCache(256)
 			return &http.Client{
 				Transport: &http.Transport{
-					DialContext:           fastDialer.DialContext,
+					DialContext:           cgnatDialer.DialContext,
 					TLSClientConfig:       h1TLS,
 					ForceAttemptHTTP2:     false,
 					TLSNextProto:          make(map[string]func(authority string, c *tls.Conn) http.RoundTripper),
 					MaxIdleConns:          perShardPool,
 					MaxIdleConnsPerHost:   perShardPool,
 					IdleConnTimeout:       idleTimeout,
-					TLSHandshakeTimeout:   12 * time.Second,
-					ResponseHeaderTimeout: 15 * time.Second,
+					TLSHandshakeTimeout:   6 * time.Second,
+					ResponseHeaderTimeout: 12 * time.Second,
 					ReadBufferSize:        1 << 20,
 					WriteBufferSize:       256 << 10,
 				},
@@ -351,6 +374,9 @@ func New(cfg *Config, logger *slog.Logger) (*Agent, error) {
 	workGate := NewDynamicGate(cfg.MaxConcurrent)
 	streamGate := NewDynamicGate(cfg.MaxTotalStreams)
 	adaptive := NewAdaptiveController(cfg.ConcurrencyMode, cfg.MaxConcurrent, cfg.MaxTotalStreams, cfg.AckBatchSize, workGate, streamGate)
+	if cfg.RateLimitMBps > 0 {
+		adaptive.Configure(cfg.ConcurrencyMode, 0, 0, protocol.DefaultTargetBandwidthMbps, cfg.RateLimitMBps)
+	}
 
 	ag := &Agent{
 		cfg:             cfg,
@@ -461,6 +487,14 @@ func (a *Agent) doAPI(req *http.Request) (*http.Response, error) {
 	// With HTTP/1.1 multi-socket pooling, Go's Transport automatically discards only the failed
 	// socket without tearing down healthy keep-alive pools to Center or other dispatch nodes.
 	return a.getAPIClient().Do(req)
+}
+
+func (a *Agent) closeAPIIdleConnections() {
+	if cli := a.getAPIClient(); cli != nil {
+		if tr, ok := cli.Transport.(*http.Transport); ok {
+			tr.CloseIdleConnections()
+		}
+	}
 }
 
 func (a *Agent) nextStreamClient() *http.Client {
@@ -1279,15 +1313,15 @@ func (a *Agent) applyDirective(dir *protocol.ReceiverDirective, legacyAllowed []
 	a.dirMu.Unlock()
 
 	if dir != nil {
-		if a.adaptive != nil {
-			a.adaptive.Configure(dir.ConcurrencyMode, dir.MaxConcurrent, dir.SuggestedStreamCap)
+		effRateMBps := dir.RateLimitMBps
+		if effRateMBps <= 0 {
+			effRateMBps = a.cfg.RateLimitMBps
 		}
 		if a.limiter != nil {
-			effRateMBps := dir.RateLimitMBps
-			if effRateMBps <= 0 {
-				effRateMBps = a.cfg.RateLimitMBps
-			}
 			a.limiter.SetRate(int64(effRateMBps * 1024 * 1024))
+		}
+		if a.adaptive != nil {
+			a.adaptive.Configure(dir.ConcurrencyMode, dir.MaxConcurrent, dir.SuggestedStreamCap, dir.EffectiveTargetBandwidthMbps(), effRateMBps)
 		}
 	}
 
@@ -1295,6 +1329,7 @@ func (a *Agent) applyDirective(dir *protocol.ReceiverDirective, legacyAllowed []
 		a.invalidateDiskWritableCache()
 		nextActive := a.activeProjectIDs()
 		a.discMu.Lock()
+		a.discGen++
 		a.discCache = make(map[string]cachedDiscover)
 		a.discMu.Unlock()
 		if a.logger != nil {
@@ -1648,14 +1683,17 @@ func (a *Agent) scanAllProjects(ctx context.Context) {
 }
 
 var (
-	discoverCacheTTL         = 10 * time.Second
+	discoverCacheTTL         = 30 * time.Second
 	discoverFailRetryBackoff = 10 * time.Second
 	discoverStaleFallbackTTL = 10 * time.Minute
 	heartbeatAttemptTimeout  = 6 * time.Second
+	solePeerClaimCooldown    = 2 * time.Second
+	batchAckRPCTimeout       = 10 * time.Second
 )
 
 func (a *Agent) invalidateDiscover(projectID string) {
 	a.discMu.Lock()
+	a.discGen++
 	delete(a.discCache, projectID)
 	a.discMu.Unlock()
 }
@@ -1707,14 +1745,37 @@ func computeDiscoverStaleUntil(now time.Time, resp *protocol.DiscoverResp) time.
 func (a *Agent) discoverCached(ctx context.Context, projectID string) (*protocol.DiscoverResp, error) {
 	now := time.Now()
 	a.discMu.Lock()
-	if ent, ok := a.discCache[projectID]; ok && now.Before(ent.expiresAt) && ent.resp != nil && len(ent.resp.Candidates) > 0 {
-		resp := ent.resp
-		a.discMu.Unlock()
-		return resp, nil
+	if ent, ok := a.discCache[projectID]; ok && ent.resp != nil && len(ent.resp.Candidates) > 0 {
+		if now.Before(ent.expiresAt) {
+			resp := ent.resp
+			a.discMu.Unlock()
+			return resp, nil
+		}
+		// Stale-while-revalidate: when a periodic TTL expires while candidates are still actively
+		// serving files (expiresAt != zero) and JWTs are unexpired, serve immediately so a slow or
+		// CGNAT-blackholed Center TLS handshake NEVER stalls dispatchLoop, and refresh in background.
+		if !ent.expiresAt.IsZero() && now.Before(ent.staleUntil) {
+			resp := ent.resp
+			if !ent.refreshing && ctx.Err() == nil {
+				ent.refreshing = true
+				a.discCache[projectID] = ent
+				expectedGen := ent.gen
+				a.discMu.Unlock()
+				a.bgWG.Add(1)
+				go func() {
+					defer a.bgWG.Done()
+					a.refreshDiscoverAsync(ctx, projectID, expectedGen)
+				}()
+				return resp, nil
+			}
+			a.discMu.Unlock()
+			return resp, nil
+		}
 	}
+	startGen := a.discGen
 	a.discMu.Unlock()
 
-	disc, err := a.discover(ctx, projectID)
+	disc, err := a.discoverWithFreshRetry(ctx, projectID)
 	if err != nil {
 		now = time.Now()
 		a.discMu.Lock()
@@ -1724,6 +1785,7 @@ func (a *Agent) discoverCached(ctx context.Context, projectID string) (*protocol
 				nextRetry = cur.staleUntil
 			}
 			cur.expiresAt = nextRetry
+			cur.refreshing = false
 			a.discCache[projectID] = cur
 			resp := cur.resp
 			a.discMu.Unlock()
@@ -1736,21 +1798,66 @@ func (a *Agent) discoverCached(ctx context.Context, projectID string) (*protocol
 		a.discMu.Unlock()
 		return nil, err
 	}
+	fetched := time.Now()
+	a.discMu.Lock()
+	if a.discGen == startGen {
+		if len(disc.Candidates) > 0 {
+			a.discCache[projectID] = cachedDiscover{
+				resp:       disc,
+				expiresAt:  fetched.Add(discoverCacheTTL),
+				staleUntil: computeDiscoverStaleUntil(fetched, disc),
+				gen:        startGen,
+			}
+		} else {
+			delete(a.discCache, projectID)
+		}
+	}
+	a.discMu.Unlock()
+	return disc, nil
+}
+
+func (a *Agent) refreshDiscoverAsync(ctx context.Context, projectID string, expectedGen uint64) {
+	disc, err := a.discoverWithFreshRetry(ctx, projectID)
+	now := time.Now()
+	a.discMu.Lock()
+	defer a.discMu.Unlock()
+	cur, ok := a.discCache[projectID]
+	if !ok || cur.gen != expectedGen || a.discGen != expectedGen {
+		return
+	}
+	if err != nil {
+		nextRetry := now.Add(discoverFailRetryBackoff)
+		if nextRetry.After(cur.staleUntil) {
+			nextRetry = cur.staleUntil
+		}
+		cur.expiresAt = nextRetry
+		cur.refreshing = false
+		a.discCache[projectID] = cur
+		if a.logger != nil {
+			a.logger.Warn("background discover refresh failed, keeping unexpired cached candidates",
+				"project", projectID, "candidates", len(cur.resp.Candidates), "err", err)
+		}
+		return
+	}
 	if len(disc.Candidates) > 0 {
-		fetched := time.Now()
-		a.discMu.Lock()
 		a.discCache[projectID] = cachedDiscover{
 			resp:       disc,
-			expiresAt:  fetched.Add(discoverCacheTTL),
-			staleUntil: computeDiscoverStaleUntil(fetched, disc),
+			expiresAt:  now.Add(discoverCacheTTL),
+			staleUntil: computeDiscoverStaleUntil(now, disc),
+			gen:        expectedGen,
 		}
-		a.discMu.Unlock()
 	} else {
-		a.discMu.Lock()
 		delete(a.discCache, projectID)
-		a.discMu.Unlock()
 	}
-	return disc, nil
+}
+
+func (a *Agent) discoverWithFreshRetry(ctx context.Context, projectID string) (*protocol.DiscoverResp, error) {
+	disc, err := a.discover(ctx, projectID)
+	if err != nil && ctx.Err() == nil && !isHTTPStatusError(err) {
+		a.closeAPIIdleConnections()
+		disc, err = a.discover(ctx, projectID)
+	}
+	return disc, err
 }
 
 // mediaAffinityKey delegates to transfer.MediaAffinityKey so dispatch nodes and receiver nodes
@@ -2029,7 +2136,7 @@ func (a *Agent) scanProjectWithLimit(ctx context.Context, projectID string, maxS
 
 	totalClaimed := 0
 	skippedThrottled := 0
-	for idx, cand := range disc.Candidates {
+	for _, cand := range disc.Candidates {
 		if a.isPeerDead(cand.ANodeID) {
 			continue
 		}
@@ -2074,28 +2181,48 @@ func (a *Agent) scanProjectWithLimit(ctx context.Context, projectID string, maxS
 
 			claimed, status, err := a.claimBatchFromA(ctx, cand, projectID, availDisk, disc.LeaseTTLSec, reserved)
 			if err != nil {
-				releaseSlots(reserved)
-				a.markPeerDead(cand.ANodeID, 15*time.Second)
-				a.logger.Warn("claim from dispatch node failed, isolating unreachable peer", "a_node", cand.ANodeID, "err", err)
-				// Only apply backoff/adaptive error if no other healthy candidates remain in this scan.
 				hasHealthyOther := false
-				for _, other := range disc.Candidates[idx+1:] {
-					if !a.isPeerDead(other.ANodeID) {
+				for _, other := range disc.Candidates {
+					if other.ANodeID == cand.ANodeID {
+						continue
+					}
+					if !a.isPeerDead(other.ANodeID) && !a.isPeerThrottled(other.ANodeID) {
 						hasHealthyOther = true
 						break
 					}
 				}
-				if !hasHealthyOther {
-					a.adaptive.RecordError()
-					timer := time.NewTimer(1 * time.Second)
-					select {
-					case <-ctx.Done():
-						timer.Stop()
-						return totalClaimed
-					case <-timer.C:
-					}
+				// Sole reachable peer hit a transport error (e.g. stale keep-alive or CGNAT TLS
+				// blackhole): evict idle sockets and retry ONCE on a fresh 5-tuple before backing off.
+				if !hasHealthyOther && status == 0 && ctx.Err() == nil {
+					a.closeAPIIdleConnections()
+					claimed, status, err = a.claimBatchFromA(ctx, cand, projectID, availDisk, disc.LeaseTTLSec, reserved)
 				}
-				break
+				if err != nil {
+					releaseSlots(reserved)
+					if hasHealthyOther {
+						a.markPeerDead(cand.ANodeID, 15*time.Second)
+						a.logger.Warn("claim from dispatch node failed, isolating unreachable peer", "a_node", cand.ANodeID, "err", err)
+					} else {
+						a.markPeerDead(cand.ANodeID, solePeerClaimCooldown)
+						a.logger.Warn("claim from sole dispatch node failed after fresh-socket retry, short cooldown",
+							"a_node", cand.ANodeID, "cooldown", solePeerClaimCooldown, "err", err)
+						a.adaptive.RecordError()
+						pause := 500 * time.Millisecond
+						if solePeerClaimCooldown > 0 && solePeerClaimCooldown/4 < pause {
+							pause = solePeerClaimCooldown / 4
+						}
+						if pause > 0 {
+							timer := time.NewTimer(pause)
+							select {
+							case <-ctx.Done():
+								timer.Stop()
+								return totalClaimed
+							case <-timer.C:
+							}
+						}
+					}
+					break
+				}
 			}
 			a.clearPeerDead(cand.ANodeID)
 			a.clearAckPeerBackoff(cand.PublicAddr)
@@ -2226,8 +2353,8 @@ func (a *Agent) availableDiskFor(dir string) uint64 {
 }
 
 var (
-	discoverRPCTimeout = 12 * time.Second
-	claimRPCTimeout    = 12 * time.Second
+	discoverRPCTimeout = 8 * time.Second
+	claimRPCTimeout    = 8 * time.Second
 )
 
 func (a *Agent) discover(ctx context.Context, projectID string) (*protocol.DiscoverResp, error) {
@@ -2247,7 +2374,7 @@ func (a *Agent) discover(ctx context.Context, projectID string) (*protocol.Disco
 	}
 	defer resp.Body.Close()
 	if resp.StatusCode != http.StatusOK {
-		return nil, fmt.Errorf("discover returned HTTP %d", resp.StatusCode)
+		return nil, &httpStatusError{op: "discover", code: resp.StatusCode}
 	}
 	var out protocol.DiscoverResp
 	if err := json.NewDecoder(resp.Body).Decode(&out); err != nil {
@@ -3375,7 +3502,7 @@ func (a *Agent) ackFlushLoop(ctx context.Context) {
 	}
 }
 
-func (a *Agent) sendBatchAck(ctx context.Context, publicAddr string, acks []PendingAck) ([]string, bool, error) {
+func (a *Agent) sendBatchAck(ctx context.Context, publicAddr string, acks []PendingAck) ([]string, bool, int, error) {
 	items := make([]protocol.BatchAckItem, len(acks))
 	for i, ak := range acks {
 		items[i] = protocol.BatchAckItem{
@@ -3393,25 +3520,25 @@ func (a *Agent) sendBatchAck(ctx context.Context, publicAddr string, acks []Pend
 	u := strings.TrimRight(publicAddr, "/") + "/api/v1/files/batch-ack"
 	req, err := http.NewRequestWithContext(ctx, http.MethodPost, u, bytes.NewReader(body))
 	if err != nil {
-		return nil, false, err
+		return nil, false, 0, err
 	}
 	req.Header.Set("Content-Type", "application/json")
 
 	resp, err := a.doAPI(req)
 	if err != nil {
-		return nil, false, err
+		return nil, false, 0, err
 	}
 	defer resp.Body.Close()
 
 	if resp.StatusCode == http.StatusNotFound || resp.StatusCode == http.StatusMethodNotAllowed {
-		return nil, true, nil // fallback to legacy single ACK
+		return nil, true, resp.StatusCode, nil // fallback to legacy single ACK
 	}
 	if resp.StatusCode != http.StatusOK {
-		return nil, false, fmt.Errorf("batch-ack returned HTTP %d", resp.StatusCode)
+		return nil, false, resp.StatusCode, fmt.Errorf("batch-ack returned HTTP %d", resp.StatusCode)
 	}
 	var out protocol.BatchAckResp
 	if err := json.NewDecoder(resp.Body).Decode(&out); err != nil {
-		return nil, false, err
+		return nil, false, resp.StatusCode, err
 	}
 	doneIDs := make([]string, 0, len(out.Results))
 	for _, r := range out.Results {
@@ -3427,7 +3554,7 @@ func (a *Agent) sendBatchAck(ctx context.Context, publicAddr string, acks []Pend
 			a.logger.Warn("batch-ack item not confirmed", "file_id", r.FileID, "status", r.Status, "err", r.Error)
 		}
 	}
-	return doneIDs, false, nil
+	return doneIDs, false, http.StatusOK, nil
 }
 
 func (a *Agent) clearAckPeerBackoff(pubAddr string) {
@@ -3536,9 +3663,15 @@ func (a *Agent) flushPendingAcks(ctx context.Context) {
 					end = len(items)
 				}
 				chunk := items[start:end]
-				reqCtx, cancel := context.WithTimeout(ctx, 20*time.Second)
-				doneIDs, fallback, err := a.sendBatchAck(reqCtx, addr, chunk)
+				reqCtx, cancel := context.WithTimeout(ctx, batchAckRPCTimeout)
+				doneIDs, fallback, status, err := a.sendBatchAck(reqCtx, addr, chunk)
 				cancel()
+				if err != nil && status == 0 && ctx.Err() == nil {
+					a.closeAPIIdleConnections()
+					retryCtx, retryCancel := context.WithTimeout(ctx, batchAckRPCTimeout)
+					doneIDs, fallback, _, err = a.sendBatchAck(retryCtx, addr, chunk)
+					retryCancel()
+				}
 				if err != nil {
 					peerFailed = true
 					a.logger.Warn("batch-ack failed, backing off unreachable dispatch peer", "public_addr", addr, "count", len(chunk), "err", err)
