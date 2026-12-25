@@ -284,6 +284,14 @@ func ClassifyNetProfile(prev NetProfileSnapshot, obs NetObservation, targetBwMbp
 		out.CandidateProfile = ""
 		out.CandidateStreak = 0
 		out.LastWindowAt = now
+	} else if out.Profile == NetProfileCGNATFragile && !probeFast &&
+		(out.ActiveProtocol == StreamProtoH2Pooled || (out.EgressPortSamples >= 4 && out.EgressPortSpan > 0 && out.EgressPortSpan <= 4096)) {
+		// Control-theory anti-oscillation guard: once cgnat_fragile mitigation (h2_pooled / sticky)
+		// cures passive handshake/stall symptoms on the same CGNAT egress IP, do NOT exit back to
+		// standard (h1) solely because symptoms vanished under mitigation! Only an egress IP change
+		// (handled above) or an explicit active 3s probe (probeFast) exits cgnat_fragile.
+		out.CandidateProfile = ""
+		out.CandidateStreak = 0
 	} else {
 		// Advance hysteresis streak at most once per netProfileWindowInterval so 2s heartbeats
 		// cannot prematurely flip profiles during a brief spike.

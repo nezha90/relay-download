@@ -89,9 +89,10 @@ type Agent struct {
 	makeClaimCli  func() *http.Client
 	hbClient      *http.Client
 	sseClient     *http.Client
-	streamMu            sync.RWMutex
-	streamClients       []*http.Client
-	makeStreamCli       func() *http.Client
+	streamMu             sync.RWMutex
+	streamClients        []*http.Client
+	streamSlotEvictAt    []time.Time
+	makeStreamCli        func() *http.Client
 	streamSpec           streamTransportSpec
 	streamProtoWasLocked bool
 	lastProtoSwitchAt    time.Time
@@ -593,9 +594,12 @@ func buildStreamClientsForSpec(cfg *Config, baseTLS *tls.Config, spec streamTran
 					ReadBufferSize:        1 << 20,
 					WriteBufferSize:       256 << 10,
 					HTTP2: &http.HTTP2Config{
-						MaxReadFrameSize:              512 << 10,
-						MaxReceiveBufferPerConnection: 16 << 20,
-						MaxReceiveBufferPerStream:     4 << 20,
+						MaxReadFrameSize:              1 << 20,
+						MaxReceiveBufferPerConnection: 32 << 20,
+						MaxReceiveBufferPerStream:     8 << 20,
+						SendPingTimeout:               8 * time.Second,
+						PingTimeout:                   3 * time.Second,
+						WriteByteTimeout:              5 * time.Second,
 					},
 				},
 			}
@@ -784,6 +788,7 @@ func (a *Agent) applyNetPolicy(pol *protocol.NetPolicy) {
 	oldClients := a.streamClients
 	oldSpec := a.streamSpec
 	a.streamClients = newClients
+	a.streamSlotEvictAt = make([]time.Time, len(newClients))
 	a.makeStreamCli = newMake
 	a.streamSpec = desired
 	if desired.protocol != oldSpec.protocol {
@@ -803,6 +808,69 @@ func (a *Agent) applyNetPolicy(pol *protocol.NetPolicy) {
 			"sticky", desired.stickyKeepAlive,
 		)
 	}
+}
+
+var (
+	h2SlotEvictCooldown = 15 * time.Second
+	streamStallTimeout  = 8 * time.Second
+	streamWatchdogTick  = 1 * time.Second
+)
+
+// evictStalledStreamClient replaces ONLY the single stalled h2_pooled client slot when the
+// 8s stall watchdog fires, so a CGNAT-blackholed HTTP/2 TCP connection (where Go only sends
+// RST_STREAM without closing the dead underlying TCP socket) is immediately isolated and
+// replaced without disturbing any healthy sibling H2 connections.
+func (a *Agent) evictStalledStreamClient(stalled *http.Client) bool {
+	if a == nil || stalled == nil {
+		return false
+	}
+	now := time.Now()
+	a.streamMu.RLock()
+	if a.streamSpec.protocol != protocol.StreamProtoH2Pooled || a.makeStreamCli == nil {
+		a.streamMu.RUnlock()
+		return false
+	}
+	idx := -1
+	for i, c := range a.streamClients {
+		if c == stalled {
+			idx = i
+			break
+		}
+	}
+	if idx < 0 {
+		a.streamMu.RUnlock()
+		return false
+	}
+	if idx < len(a.streamSlotEvictAt) && !a.streamSlotEvictAt[idx].IsZero() && now.Sub(a.streamSlotEvictAt[idx]) < h2SlotEvictCooldown {
+		a.streamMu.RUnlock()
+		return false
+	}
+	makeFn := a.makeStreamCli
+	a.streamMu.RUnlock()
+
+	fresh := makeFn()
+
+	a.streamMu.Lock()
+	if a.streamSpec.protocol != protocol.StreamProtoH2Pooled || idx >= len(a.streamClients) || a.streamClients[idx] != stalled {
+		a.streamMu.Unlock()
+		return false
+	}
+	if len(a.streamSlotEvictAt) < len(a.streamClients) {
+		a.streamSlotEvictAt = make([]time.Time, len(a.streamClients))
+	}
+	if !a.streamSlotEvictAt[idx].IsZero() && now.Sub(a.streamSlotEvictAt[idx]) < h2SlotEvictCooldown {
+		a.streamMu.Unlock()
+		return false
+	}
+	a.streamClients[idx] = fresh
+	a.streamSlotEvictAt[idx] = now
+	a.streamMu.Unlock()
+
+	retireStreamClients([]*http.Client{stalled})
+	if a.logger != nil {
+		a.logger.Warn("evicted stalled h2_pooled stream transport slot", "slot", idx)
+	}
+	return true
 }
 
 func (a *Agent) nextStreamClient() *http.Client {
@@ -3579,7 +3647,7 @@ func (a *Agent) fetchRangeWithRetry(ctx context.Context, dl ActiveDownload, f *o
 		lastActivity.Store(attemptStart.UnixNano())
 		watchDone := make(chan struct{})
 		go func() {
-			t := time.NewTicker(1 * time.Second)
+			t := time.NewTicker(streamWatchdogTick)
 			defer t.Stop()
 			for {
 				select {
@@ -3588,7 +3656,7 @@ func (a *Agent) fetchRangeWithRetry(ctx context.Context, dl ActiveDownload, f *o
 				case <-reqCtx.Done():
 					return
 				case <-t.C:
-					if time.Since(time.Unix(0, lastActivity.Load())) > 8*time.Second {
+					if time.Since(time.Unix(0, lastActivity.Load())) > streamStallTimeout {
 						watchdogCanceled.Store(true)
 						reqCancel()
 						return
@@ -3615,12 +3683,15 @@ func (a *Agent) fetchRangeWithRetry(ctx context.Context, dl ActiveDownload, f *o
 		if a.netTracker != nil {
 			a.netTracker.RecordStreamAttempt(time.Now())
 		}
-		written, status, streamErr := a.streamRangeOnce(reqCtx, ctx, dl.ANodeID, u, dl.LeaseToken, f, cur, end, subMem, &lastActivity, &bodyStart, &attemptBytes)
+		written, status, streamErr, usedCli := a.streamRangeOnce(reqCtx, ctx, dl.ANodeID, u, dl.LeaseToken, f, cur, end, subMem, &lastActivity, &bodyStart, &attemptBytes)
 		close(watchDone)
 		reqCancel()
 		a.streamGate.Release()
-		if watchdogCanceled.Load() && a.netTracker != nil {
-			a.netTracker.RecordStallEvict(time.Now())
+		if streamErr != nil && watchdogCanceled.Load() {
+			if a.netTracker != nil {
+				a.netTracker.RecordStallEvict(time.Now())
+			}
+			a.evictStalledStreamClient(usedCli)
 		}
 
 		if written > 0 {
@@ -3662,10 +3733,10 @@ func (a *Agent) fetchRangeWithRetry(ctx context.Context, dl ActiveDownload, f *o
 	return 0, fmt.Errorf("range %d-%d exhausted retries at offset %d", start, end, cur)
 }
 
-func (a *Agent) streamRangeOnce(ctx, parentCtx context.Context, aNodeID, streamURL, leaseToken string, f *os.File, start, end int64, memBuf []byte, lastActivity, bodyStart, attemptBytes *atomic.Int64) (int64, int, error) {
+func (a *Agent) streamRangeOnce(ctx, parentCtx context.Context, aNodeID, streamURL, leaseToken string, f *os.File, start, end int64, memBuf []byte, lastActivity, bodyStart, attemptBytes *atomic.Int64) (int64, int, error, *http.Client) {
 	req, err := http.NewRequestWithContext(ctx, http.MethodGet, streamURL, nil)
 	if err != nil {
-		return 0, 0, err
+		return 0, 0, err, nil
 	}
 	req.Header.Set(protocol.HeaderLeaseToken, leaseToken)
 	req.Header.Set("Range", fmt.Sprintf("bytes=%d-%d", start, end))
@@ -3673,17 +3744,18 @@ func (a *Agent) streamRangeOnce(ctx, parentCtx context.Context, aNodeID, streamU
 		req.Header.Set(protocol.HeaderConnHint, hint)
 	}
 
-	resp, err := a.nextStreamClient().Do(a.withTLSTrace(req, parentCtx, aNodeID))
+	cli := a.nextStreamClient()
+	resp, err := cli.Do(a.withTLSTrace(req, parentCtx, aNodeID))
 	if err != nil {
-		return 0, 0, err
+		return 0, 0, err, cli
 	}
 	defer resp.Body.Close()
 
 	if resp.StatusCode != http.StatusPartialContent && !(start == 0 && resp.StatusCode == http.StatusOK) {
 		if resp.Header.Get(protocol.HeaderDraining) == "1" {
-			return 0, resp.StatusCode, errPeerDraining
+			return 0, resp.StatusCode, errPeerDraining, cli
 		}
-		return 0, resp.StatusCode, fmt.Errorf("range stream returned HTTP %d", resp.StatusCode)
+		return 0, resp.StatusCode, fmt.Errorf("range stream returned HTTP %d", resp.StatusCode), cli
 	}
 	nowNano := time.Now().UnixNano()
 	lastActivity.Store(nowNano)
@@ -3697,7 +3769,7 @@ func (a *Agent) streamRangeOnce(ctx, parentCtx context.Context, aNodeID, streamU
 	var written int64
 	for written < want {
 		if err := ctx.Err(); err != nil {
-			return written, resp.StatusCode, err
+			return written, resp.StatusCode, err, cli
 		}
 		toRead := len(buf)
 		if rem := want - written; int64(toRead) > rem {
@@ -3708,7 +3780,7 @@ func (a *Agent) streamRangeOnce(ctx, parentCtx context.Context, aNodeID, streamU
 			lastActivity.Store(time.Now().UnixNano())
 			if a.limiter != nil {
 				if err := a.limiter.Wait(ctx, nr); err != nil {
-					return written, resp.StatusCode, err
+					return written, resp.StatusCode, err, cli
 				}
 			}
 			nw, wErr := f.WriteAt(buf[:nr], start+written)
@@ -3721,29 +3793,43 @@ func (a *Agent) streamRangeOnce(ctx, parentCtx context.Context, aNodeID, streamU
 				a.adaptive.RecordBytes(int64(nw))
 			}
 			if wErr != nil {
-				return written, resp.StatusCode, wErr
+				return written, resp.StatusCode, wErr, cli
 			}
 			if nw != nr {
-				return written, resp.StatusCode, io.ErrShortWrite
+				return written, resp.StatusCode, io.ErrShortWrite, cli
 			}
 		}
 		if rErr == io.EOF {
 			if written < want {
-				return written, resp.StatusCode, io.ErrUnexpectedEOF
+				return written, resp.StatusCode, io.ErrUnexpectedEOF, cli
 			}
-			return written, resp.StatusCode, nil
+			return written, resp.StatusCode, nil, cli
 		}
 		if rErr != nil {
-			return written, resp.StatusCode, rErr
+			return written, resp.StatusCode, rErr, cli
 		}
 	}
-	return written, resp.StatusCode, nil
+	return written, resp.StatusCode, nil, cli
 }
 
 func (a *Agent) streamOnce(ctx context.Context, dl ActiveDownload, offset int64) (written int64, shaFromZero string, statusCode int, err error) {
 	if acqErr := a.streamGate.Acquire(ctx); acqErr != nil {
 		return 0, "", 0, acqErr
 	}
+	var usedCli *http.Client
+	var watchdogCanceled atomic.Bool
+	// Single-source-of-truth stall eviction hook covering EVERY error return path
+	// (cli.Do, reqCtx.Err, limiter.Wait, and mid-body resp.Body.Read unblock).
+	// Registered before streamGate.Release/reqCancel/close(watchDone) so LIFO runs it
+	// cleanly after the watchdog goroutine stops and the stream gate slot is freed.
+	defer func() {
+		if err != nil && watchdogCanceled.Load() {
+			if a.netTracker != nil {
+				a.netTracker.RecordStallEvict(time.Now())
+			}
+			a.evictStalledStreamClient(usedCli)
+		}
+	}()
 	defer a.streamGate.Release()
 
 	reqCtx, reqCancel := context.WithCancel(ctx)
@@ -3752,12 +3838,11 @@ func (a *Agent) streamOnce(ctx context.Context, dl ActiveDownload, offset int64)
 	var lastActivity atomic.Int64
 	var bodyStart atomic.Int64
 	var attemptBytes atomic.Int64
-	var watchdogCanceled atomic.Bool
 	lastActivity.Store(attemptStart.UnixNano())
 	watchDone := make(chan struct{})
 	defer close(watchDone)
 	go func() {
-		t := time.NewTicker(1 * time.Second)
+		t := time.NewTicker(streamWatchdogTick)
 		defer t.Stop()
 		for {
 			select {
@@ -3766,7 +3851,7 @@ func (a *Agent) streamOnce(ctx context.Context, dl ActiveDownload, offset int64)
 			case <-reqCtx.Done():
 				return
 			case <-t.C:
-				if time.Since(time.Unix(0, lastActivity.Load())) > 8*time.Second {
+				if time.Since(time.Unix(0, lastActivity.Load())) > streamStallTimeout {
 					watchdogCanceled.Store(true)
 					reqCancel()
 					return
@@ -3802,11 +3887,10 @@ func (a *Agent) streamOnce(ctx context.Context, dl ActiveDownload, offset int64)
 	if a.netTracker != nil {
 		a.netTracker.RecordStreamAttempt(time.Now())
 	}
-	resp, err := a.nextStreamClient().Do(a.withTLSTrace(req, ctx, dl.ANodeID))
+	cli := a.nextStreamClient()
+	usedCli = cli
+	resp, err := cli.Do(a.withTLSTrace(req, ctx, dl.ANodeID))
 	if err != nil {
-		if watchdogCanceled.Load() && a.netTracker != nil {
-			a.netTracker.RecordStallEvict(time.Now())
-		}
 		if ctx.Err() == nil && !watchdogCanceled.Load() {
 			a.adaptive.RecordError()
 		}
@@ -3858,9 +3942,6 @@ func (a *Agent) streamOnce(ctx context.Context, dl ActiveDownload, offset int64)
 
 	for {
 		if err := reqCtx.Err(); err != nil {
-			if watchdogCanceled.Load() && a.netTracker != nil {
-				a.netTracker.RecordStallEvict(time.Now())
-			}
 			return written, "", resp.StatusCode, err
 		}
 		nr, rErr := resp.Body.Read(buf)

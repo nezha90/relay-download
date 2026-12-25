@@ -223,4 +223,71 @@ func TestClassifyNetProfile_FastFlowStallEvictCGNATAndProtocolOverride(t *testin
 	if _, ok := NormalizeStreamProtocolOverride("quic"); ok {
 		t.Fatalf("expected invalid protocol 'quic' to be rejected")
 	}
+
+	// Control-theory anti-oscillation guard: once cgnat_fragile is active on h2_pooled and
+	// cures passive TLS/stall symptoms on the SAME egress IP, passive clean windows MUST NOT
+	// exit back to standard (preventing 33-min h2_pooled <-> h1 oscillation).
+	cur := snap
+	for i := 1; i <= 5; i++ {
+		cur = ClassifyNetProfile(cur, NetObservation{
+			Now:               t0.Add(time.Duration(i*70) * time.Second),
+			EgressIP:          "36.34.5.128",
+			EgressPortSpan:    1200,
+			EgressPortSamples: 20,
+			Telemetry: &NetTelemetry{
+				TLSAttempts:       10,
+				TLSTimeouts:       0,
+				SingleFlowP50Bps:  12 << 20,
+				SingleFlowSamples: 8,
+				HandshakeRTTP50Ms: 180,
+				StreamAttempts:    40,
+				StallEvictCount:   0,
+				ActiveSpeedBps:    80 << 20,
+				ActiveProtocol:    StreamProtoH2Pooled,
+			},
+		}, 1000)
+		if cur.Profile != NetProfileCGNATFragile {
+			t.Fatalf("h2_pooled mitigation curing passive symptoms must NOT oscillate out of cgnat_fragile (window %d): %+v", i, cur)
+		}
+	}
+
+	// Negative spec 1: explicit active 3s probe (ProbeCompleted=true) with clean wide-port telemetry
+	// MUST still be allowed to exit cgnat_fragile when operator forces re-evaluation.
+	probed := ClassifyNetProfile(cur, NetObservation{
+		Now:               t0.Add(7 * time.Minute),
+		EgressIP:          "36.34.5.128",
+		EgressPortSpan:    48000,
+		EgressPortSamples: 12,
+		Telemetry: &NetTelemetry{
+			TLSAttempts:       12,
+			TLSTimeouts:       0,
+			SingleFlowP50Bps:  15 << 20,
+			SingleFlowSamples: 6,
+			HandshakeRTTP50Ms: 120,
+			ActiveProtocol:    StreamProtoH2Pooled,
+			ProbeCompleted:    true,
+		},
+	}, 1000)
+	if probed.Profile != NetProfileStandard {
+		t.Fatalf("explicit 3s probe with clean wide-port telemetry must exit cgnat_fragile, got %+v", probed)
+	}
+
+	// Negative spec 2: egress IP rotation MUST reset cgnat_fragile and reclassify cleanly.
+	rotated := ClassifyNetProfile(cur, NetObservation{
+		Now:               t0.Add(8 * time.Minute),
+		EgressIP:          "36.34.88.1",
+		EgressPortSpan:    50000,
+		EgressPortSamples: 12,
+		Telemetry: &NetTelemetry{
+			TLSAttempts:       10,
+			TLSTimeouts:       0,
+			SingleFlowP50Bps:  15 << 20,
+			SingleFlowSamples: 6,
+			HandshakeRTTP50Ms: 100,
+			ActiveProtocol:    StreamProtoH2Pooled,
+		},
+	}, 1000)
+	if rotated.Profile != NetProfileStandard {
+		t.Fatalf("egress IP change must reset cgnat_fragile and reclassify cleanly, got %+v", rotated)
+	}
 }

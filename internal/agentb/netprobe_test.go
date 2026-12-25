@@ -225,8 +225,28 @@ func TestAgentApplyNetPolicyHotSwitchAndAntiFlapDwell(t *testing.T) {
 	h2Count := len(ag.streamClients)
 	tr0, _ := ag.streamClients[0].Transport.(*http.Transport)
 	ag.streamMu.RUnlock()
-	if h2Count != 10 || tr0 == nil || !tr0.ForceAttemptHTTP2 || tr0.HTTP2 == nil || tr0.HTTP2.MaxReceiveBufferPerConnection != 16<<20 {
-		t.Fatalf("expected 10 independent H2 transports with 16MiB conn window, got count=%d tr=%+v", h2Count, tr0)
+	if h2Count != 10 || tr0 == nil || !tr0.ForceAttemptHTTP2 || tr0.HTTP2 == nil || tr0.HTTP2.MaxReceiveBufferPerConnection != 32<<20 || tr0.HTTP2.SendPingTimeout != 8*time.Second || tr0.HTTP2.PingTimeout != 3*time.Second {
+		t.Fatalf("expected 10 independent H2 transports with 32MiB conn window & 8s/3s PING health check, got count=%d tr=%+v", h2Count, tr0)
+	}
+
+	// 1b. Stalled H2 slot eviction replaces ONLY the single stalled slot (preserving sibling 9 slots)
+	//     and respects per-slot cooldown so a transient hiccup never storms dials!
+	ag.streamMu.RLock()
+	slot3Before := ag.streamClients[3]
+	slot4Before := ag.streamClients[4]
+	ag.streamMu.RUnlock()
+	if !ag.evictStalledStreamClient(slot3Before) {
+		t.Fatalf("expected first eviction of stalled H2 slot 3 to succeed")
+	}
+	ag.streamMu.RLock()
+	slot3After := ag.streamClients[3]
+	slot4After := ag.streamClients[4]
+	ag.streamMu.RUnlock()
+	if slot3After == slot3Before || slot4After != slot4Before {
+		t.Fatalf("eviction must swap ONLY stalled slot 3 and preserve healthy sibling slot 4")
+	}
+	if ag.evictStalledStreamClient(slot3After) {
+		t.Fatalf("immediate 2nd eviction of same slot inside 15s cooldown must be rate-limited")
 	}
 
 	// 2. Immediate auto flip back to h1 inside 30-min dwell MUST be blocked!
@@ -254,9 +274,13 @@ func TestAgentApplyNetPolicyHotSwitchAndAntiFlapDwell(t *testing.T) {
 	}
 	ag.streamMu.RLock()
 	h1Tr, _ := ag.streamClients[0].Transport.(*http.Transport)
+	h1Cli0 := ag.streamClients[0]
 	ag.streamMu.RUnlock()
 	if h1Tr == nil || h1Tr.ForceAttemptHTTP2 || h1Tr.IdleConnTimeout != 25*time.Second || h1Tr.TLSClientConfig == nil || h1Tr.TLSClientConfig.NextProtos[0] != "http/1.1" {
 		t.Fatalf("expected h1 sticky transport with 25s idle timeout, got %+v", h1Tr)
+	}
+	if ag.evictStalledStreamClient(h1Cli0) {
+		t.Fatalf("evictStalledStreamClient must be a no-op under h1 protocol")
 	}
 
 	// 4. Un-pinning a locked stream protocol (locked -> auto) must ALSO bypass dwell immediately
@@ -409,5 +433,109 @@ func TestAdaptiveUpwardProbeSymmetryLargeFileErrorAndStreamUtil(t *testing.T) {
 	//    must NOT be treated as under-utilized idle queue!
 	if s3.EffectiveConcurrent <= s2.EffectiveConcurrent {
 		t.Fatalf("full streamGate utilization with 2 huge files should still probe upward: s2=%+v s3=%+v", s2, s3)
+	}
+}
+
+func TestStreamOnceMidBodyStallEvictsH2SlotAndRecordsStall(t *testing.T) {
+	oldStall := streamStallTimeout
+	oldTick := streamWatchdogTick
+	streamStallTimeout = 150 * time.Millisecond
+	streamWatchdogTick = 30 * time.Millisecond
+	defer func() {
+		streamStallTimeout = oldStall
+		streamWatchdogTick = oldTick
+	}()
+
+	dir := t.TempDir()
+	caCert := filepath.Join(dir, "ca.crt")
+	caKey := filepath.Join(dir, "ca.key")
+	if err := pki.InitCA(caCert, caKey, "stall-ca", 365); err != nil {
+		t.Fatalf("InitCA: %v", err)
+	}
+	srvCert := filepath.Join(dir, "srv.crt")
+	srvKey := filepath.Join(dir, "srv.key")
+	if err := pki.IssueCert(caCert, caKey, srvCert, srvKey, "edge", []string{"127.0.0.1"}, nil, 365); err != nil {
+		t.Fatalf("IssueCert: %v", err)
+	}
+	srvTLS, err := pki.ServerTLSConfig(srvCert, srvKey)
+	if err != nil {
+		t.Fatalf("ServerTLSConfig: %v", err)
+	}
+	srvTLS.NextProtos = []string{"h2", "http/1.1"}
+	cliTLS, err := pki.ClientTLSConfig(caCert)
+	if err != nil {
+		t.Fatalf("ClientTLSConfig: %v", err)
+	}
+
+	releaseSrv := make(chan struct{})
+	defer close(releaseSrv)
+	srv := httptest.NewUnstartedServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Length", "1048576")
+		w.WriteHeader(http.StatusOK)
+		_, _ = w.Write(make([]byte, 16384))
+		if fl, ok := w.(http.Flusher); ok {
+			fl.Flush()
+		}
+		select {
+		case <-r.Context().Done():
+		case <-releaseSrv:
+		}
+	}))
+	srv.TLS = srvTLS
+	srv.EnableHTTP2 = true
+	srv.StartTLS()
+	defer srv.Close()
+
+	wg := NewDynamicGate(16)
+	sg := NewDynamicGate(16)
+	ag := &Agent{
+		cfg:        &Config{NodeID: "b-stall", StreamConns: 16},
+		clientTLS:  cliTLS,
+		streamGate: sg,
+		workGate:   wg,
+		adaptive:   NewAdaptiveController(protocol.ConcurrencyAuto, 16, 16, 16, wg, sg),
+		netTracker: newNetTelemetryTracker(),
+	}
+	ag.applyNetPolicy(&protocol.NetPolicy{
+		Profile:        protocol.NetProfileCGNATFragile,
+		Mode:           protocol.NetProfileModeAuto,
+		StreamProtocol: protocol.StreamProtoH2Pooled,
+		H2PoolConns:    4,
+		ConnHint:       protocol.ConnHintSticky,
+	})
+
+	ag.streamMu.RLock()
+	slot0Before := ag.streamClients[0]
+	slot1Before := ag.streamClients[1]
+	ag.streamMu.RUnlock()
+
+	dl := ActiveDownload{
+		FileID:     "stall-file-1",
+		ANodeID:    "edge-test",
+		PublicAddr: srv.URL,
+		LeaseToken: "tok",
+		PartPath:   filepath.Join(dir, "part.bin"),
+		Size:       1048576,
+	}
+	written, _, statusCode, err := ag.streamOnce(context.Background(), dl, 0)
+	if err == nil {
+		t.Fatalf("expected mid-body stall error, got nil (written=%d status=%d)", written, statusCode)
+	}
+	if written == 0 {
+		t.Fatalf("expected initial 16KiB written before mid-body Read stall, got 0")
+	}
+	snap := ag.netTracker.Snapshot(time.Now(), 0, 16, 0, "cruising", protocol.StreamProtoH2Pooled)
+	if snap.StallEvictCount != 1 {
+		t.Fatalf("expected mid-body Read stall to record StallEvictCount=1, got %d", snap.StallEvictCount)
+	}
+	ag.streamMu.RLock()
+	slot0After := ag.streamClients[0]
+	slot1After := ag.streamClients[1]
+	ag.streamMu.RUnlock()
+	if slot0After == slot0Before {
+		t.Fatalf("expected stalled H2 slot 0 to be evicted after mid-body Read stall")
+	}
+	if slot1After != slot1Before {
+		t.Fatalf("healthy sibling H2 slot 1 must remain untouched")
 	}
 }
