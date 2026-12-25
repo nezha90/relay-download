@@ -149,7 +149,8 @@ type AdaptiveController struct {
 	minConc             int
 	maxCap              int
 	maxConcOverride     int
-	softMaxConc         int // >0 advisory profile ceiling when maxConcOverride == 0 (auto-breaks out >115% target BW)
+	softMaxConc         int  // >0 advisory profile ceiling when maxConcOverride == 0 (auto-breaks out >115% target BW)
+	smallH2Boost        bool // true on WorkloadSmall + h2_pooled: expands logical workGate ceiling while physical H2 TCP pool stays fixed
 	suggestedStreamCap  int
 	targetBandwidthMbps float64 // soft reference ceiling in Mbps (default 1000; 0 = disabled)
 	hardRateLimitMBps   float64 // effective hard rate limit in MiB/s (0 = unlimited)
@@ -388,7 +389,54 @@ func (c *AdaptiveController) effectiveCapLocked() int {
 			return c.maxCap
 		}
 	}
+	if c.smallH2Boost {
+		// Under h2_pooled, physical TCP connections are already hard-bounded by H2PoolConns (e.g. 10),
+		// so small-file workloads (<2 MiB) can safely multiplex higher logical concurrency to saturate 1 Gbps.
+		boosted := max(c.softMaxConc*4, 128)
+		if boosted > c.maxCap {
+			boosted = c.maxCap
+		}
+		return boosted
+	}
 	return c.softMaxConc
+}
+
+// SetWorkloadSmallH2Boost enables or disables logical concurrency expansion when running
+// small-file workloads (< 2 MiB) over an h2_pooled connection pool.
+func (c *AdaptiveController) SetWorkloadSmallH2Boost(enabled bool) {
+	if c == nil {
+		return
+	}
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	if c.smallH2Boost == enabled {
+		return
+	}
+	c.smallH2Boost = enabled
+	if c.mode != protocol.ConcurrencyAuto {
+		return
+	}
+	effCap := c.effectiveCapLocked()
+	effMin := c.effectiveMinLocked(effCap)
+	changed := false
+	if c.currentConc > effCap {
+		c.currentConc = effCap
+		changed = true
+	}
+	if c.currentConc < effMin {
+		c.currentConc = effMin
+		changed = true
+	}
+	if c.sweetSpot > effCap {
+		c.sweetSpot = effCap
+	}
+	if c.probePrevConc > effCap {
+		c.probePrevConc = effCap
+	}
+	if changed {
+		c.currentStreams = computeStreamLimit(c.currentConc, c.streamRatio, max(c.localMaxStreams, c.maxCap), c.suggestedStreamCap)
+		c.applyGatesLocked()
+	}
 }
 
 func (c *AdaptiveController) effectiveMinLocked(effCap int) int {

@@ -97,13 +97,16 @@ type Agent struct {
 	lastProtoSwitchAt    time.Time
 	lastTransportTuneAt  time.Time
 	netConnHint          string
-	streamIdx           atomic.Uint64
-	limiter             *transfer.RateLimiter
+	netProfileName       string
+	streamIdx            atomic.Uint64
+	limiter              *transfer.RateLimiter
 
-	workGate   *DynamicGate
-	streamGate *DynamicGate
-	adaptive   *AdaptiveController
-	netTracker *netTelemetryTracker
+	workGate      *DynamicGate
+	streamGate    *DynamicGate
+	companionGate *DynamicGate
+	adaptive      *AdaptiveController
+	netTracker    *netTelemetryTracker
+	workload      *workloadProfiler
 	wakeupCh   chan string
 	ackWakeCh  chan struct{}
 	hbWakeCh   chan struct{}
@@ -158,8 +161,9 @@ type Agent struct {
 	diskRRIdx atomic.Uint64
 	projRRIdx atomic.Uint64
 
-	activeCount     atomic.Int32
-	pendingAckCount atomic.Int64
+	activeCount      atomic.Int32
+	activeLargeCount atomic.Int32
+	pendingAckCount  atomic.Int64
 	hashRAMBytes    atomic.Int64
 	paused          atomic.Bool
 
@@ -373,10 +377,12 @@ func New(cfg *Config, logger *slog.Logger) (*Agent, error) {
 		streamClients:   streamClients,
 		makeStreamCli:   makeStreamCli,
 		streamSpec:      initSpec,
-		workGate:        workGate,
-		streamGate:      streamGate,
-		adaptive:        adaptive,
-		netTracker:      newNetTelemetryTracker(),
+		workGate:         workGate,
+		streamGate:       streamGate,
+		companionGate:    NewDynamicGate(maxCompanionFastLaneSlots),
+		adaptive:         adaptive,
+		netTracker:       newNetTelemetryTracker(),
+		workload:         newWorkloadProfiler(),
 		wakeupCh:        make(chan string, 256),
 		ackWakeCh:       make(chan struct{}, 1),
 		hbWakeCh:        make(chan struct{}, 1),
@@ -668,6 +674,13 @@ func (a *Agent) effectiveConnHint() string {
 	return h
 }
 
+func (a *Agent) activeNetProfile() string {
+	a.streamMu.RLock()
+	p := a.netProfileName
+	a.streamMu.RUnlock()
+	return p
+}
+
 func (a *Agent) activeStreamProtocol() string {
 	a.streamMu.RLock()
 	p := a.streamSpec.protocol
@@ -724,6 +737,9 @@ func (a *Agent) applyNetPolicy(pol *protocol.NetPolicy) {
 
 	a.streamMu.Lock()
 	a.netConnHint = hint
+	if pol != nil && pol.Profile != "" {
+		a.netProfileName = pol.Profile
+	}
 	if a.clientTLS == nil {
 		a.streamMu.Unlock()
 		return
@@ -1706,6 +1722,10 @@ func (a *Agent) adaptiveLoop(ctx context.Context) {
 			samples = 0
 			lastEval = now
 
+			if a.workload != nil {
+				tier, _ := a.workload.Classify(now)
+				a.adaptive.SetWorkloadSmallH2Boost(tier == WorkloadSmall && a.activeStreamProtocol() == protocol.StreamProtoH2Pooled)
+			}
 			snap := a.adaptive.EvaluateWithStreams(dt, windowInFlight, windowStreamInFlight, a.pendingAckCount.Load())
 			if snap.EffectiveConcurrent != prevLimit || snap.State != prevState {
 				if a.logger != nil {
@@ -1786,16 +1806,23 @@ func (a *Agent) resumePersistedDownloads(ctx context.Context) {
 		if err := a.workGate.Acquire(ctx); err != nil {
 			return
 		}
+		isLarge := dlCopy.Size >= workloadLargeMinBytes
+		if isLarge {
+			a.activeLargeCount.Add(1)
+		}
 		a.incProjectInFlight(dlCopy.ProjectID)
 		a.wg.Add(1)
-		go func() {
+		go func(large bool) {
 			defer func() {
+				if large {
+					a.activeLargeCount.Add(-1)
+				}
 				a.decProjectInFlight(dlCopy.ProjectID)
 				a.workGate.Release()
 				a.wg.Done()
 			}()
 			a.runDownload(ctx, dlCopy)
-		}()
+		}(isLarge)
 	}
 }
 
@@ -2524,11 +2551,18 @@ func (a *Agent) scanProjectWithLimit(ctx context.Context, projectID string, maxS
 			skippedThrottled++
 			continue
 		}
+		if a.workload != nil && cand.ReadyCount > 0 && cand.ReadyBytes > 0 {
+			a.workload.RecordQueueHint(time.Now(), cand.ReadyCount, cand.ReadyBytes)
+		}
 		for {
 			if ctx.Err() != nil {
 				return totalClaimed
 			}
-			limit := a.cfg.ClaimBatchSize
+			liveTier, liveRep := WorkloadUnknown, int64(0)
+			if a.workload != nil {
+				liveTier, liveRep = a.workload.Classify(time.Now())
+			}
+			limit := computeDynamicClaimBatch(a.cfg.ClaimBatchSize, cand.ReadyCount, cand.ReadyBytes, liveTier, liveRep)
 			if maxSlots > 0 {
 				rem := maxSlots - totalClaimed
 				if rem <= 0 {
@@ -2680,20 +2714,58 @@ func (a *Agent) scanProjectWithLimit(ctx context.Context, projectID string, maxS
 			}
 
 			totalClaimed += len(dls)
+			if a.workload != nil {
+				sizes := make([]int64, 0, len(dls))
+				for _, dl := range dls {
+					sizes = append(sizes, dl.Size)
+				}
+				a.workload.RecordClaimedSizes(time.Now(), sizes)
+			}
+			// Mixed-batch tiny companion fast-lane: when a batch contains BOTH normal/large media
+			// files (>256 KiB) and tiny companion files (<=256 KiB like .info.json / .vtt), route
+			// tiny companions through companionGate so their 200ms completion never drops primary
+			// workGate utilization and confuses AdaptiveController. Pure small-file batches stay on
+			// workGate normally so AdaptiveController sees full utilization.
+			// Pre-account all large files in this batch synchronously BEFORE launching goroutines
+			// so the first goroutine immediately observes the true concurrent large-file count
+			// when ElasticChunker divides streamGate budget (prevents initial-burst HDD over-chunking).
+			batchHasNonTiny := false
+			for _, dl := range dls {
+				if dl.Size > tinyCompanionMaxBytes {
+					batchHasNonTiny = true
+				}
+				if dl.Size >= workloadLargeMinBytes {
+					a.activeLargeCount.Add(1)
+				}
+			}
 			for i, dl := range dls {
 				holdsSlot := i < slotsHeld
-				if !holdsSlot {
+				useCompanionLane := false
+				if batchHasNonTiny && dl.Size > 0 && dl.Size <= tinyCompanionMaxBytes && a.companionGate != nil && a.companionGate.TryAcquire() {
+					useCompanionLane = true
+					if holdsSlot {
+						a.workGate.Release()
+						holdsSlot = false
+					}
+				} else if !holdsSlot {
 					// Rare whole-group overflow (e.g. paired metadata file when reserved==1):
 					// acquire an extra slot if free; otherwise run unslotted without over-releasing.
 					holdsSlot = a.workGate.TryAcquire()
 				}
+				isLarge := dl.Size >= workloadLargeMinBytes
 				a.incProjectInFlight(dl.ProjectID)
 				a.wg.Add(1)
-				go func(item ActiveDownload, releaseSlot bool) {
+				go func(item ActiveDownload, releaseWorkSlot, releaseCompSlot, decLarge bool) {
 					defer func() {
+						if decLarge {
+							a.activeLargeCount.Add(-1)
+						}
 						a.decProjectInFlight(item.ProjectID)
-						if releaseSlot {
+						if releaseWorkSlot {
 							a.workGate.Release()
+						}
+						if releaseCompSlot && a.companionGate != nil {
+							a.companionGate.Release()
 						}
 						a.wg.Done()
 						// Immediately check for more queued files on completion.
@@ -2704,7 +2776,7 @@ func (a *Agent) scanProjectWithLimit(ctx context.Context, projectID string, maxS
 						}
 					}()
 					a.runDownload(ctx, item)
-				}(dl, holdsSlot)
+				}(dl, holdsSlot, useCompanionLane, isLarge)
 			}
 
 			if len(claimed) < reserved {
@@ -2881,8 +2953,22 @@ func (a *Agent) runDownload(ctx context.Context, dl ActiveDownload) {
 		backoff       = 100 * time.Millisecond
 	)
 
-	chunkThreshold := int64(a.cfg.ChunkThresholdMB) << 20
-	useChunked := a.cfg.ChunkConcurrency > 1 && dl.Size > 0 && dl.Size >= chunkThreshold
+	activeDisks := len(a.enabledDestDirsFor(dl.ProjectID))
+	streamLim := 0
+	if a.streamGate != nil {
+		streamLim = a.streamGate.Limit()
+	}
+	chunkWorkers := computeElasticChunkWorkers(
+		dl.Size,
+		a.cfg.ChunkConcurrency,
+		a.cfg.ChunkSizeMB,
+		a.cfg.ChunkThresholdMB,
+		streamLim,
+		int(a.activeLargeCount.Load()),
+		activeDisks,
+		a.activeNetProfile(),
+	)
+	useChunked := chunkWorkers > 1
 	bitmapPath := dl.PartPath + ".bitmap"
 	if useChunked {
 		// If a prior single-stream partial file exists WITHOUT a chunk bitmap, preserve single-stream resume compatibility.
@@ -2894,7 +2980,7 @@ func (a *Agent) runDownload(ctx context.Context, dl ActiveDownload) {
 	}
 
 	if useChunked {
-		pipelinedSHA, statusCode, chunkErr := a.downloadChunked(ctx, dl)
+		pipelinedSHA, statusCode, chunkErr := a.downloadChunked(ctx, dl, chunkWorkers)
 		if chunkErr != nil {
 			if ctx.Err() != nil {
 				// Preserve .part and .part.bitmap so restart resumes only unfinished chunks!
@@ -3126,7 +3212,13 @@ func (a *Agent) runDownload(ctx context.Context, dl ActiveDownload) {
 		CreatedAt:  time.Now().UTC(),
 	}
 	_ = a.store.CompleteActiveAndQueueAck(dl.FileID, ack)
-	if a.pendingAckCount.Add(1) >= int64(a.cfg.AckBatchSize) {
+	ackThresh := a.cfg.AckBatchSize
+	if a.workload != nil {
+		if tier, _ := a.workload.Classify(time.Now()); tier == WorkloadSmall && ackThresh < maxDynamicAckBatch {
+			ackThresh = maxDynamicAckBatch
+		}
+	}
+	if a.pendingAckCount.Add(1) >= int64(ackThresh) {
 		a.triggerAckFlush()
 	}
 
@@ -3149,10 +3241,10 @@ func effectiveChunkSize(fileSize int64, baseMB int) int64 {
 		base = 4 << 20
 	}
 	switch {
-	case fileSize >= 4<<30 && base < 32<<20:
-		return 32 << 20 // >= 4 GiB (up to 100s of GiB): 32 MiB chunks
-	case fileSize >= 256<<20 && base < 16<<20:
-		return 16 << 20 // 256 MiB .. 4 GiB: 16 MiB chunks
+	case fileSize >= workloadHugeMinBytes && base < 32<<20:
+		return 32 << 20 // >= 2 GiB (up to 100s of GiB): 32 MiB sequential chunks
+	case fileSize >= workloadLargeMinBytes && base < 16<<20:
+		return 16 << 20 // 100 MiB .. 2 GiB: 16 MiB sequential chunks
 	default:
 		return base
 	}
@@ -3237,7 +3329,7 @@ func (cb *chunkBitmap) close() {
 	}
 }
 
-func (a *Agent) downloadChunked(ctx context.Context, dl ActiveDownload) (string, int, error) {
+func (a *Agent) downloadChunked(ctx context.Context, dl ActiveDownload, workers int) (string, int, error) {
 	chunkSize := effectiveChunkSize(dl.Size, a.cfg.ChunkSizeMB)
 	numChunks := int((dl.Size + chunkSize - 1) / chunkSize)
 	bitmapPath := dl.PartPath + ".bitmap"
@@ -3356,7 +3448,9 @@ func (a *Agent) downloadChunked(ctx context.Context, dl ActiveDownload) (string,
 		}()
 	}
 
-	workers := a.cfg.ChunkConcurrency
+	if workers < 1 {
+		workers = 1
+	}
 	if workers > pendingCount {
 		workers = pendingCount
 	}
@@ -4059,7 +4153,12 @@ func (a *Agent) flushPendingAcks(ctx context.Context) {
 		allDone   []string
 		peerWG    sync.WaitGroup
 	)
-	const maxChunk = 64
+	maxChunk := 64
+	if a.workload != nil {
+		if tier, _ := a.workload.Classify(now); tier == WorkloadSmall {
+			maxChunk = maxDynamicAckBatch
+		}
+	}
 	for pubAddr, group := range byAddr {
 		peerWG.Add(1)
 		go func(addr string, items []PendingAck) {
