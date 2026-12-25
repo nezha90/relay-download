@@ -652,6 +652,99 @@ func TestTargetBandwidthMbpsDefaultZeroUpdateAndDirective(t *testing.T) {
 	}
 }
 
+func TestCenterNetProfileClassificationEgressRingAndOperatorLock(t *testing.T) {
+	dir := t.TempDir()
+	caCert := filepath.Join(dir, "ca.crt")
+	caKey := filepath.Join(dir, "ca.key")
+	if err := pki.InitCA(caCert, caKey, "Test CA", 365); err != nil {
+		t.Fatalf("InitCA: %v", err)
+	}
+	srvCert := filepath.Join(dir, "center.crt")
+	srvKey := filepath.Join(dir, "center.key")
+	if err := pki.IssueCert(caCert, caKey, srvCert, srvKey, "center", []string{"127.0.0.1"}, nil, 365); err != nil {
+		t.Fatalf("IssueCert: %v", err)
+	}
+	srv, err := New(&Config{
+		Listen:       "127.0.0.1:0",
+		TLSCert:      srvCert,
+		TLSKey:       srvKey,
+		CACert:       caCert,
+		DBPath:       filepath.Join(dir, "center.db"),
+		ReleasesDir:  filepath.Join(dir, "releases"),
+		JWTSecret:    "jwt-secret",
+		CenterSecret: "center-secret",
+		AdminToken:   "admin-secret-token-1234",
+	}, nil)
+	if err != nil {
+		t.Fatalf("New: %v", err)
+	}
+	defer srv.Shutdown(context.Background())
+	h := srv.routes()
+
+	doAdmin := func(method, path, body string) *httptest.ResponseRecorder {
+		req := httptest.NewRequest(method, path, strings.NewReader(body))
+		req.Header.Set(protocol.HeaderAdminToken, "admin-secret-token-1234")
+		req.Header.Set("Content-Type", "application/json")
+		rec := httptest.NewRecorder()
+		h.ServeHTTP(rec, req)
+		return rec
+	}
+
+	if rec := doAdmin(http.MethodPost, "/api/v1/admin/nodes", `{"id":"b-cgnat","name":"b-cgnat","role":"agent_b","token":"tok-cgnat"}`); rec.Code != http.StatusOK {
+		t.Fatalf("create b-cgnat: %d %s", rec.Code, rec.Body.String())
+	}
+
+	// Simulate 6 heartbeats from a 2048-port CGNAT block (ports 17500..18900) with 25% TLS handshake timeouts.
+	var lastResp protocol.HeartbeatResp
+	for i, port := range []string{"17500", "17800", "18100", "18400", "18700", "18900"} {
+		body := `{"node_id":"b-cgnat","net_telemetry":{"tls_attempts":20,"tls_timeouts":5,"tls_timeout_pct":25,"single_flow_p50_bps":12582912,"single_flow_samples":5,"handshake_rtt_p50_ms":180,"active_speed_bps":62914560,"sweet_spot":22,"adaptive_state":"cruising"}}`
+		req := httptest.NewRequest(http.MethodPost, "/api/v1/b/heartbeat", strings.NewReader(body))
+		req.RemoteAddr = "36.34.5.128:" + port
+		req.Header.Set(protocol.HeaderNodeID, "b-cgnat")
+		req.Header.Set(protocol.HeaderNodeToken, "tok-cgnat")
+		rec := httptest.NewRecorder()
+		h.ServeHTTP(rec, req)
+		if rec.Code != http.StatusOK {
+			t.Fatalf("hb %d: %d %s", i, rec.Code, rec.Body.String())
+		}
+		_ = json.Unmarshal(rec.Body.Bytes(), &lastResp)
+	}
+	if lastResp.Directive == nil || lastResp.Directive.NetPolicy == nil {
+		t.Fatalf("expected NetPolicy in ReceiverDirective, got %+v", lastResp.Directive)
+	}
+	if lastResp.Directive.NetPolicy.Profile != protocol.NetProfileCGNATFragile || lastResp.Directive.NetPolicy.WarmStartConc != 22 {
+		t.Fatalf("expected cgnat_fragile with warmStart=22, got %+v", lastResp.Directive.NetPolicy)
+	}
+
+	// Verify GET /api/v1/admin/nodes exposes net_snapshot with egress port span 1400.
+	listRec := doAdmin(http.MethodGet, "/api/v1/admin/nodes?role=agent_b", "")
+	var views []protocol.LiveNodeView
+	_ = json.Unmarshal(listRec.Body.Bytes(), &views)
+	if len(views) != 1 || views[0].NetSnapshot == nil || views[0].NetSnapshot.Profile != protocol.NetProfileCGNATFragile || views[0].NetSnapshot.EgressPortSpan != 1400 {
+		t.Fatalf("expected live view cgnat_fragile with port_span=1400, got %+v", views)
+	}
+
+	// Reject locking to "unknown".
+	if rec := doAdmin(http.MethodPut, "/api/v1/admin/nodes/b-cgnat", `{"net_profile_mode":"locked","net_profile":"unknown"}`); rec.Code != http.StatusBadRequest {
+		t.Fatalf("expected 400 when locking to unknown, got %d", rec.Code)
+	}
+	// Lock to standard -> subsequent CGNAT heartbeat MUST keep standard!
+	if rec := doAdmin(http.MethodPut, "/api/v1/admin/nodes/b-cgnat", `{"net_profile_mode":"locked","net_profile":"standard"}`); rec.Code != http.StatusOK {
+		t.Fatalf("lock standard failed: %d %s", rec.Code, rec.Body.String())
+	}
+	req := httptest.NewRequest(http.MethodPost, "/api/v1/b/heartbeat", strings.NewReader(`{"node_id":"b-cgnat","net_telemetry":{"tls_attempts":20,"tls_timeouts":8,"tls_timeout_pct":40}}`))
+	req.RemoteAddr = "36.34.5.128:19000"
+	req.Header.Set(protocol.HeaderNodeID, "b-cgnat")
+	req.Header.Set(protocol.HeaderNodeToken, "tok-cgnat")
+	rec := httptest.NewRecorder()
+	h.ServeHTTP(rec, req)
+	var lockedResp protocol.HeartbeatResp
+	_ = json.Unmarshal(rec.Body.Bytes(), &lockedResp)
+	if lockedResp.Directive.NetPolicy.Profile != protocol.NetProfileStandard || lockedResp.Directive.NetPolicy.Mode != protocol.NetProfileModeLocked {
+		t.Fatalf("locked standard must persist across CGNAT heartbeat: %+v", lockedResp.Directive.NetPolicy)
+	}
+}
+
 func TestWindowEntityStatsTracksRecentFailedAndLastFailedAt(t *testing.T) {
 	st, err := OpenStore(filepath.Join(t.TempDir(), "center.db"))
 	if err != nil {

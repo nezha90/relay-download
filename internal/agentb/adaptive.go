@@ -167,6 +167,8 @@ type AdaptiveController struct {
 	trimCooldownEpochs int
 	lowGoodputStreak   int
 	cliffStreak        int
+	warmStartApplied   bool
+	evaluatedOnce      bool
 }
 
 func NewAdaptiveController(mode string, localMaxConc, localMaxStreams, ackBatchSize int, workGate, streamGate *DynamicGate) *AdaptiveController {
@@ -394,6 +396,38 @@ func (c *AdaptiveController) applyGatesLocked() {
 	}
 }
 
+// ApplyWarmStartOnce gently overrides the initial 60% warm-start concurrency using Center's
+// learned sweetSpot / network-profile policy ONLY once before the first Evaluate epoch runs,
+// preventing fresh boots/OTA restarts from flooding CGNAT or lossy WAN links.
+func (c *AdaptiveController) ApplyWarmStartOnce(warmStartConc int) {
+	if c == nil || warmStartConc <= 0 {
+		return
+	}
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	if c.warmStartApplied || c.evaluatedOnce || c.mode != protocol.ConcurrencyAuto {
+		return
+	}
+	clamped := clampInt(warmStartConc, c.minConc, c.maxCap)
+	c.warmStartApplied = true
+	c.currentConc = clamped
+	c.sweetSpot = clamped
+	c.probePrevConc = clamped
+	c.currentStreams = computeStreamLimit(c.currentConc, c.streamRatio, max(c.localMaxStreams, c.maxCap), c.suggestedStreamCap)
+	c.applyGatesLocked()
+}
+
+// TelemetryStats returns smoothed live goodput, current sweetSpot, best peak Mbps, and state
+// for piggybacking on regular heartbeats to Center's network profiler.
+func (c *AdaptiveController) TelemetryStats() (ewmaBps int64, sweetSpot int, peakMbps float64, state string) {
+	if c == nil {
+		return 0, 0, 0, ""
+	}
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	return int64(c.ewmaGoodput), c.sweetSpot, c.bestGoodput * 8.0 / 1e6, c.state
+}
+
 func (c *AdaptiveController) Snapshot() AdaptiveSnapshot {
 	if c == nil {
 		return AdaptiveSnapshot{}
@@ -422,6 +456,7 @@ func (c *AdaptiveController) Evaluate(dt time.Duration, inFlight int, pendingAck
 
 	c.mu.Lock()
 	defer c.mu.Unlock()
+	c.evaluatedOnce = true
 
 	if c.mode == protocol.ConcurrencyManual {
 		c.currentConc = c.maxCap

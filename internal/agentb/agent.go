@@ -84,6 +84,7 @@ type Agent struct {
 	workGate   *DynamicGate
 	streamGate *DynamicGate
 	adaptive   *AdaptiveController
+	netTracker *netTelemetryTracker
 	wakeupCh   chan string
 	ackWakeCh  chan struct{}
 	hbWakeCh   chan struct{}
@@ -438,6 +439,7 @@ func New(cfg *Config, logger *slog.Logger) (*Agent, error) {
 		workGate:        workGate,
 		streamGate:      streamGate,
 		adaptive:        adaptive,
+		netTracker:      newNetTelemetryTracker(),
 		wakeupCh:        make(chan string, 256),
 		ackWakeCh:       make(chan struct{}, 1),
 		hbWakeCh:        make(chan struct{}, 1),
@@ -1385,6 +1387,9 @@ func (a *Agent) applyDirective(dir *protocol.ReceiverDirective, legacyAllowed []
 		}
 		if a.adaptive != nil {
 			a.adaptive.Configure(dir.ConcurrencyMode, dir.MaxConcurrent, dir.SuggestedStreamCap, dir.EffectiveTargetBandwidthMbps(), effRateMBps)
+			if dir.NetPolicy != nil && dir.NetPolicy.WarmStartConc > 0 {
+				a.adaptive.ApplyWarmStartOnce(dir.NetPolicy.WarmStartConc)
+			}
 		}
 	}
 
@@ -2538,7 +2543,7 @@ func (a *Agent) claimBatchFromA(ctx context.Context, cand protocol.DiscoverCandi
 	req.Header.Set("Content-Type", "application/json")
 	req.Header.Set("Authorization", "Bearer "+cand.AccessJWT)
 
-	resp, err := a.doClaim(req)
+	resp, err := a.doClaim(a.withTLSTrace(req, ctx, cand.ANodeID))
 	if err != nil {
 		return nil, 0, err
 	}
@@ -2582,7 +2587,7 @@ func (a *Agent) claimFromA(ctx context.Context, cand protocol.DiscoverCandidate,
 	req.Header.Set("Content-Type", "application/json")
 	req.Header.Set("Authorization", "Bearer "+cand.AccessJWT)
 
-	resp, err := a.doClaim(req)
+	resp, err := a.doClaim(a.withTLSTrace(req, ctx, cand.ANodeID))
 	if err != nil {
 		return nil, 0, err
 	}
@@ -2881,6 +2886,9 @@ func (a *Agent) runDownload(ctx context.Context, dl ActiveDownload) {
 	}
 
 	a.adaptive.RecordCompleted()
+	if a.netTracker != nil {
+		a.netTracker.RecordCompletedFile(time.Now(), dl.Size, time.Since(startTime))
+	}
 	a.logger.Info("download verified and committed", "file_id", dl.FileID, "project", dl.ProjectID, "target", targetPath, "size", dl.Size)
 }
 
@@ -3265,10 +3273,16 @@ func (a *Agent) fetchRangeWithRetry(ctx context.Context, dl ActiveDownload, f *o
 		if memBuf != nil {
 			subMem = memBuf[cur-start:]
 		}
-		written, status, streamErr := a.streamRangeOnce(reqCtx, u, dl.LeaseToken, f, cur, end, subMem, &lastActivity, &bodyStart, &attemptBytes)
+		if a.netTracker != nil {
+			a.netTracker.RecordStreamAttempt(time.Now())
+		}
+		written, status, streamErr := a.streamRangeOnce(reqCtx, dl.ANodeID, u, dl.LeaseToken, f, cur, end, subMem, &lastActivity, &bodyStart, &attemptBytes)
 		close(watchDone)
 		reqCancel()
 		a.streamGate.Release()
+		if watchdogCanceled.Load() && a.netTracker != nil {
+			a.netTracker.RecordStallEvict(time.Now())
+		}
 
 		if written > 0 {
 			a.recordPeerProgress(dl.ANodeID)
@@ -3309,7 +3323,7 @@ func (a *Agent) fetchRangeWithRetry(ctx context.Context, dl ActiveDownload, f *o
 	return 0, fmt.Errorf("range %d-%d exhausted retries at offset %d", start, end, cur)
 }
 
-func (a *Agent) streamRangeOnce(ctx context.Context, streamURL, leaseToken string, f *os.File, start, end int64, memBuf []byte, lastActivity, bodyStart, attemptBytes *atomic.Int64) (int64, int, error) {
+func (a *Agent) streamRangeOnce(ctx context.Context, aNodeID, streamURL, leaseToken string, f *os.File, start, end int64, memBuf []byte, lastActivity, bodyStart, attemptBytes *atomic.Int64) (int64, int, error) {
 	req, err := http.NewRequestWithContext(ctx, http.MethodGet, streamURL, nil)
 	if err != nil {
 		return 0, 0, err
@@ -3317,7 +3331,7 @@ func (a *Agent) streamRangeOnce(ctx context.Context, streamURL, leaseToken strin
 	req.Header.Set(protocol.HeaderLeaseToken, leaseToken)
 	req.Header.Set("Range", fmt.Sprintf("bytes=%d-%d", start, end))
 
-	resp, err := a.nextStreamClient().Do(req)
+	resp, err := a.nextStreamClient().Do(a.withTLSTrace(req, ctx, aNodeID))
 	if err != nil {
 		return 0, 0, err
 	}
@@ -3440,8 +3454,14 @@ func (a *Agent) streamOnce(ctx context.Context, dl ActiveDownload, offset int64)
 		req.Header.Set("Range", fmt.Sprintf("bytes=%d-", offset))
 	}
 
-	resp, err := a.nextStreamClient().Do(req)
+	if a.netTracker != nil {
+		a.netTracker.RecordStreamAttempt(time.Now())
+	}
+	resp, err := a.nextStreamClient().Do(a.withTLSTrace(req, ctx, dl.ANodeID))
 	if err != nil {
+		if watchdogCanceled.Load() && a.netTracker != nil {
+			a.netTracker.RecordStallEvict(time.Now())
+		}
 		if ctx.Err() == nil && !watchdogCanceled.Load() {
 			a.adaptive.RecordError()
 		}
@@ -3493,6 +3513,9 @@ func (a *Agent) streamOnce(ctx context.Context, dl ActiveDownload, offset int64)
 
 	for {
 		if err := reqCtx.Err(); err != nil {
+			if watchdogCanceled.Load() && a.netTracker != nil {
+				a.netTracker.RecordStallEvict(time.Now())
+			}
 			return written, "", resp.StatusCode, err
 		}
 		nr, rErr := resp.Body.Read(buf)
@@ -3983,8 +4006,13 @@ func (a *Agent) sendHeartbeat(ctx context.Context) {
 	}
 
 	var snap AdaptiveSnapshot
+	var netTel *protocol.NetTelemetry
 	if a.adaptive != nil {
 		snap = a.adaptive.Snapshot()
+		if a.netTracker != nil {
+			ewmaBps, sweetSpot, peakMbps, st := a.adaptive.TelemetryStats()
+			netTel = a.netTracker.Snapshot(time.Now(), ewmaBps, sweetSpot, peakMbps, st)
+		}
 	}
 	var effRateMBps float64
 	if a.limiter != nil && a.limiter.Rate() > 0 {
@@ -4023,6 +4051,7 @@ func (a *Agent) sendHeartbeat(ctx context.Context) {
 		AwaitingDisk:     a.awaitingDisk(),
 		Paused:           a.paused.Load(),
 		ActiveCount:      int(a.activeCount.Load()),
+		NetTelemetry:     netTel,
 	}
 	body, _ := json.Marshal(payload)
 	u := strings.TrimRight(a.cfg.CenterURL, "/") + "/api/v1/b/heartbeat"

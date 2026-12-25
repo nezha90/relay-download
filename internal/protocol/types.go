@@ -26,6 +26,7 @@ const (
 	HeaderOpsToken       = "X-Ops-Token"
 	HeaderOpsActor       = "X-Ops-Actor"
 	HeaderOpsReason      = "X-Ops-Reason"
+	HeaderConnHint       = "X-Relay-Conn-Hint"
 )
 
 const (
@@ -133,8 +134,9 @@ type ReceiverDirective struct {
 	ConcurrencyMode     string   `json:"concurrency_mode,omitempty"`     // "auto" | "manual"
 	MaxConcurrent       int      `json:"max_concurrent,omitempty"`       // >0 overrides effective upper concurrency cap
 	SuggestedStreamCap  int      `json:"suggested_stream_cap,omitempty"` // >0 cluster-wide fair-share stream ceiling from dispatch capacity
-	RateLimitMBps       float64  `json:"rate_limit_mbps,omitempty"`      // >0 hot rate cap in MB/s (0 = unlimited)
-	TargetBandwidthMbps *float64 `json:"target_bandwidth_mbps,omitempty"` // soft reference ceiling in Mbps (nil = default 1000, 0 = disabled; never hard-caps speed)
+	RateLimitMBps       float64    `json:"rate_limit_mbps,omitempty"`      // >0 hot rate cap in MB/s (0 = unlimited)
+	TargetBandwidthMbps *float64   `json:"target_bandwidth_mbps,omitempty"` // soft reference ceiling in Mbps (nil = default 1000, 0 = disabled; never hard-caps speed)
+	NetPolicy           *NetPolicy `json:"net_policy,omitempty"`           // adaptive receiver network profile policy pushed by Center
 }
 
 func (d ReceiverDirective) EffectiveTargetBandwidthMbps() float64 {
@@ -185,9 +187,13 @@ type NodeRecord struct {
 	MaxDiskUsagePct       float64   `json:"max_disk_usage_pct,omitempty"`
 	ConcurrencyMode       string    `json:"concurrency_mode,omitempty"`
 	MaxConcurrentOverride int       `json:"max_concurrent_override,omitempty"`
-	RateLimitMBps         float64   `json:"rate_limit_mbps,omitempty"`
-	TargetBandwidthMbps   *float64  `json:"target_bandwidth_mbps,omitempty"`
-	Paused                bool      `json:"paused,omitempty"`
+	RateLimitMBps         float64             `json:"rate_limit_mbps,omitempty"`
+	TargetBandwidthMbps   *float64            `json:"target_bandwidth_mbps,omitempty"`
+	NetProfileMode        string              `json:"net_profile_mode,omitempty"`
+	NetProfile            string              `json:"net_profile,omitempty"`
+	NetEgressIP           string              `json:"net_egress_ip,omitempty"`
+	NetSnapshot           *NetProfileSnapshot `json:"net_snapshot,omitempty"`
+	Paused                bool                `json:"paused,omitempty"`
 	PublicAddr            string    `json:"public_addr,omitempty"`
 	CreatedAt             time.Time `json:"created_at"`
 }
@@ -296,6 +302,7 @@ type AgentBHeartbeatReq struct {
 	AwaitingDisk          bool              `json:"awaiting_disk,omitempty"`
 	Paused                bool              `json:"paused,omitempty"`
 	ActiveCount           int               `json:"active_count"`
+	NetTelemetry          *NetTelemetry     `json:"net_telemetry,omitempty"`
 	LegacyActiveTransfers []json.RawMessage `json:"active_transfers,omitempty"`
 }
 
@@ -578,6 +585,10 @@ type LiveNodeView struct {
 	MaxConcurrentOverride int                   `json:"max_concurrent_override,omitempty"`
 	RateLimitMBps         float64               `json:"rate_limit_mbps,omitempty"`
 	TargetBandwidthMbps   *float64              `json:"target_bandwidth_mbps,omitempty"`
+	NetProfileMode        string                `json:"net_profile_mode,omitempty"`
+	NetProfile            string                `json:"net_profile,omitempty"`
+	NetEgressIP           string                `json:"net_egress_ip,omitempty"`
+	NetSnapshot           *NetProfileSnapshot   `json:"net_snapshot,omitempty"`
 	Paused                bool                  `json:"paused,omitempty"`
 	AwaitingDisk          bool                  `json:"awaiting_disk,omitempty"`
 	EffectiveConcurrent   int                   `json:"effective_concurrent,omitempty"`

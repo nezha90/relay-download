@@ -885,6 +885,23 @@
               <input name="target_bandwidth_mbps" type="number" value="1000" min="0" max="1000000" step="100" />
             </label>
           </div>
+          <div id="edit-net-profile-banner" class="banner hidden" style="margin-top:8px;margin-bottom:0"></div>
+          <div class="form-grid-2" style="margin-top:8px">
+            <label>线路画像策略
+              <select name="net_profile_mode" id="edit-net-profile-mode">
+                <option value="auto">自动识别并适配（推荐）</option>
+                <option value="locked">手动锁定线路画像</option>
+              </select>
+            </label>
+            <label id="edit-net-profile-select-wrap">锁定画像类型
+              <select name="net_profile" id="edit-net-profile-select">
+                <option value="standard">标准直连 (standard)</option>
+                <option value="high_rtt_lossy">跨国高RTT多流 (high_rtt_lossy)</option>
+                <option value="cgnat_fragile">CGNAT保连限频 (cgnat_fragile)</option>
+                <option value="constrained">中小带宽/受限 (constrained)</option>
+              </select>
+            </label>
+          </div>
         </div>
 
         <button type="submit" id="edit-b-submit-btn" class="btn primary full">保存配置并立即下发</button>

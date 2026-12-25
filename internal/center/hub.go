@@ -3,7 +3,11 @@ package center
 import (
 	"context"
 	"math/rand/v2"
+	"net"
+	"net/netip"
 	"sort"
+	"strconv"
+	"strings"
 	"sync"
 	"time"
 
@@ -90,6 +94,15 @@ type LiveSpeedReport struct {
 	ByProject map[string]int64
 }
 
+type bNetState struct {
+	egressIP      string
+	ports         [32]int
+	portCount     int
+	portPos       int
+	snap          *protocol.NetProfileSnapshot
+	lastPersisted time.Time
+}
+
 // Hub maintains purely in-memory live availability and B wakeup SSE subscribers.
 // No file lists are stored here; only per-(project, A-node) ready counts.
 type Hub struct {
@@ -103,6 +116,9 @@ type Hub struct {
 	liveMu    sync.Mutex
 	startedAt time.Time
 	liveRing  [liveSpeedWindowSec]liveRingSlot
+
+	netMu sync.Mutex
+	bNet  map[string]*bNetState
 }
 
 func NewHub(offlineTimeout time.Duration) *Hub {
@@ -112,7 +128,183 @@ func NewHub(offlineTimeout time.Duration) *Hub {
 		bNodes:         make(map[string]*LiveBState),
 		bSubs:          make(map[string]map[string]*bSub),
 		startedAt:      time.Now().UTC(),
+		bNet:           make(map[string]*bNetState),
 	}
+}
+
+func parseRemoteIPPort(remoteAddr string) (string, int) {
+	host, portStr, err := net.SplitHostPort(strings.TrimSpace(remoteAddr))
+	if err != nil {
+		host = strings.TrimSpace(remoteAddr)
+	}
+	if addr, pErr := netip.ParseAddr(host); pErr == nil {
+		host = addr.Unmap().String()
+	}
+	port, _ := strconv.Atoi(portStr)
+	return host, port
+}
+
+// RecordBEgress observes the TCP client IP and ephemeral source port of an authenticated
+// receiver request into a 32-slot distinct-port ring buffer to detect CGNAT port blocks
+// (e.g. 2048-port PBA) and egress IP changes at zero extra network cost.
+func (h *Hub) RecordBEgress(nodeID, remoteAddr string) (ip string, portSpan int, portSamples int, ipChanged bool) {
+	if nodeID == "" || remoteAddr == "" {
+		return "", 0, 0, false
+	}
+	host, port := parseRemoteIPPort(remoteAddr)
+	if host == "" {
+		return "", 0, 0, false
+	}
+	h.netMu.Lock()
+	defer h.netMu.Unlock()
+	if h.bNet == nil {
+		h.bNet = make(map[string]*bNetState)
+	}
+	st, ok := h.bNet[nodeID]
+	if !ok {
+		st = &bNetState{}
+		h.bNet[nodeID] = st
+	}
+	return recordEgressLocked(st, host, port)
+}
+
+func recordEgressLocked(st *bNetState, host string, port int) (string, int, int, bool) {
+	ipChanged := false
+	if host != "" {
+		if st.egressIP != "" && st.egressIP != host {
+			ipChanged = true
+			st.portCount = 0
+			st.portPos = 0
+		}
+		st.egressIP = host
+	}
+	if port > 0 && port <= 65535 {
+		dup := false
+		for i := 0; i < st.portCount; i++ {
+			if st.ports[i] == port {
+				dup = true
+				break
+			}
+		}
+		if !dup {
+			st.ports[st.portPos] = port
+			st.portPos = (st.portPos + 1) % len(st.ports)
+			if st.portCount < len(st.ports) {
+				st.portCount++
+			}
+		}
+	}
+	span := 0
+	if st.portCount >= 2 {
+		minP, maxP := st.ports[0], st.ports[0]
+		for i := 1; i < st.portCount; i++ {
+			if st.ports[i] < minP {
+				minP = st.ports[i]
+			}
+			if st.ports[i] > maxP {
+				maxP = st.ports[i]
+			}
+		}
+		span = maxP - minP
+	}
+	return st.egressIP, span, st.portCount, ipChanged
+}
+
+// ProcessBNetTelemetry fuses Center-observed egress IP/port-span with agent-b's passive
+// telemetry, runs the SSOT classifier with hysteresis, and reports whether SQLite persistence is due.
+func (h *Hub) ProcessBNetTelemetry(node *StoredNode, remoteAddr string, tel *protocol.NetTelemetry, now time.Time) (protocol.NetProfileSnapshot, bool) {
+	if now.IsZero() {
+		now = time.Now().UTC()
+	}
+	host, port := parseRemoteIPPort(remoteAddr)
+
+	h.netMu.Lock()
+	defer h.netMu.Unlock()
+	if h.bNet == nil {
+		h.bNet = make(map[string]*bNetState)
+	}
+	st, ok := h.bNet[node.ID]
+	if !ok {
+		st = &bNetState{}
+		h.bNet[node.ID] = st
+	}
+	egressIP, portSpan, portSamples, ipChanged := recordEgressLocked(st, host, port)
+
+	var prev protocol.NetProfileSnapshot
+	if st.snap != nil {
+		prev = *st.snap
+	} else if node.NetSnapshot != nil {
+		prev = *node.NetSnapshot
+	} else {
+		prev = protocol.NetProfileSnapshot{
+			Mode:     node.NetProfileMode,
+			Profile:  node.NetProfile,
+			EgressIP: node.NetEgressIP,
+		}
+	}
+	// Always honor authoritative DB mode / locked profile so operator changes apply immediately.
+	dbMode := protocol.NormalizeNetProfileMode(node.NetProfileMode)
+	if dbMode == "" {
+		dbMode = protocol.NetProfileModeAuto
+	}
+	prev.Mode = dbMode
+	if dbMode == protocol.NetProfileModeLocked {
+		if lp := protocol.NormalizeNetProfile(node.NetProfile); lp != "" {
+			prev.Profile = lp
+		}
+	}
+
+	next := protocol.ClassifyNetProfile(prev, protocol.NetObservation{
+		Now:               now,
+		EgressIP:          egressIP,
+		EgressPortSpan:    portSpan,
+		EgressPortSamples: portSamples,
+		Telemetry:         tel,
+	}, node.EffectiveTargetBandwidthMbps())
+	copySnap := next
+	st.snap = &copySnap
+
+	changed := ipChanged || prev.Profile != next.Profile || prev.LearnedSweetSpot != next.LearnedSweetSpot ||
+		(tel != nil && tel.ProbeCompleted)
+	shouldPersist := changed || st.lastPersisted.IsZero() || now.Sub(st.lastPersisted) >= 60*time.Second
+	if shouldPersist {
+		st.lastPersisted = now
+	}
+	return next, shouldPersist
+}
+
+// GetBNetSnapshot returns the latest in-memory network profile snapshot for a receiver node.
+func (h *Hub) GetBNetSnapshot(nodeID string) *protocol.NetProfileSnapshot {
+	h.netMu.Lock()
+	defer h.netMu.Unlock()
+	if st, ok := h.bNet[nodeID]; ok && st.snap != nil {
+		cp := *st.snap
+		return &cp
+	}
+	return nil
+}
+
+// ApplyBNetConfig immediately synchronizes an operator's profile mode / lock edit into memory.
+func (h *Hub) ApplyBNetConfig(nodeID, mode, profile string) {
+	h.netMu.Lock()
+	defer h.netMu.Unlock()
+	st, ok := h.bNet[nodeID]
+	if !ok || st.snap == nil {
+		return
+	}
+	st.snap.Mode = protocol.NormalizeNetProfileMode(mode)
+	if st.snap.Mode == protocol.NetProfileModeLocked {
+		if lp := protocol.NormalizeNetProfile(profile); lp != "" {
+			st.snap.Profile = lp
+		}
+	} else if profile != "" {
+		if np := protocol.NormalizeNetProfile(profile); np != "" {
+			st.snap.Profile = np
+		}
+	}
+	st.snap.CandidateProfile = ""
+	st.snap.CandidateStreak = 0
+	st.snap.Diagnosis = protocol.BuildNetDiagnosis(*st.snap)
 }
 
 // RecordLiveCompleted appends newly deduplicated completed transfer bytes into the 60s sliding ring.

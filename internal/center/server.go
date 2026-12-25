@@ -784,6 +784,10 @@ func (s *Server) handleBHeartbeat(w http.ResponseWriter, r *http.Request, node *
 	req.Paused = effPaused
 	s.processUnplugLatches(r.Context(), node, req.Disks)
 	s.hub.UpdateB(req)
+	netSnap, shouldPersistNet := s.hub.ProcessBNetTelemetry(node, r.RemoteAddr, req.NetTelemetry, time.Now().UTC())
+	if shouldPersistNet {
+		_ = s.store.UpdateNodeNetProfile(r.Context(), node.ID, netSnap.Mode, netSnap.Profile, netSnap.EgressIP, netSnap)
+	}
 	hbResp := s.processNodeHeartbeatUpgrade(r.Context(), node.ID, req.Version, req.UpgradeAttemptID, req.UpgradeStatus, req.UpgradeError)
 	hbResp.Paused = effPaused
 	hbResp.DiskGen = node.DiskGen
@@ -825,6 +829,7 @@ func (s *Server) handleBHeartbeat(w http.ResponseWriter, r *http.Request, node *
 		SuggestedStreamCap:  suggestedStreamCap,
 		RateLimitMBps:       rateLimitMBps,
 		TargetBandwidthMbps: &targetBW,
+		NetPolicy:           protocol.BuildNetPolicy(netSnap, maxConc),
 	}
 	if restricted {
 		dir.ProjectMode = "selected"
@@ -836,6 +841,7 @@ func (s *Server) handleBHeartbeat(w http.ResponseWriter, r *http.Request, node *
 }
 
 func (s *Server) handleBEventsSSE(w http.ResponseWriter, r *http.Request, node *StoredNode) {
+	s.hub.RecordBEgress(node.ID, r.RemoteAddr)
 	flusher, ok := w.(http.Flusher)
 	if !ok {
 		protocol.WriteError(w, http.StatusInternalServerError, "streaming unsupported")
@@ -930,6 +936,7 @@ func (s *Server) handleBEventsSSE(w http.ResponseWriter, r *http.Request, node *
 }
 
 func (s *Server) handleBDiscover(w http.ResponseWriter, r *http.Request, node *StoredNode) {
+	s.hub.RecordBEgress(node.ID, r.RemoteAddr)
 	projectID := strings.TrimSpace(r.URL.Query().Get("project"))
 	if projectID == "" {
 		protocol.WriteError(w, http.StatusBadRequest, "project query parameter required")
@@ -1564,6 +1571,20 @@ func (s *Server) handleAdminListNodes(w http.ResponseWriter, r *http.Request) {
 		} else if n.Role == protocol.RoleAgentB {
 			tb := n.EffectiveTargetBandwidthMbps()
 			v.TargetBandwidthMbps = &tb
+			v.NetProfileMode = protocol.NormalizeNetProfileMode(n.NetProfileMode)
+			v.NetProfile = protocol.NormalizeNetProfile(n.NetProfile)
+			v.NetEgressIP = n.NetEgressIP
+			if liveNet := s.hub.GetBNetSnapshot(n.ID); liveNet != nil {
+				v.NetSnapshot = liveNet
+				v.NetProfile = liveNet.Profile
+				v.NetProfileMode = liveNet.Mode
+				if liveNet.EgressIP != "" {
+					v.NetEgressIP = liveNet.EgressIP
+				}
+			} else if n.NetSnapshot != nil {
+				cp := *n.NetSnapshot
+				v.NetSnapshot = &cp
+			}
 			if ws, ok := bWinStats[n.ID]; ok {
 				v.WindowCompleted = ws.Completed
 				v.WindowFailed = ws.Failed
@@ -2115,6 +2136,8 @@ type updateNodeReq struct {
 	MaxConcurrentOverride *int      `json:"max_concurrent_override,omitempty"`
 	RateLimitMBps         *float64  `json:"rate_limit_mbps,omitempty"`
 	TargetBandwidthMbps   *float64  `json:"target_bandwidth_mbps,omitempty"`
+	NetProfileMode        string    `json:"net_profile_mode,omitempty"`
+	NetProfile            string    `json:"net_profile,omitempty"`
 	Paused                *bool     `json:"paused,omitempty"`
 	PublicAddr            string    `json:"public_addr,omitempty"`
 }
@@ -2314,6 +2337,29 @@ func (s *Server) handleAdminUpdateNode(w http.ResponseWriter, r *http.Request) {
 		}
 		rec.TargetBandwidthMbps = &v
 	}
+	netConfigTouched := false
+	if req.NetProfileMode != "" {
+		nm := protocol.NormalizeNetProfileMode(req.NetProfileMode)
+		if nm == "" {
+			protocol.WriteError(w, http.StatusBadRequest, "net_profile_mode must be auto or locked")
+			return
+		}
+		rec.NetProfileMode = nm
+		netConfigTouched = true
+	}
+	if req.NetProfile != "" {
+		np := protocol.NormalizeNetProfile(req.NetProfile)
+		if np == "" {
+			protocol.WriteError(w, http.StatusBadRequest, "net_profile must be unknown, standard, high_rtt_lossy, cgnat_fragile, or constrained")
+			return
+		}
+		rec.NetProfile = np
+		netConfigTouched = true
+	}
+	if rec.NetProfileMode == protocol.NetProfileModeLocked && (rec.NetProfile == "" || rec.NetProfile == protocol.NetProfileUnknown) {
+		protocol.WriteError(w, http.StatusBadRequest, "locked net_profile_mode requires a concrete net_profile (standard, high_rtt_lossy, cgnat_fragile, or constrained)")
+		return
+	}
 	if req.Paused != nil {
 		rec.Paused = *req.Paused
 	}
@@ -2342,6 +2388,9 @@ func (s *Server) handleAdminUpdateNode(w http.ResponseWriter, r *http.Request) {
 	}
 	if req.Paused != nil {
 		s.hub.SetNodePaused(rec.ID, rec.Paused)
+	}
+	if netConfigTouched {
+		s.hub.ApplyBNetConfig(rec.ID, rec.NetProfileMode, rec.NetProfile)
 	}
 	if req.Projects != nil {
 		s.hub.UpdateNodeProjects(rec.ID, rec.Projects)
