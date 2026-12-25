@@ -497,3 +497,89 @@ func TestDiscoverStaleWhileRevalidateNonBlockingAndInvalidationGuard(t *testing.
 		t.Fatalf("in-flight background discover refresh resurrected a 401-invalidated cache entry")
 	}
 }
+
+func TestDedicatedClaimClientIsolationSlotRefillAndActivePeerGuard(t *testing.T) {
+	ag, _ := newTestAgentBForIsolation(t)
+
+	// 1. Verify claimClient is dedicated with fast CGNAT handshake/header timeouts and long keep-alive.
+	tr, ok := ag.getClaimClient().Transport.(*http.Transport)
+	if !ok {
+		t.Fatalf("expected *http.Transport on claimClient, got %T", ag.getClaimClient().Transport)
+	}
+	if tr.TLSHandshakeTimeout != 2500*time.Millisecond || tr.ResponseHeaderTimeout != 4*time.Second || tr.IdleConnTimeout != 120*time.Second {
+		t.Fatalf("unexpected claimClient timeouts: tls=%v hdr=%v idle=%v", tr.TLSHandshakeTimeout, tr.ResponseHeaderTimeout, tr.IdleConnTimeout)
+	}
+	if ag.getClaimClient() == ag.getAPIClient() {
+		t.Fatalf("claimClient must be isolated from shared apiClient")
+	}
+
+	// 2. Verify active-peer cooldown guard: if other concurrent downloads on a-active made recent
+	//    progress, markPeerUnreachable must NOT black out the peer for 15s.
+	ag.recordPeerProgress("a-active")
+	ag.markPeerUnreachable("proj-x", "a-active")
+	if ag.isPeerDead("a-active") {
+		t.Fatalf("markPeerUnreachable must NOT isolate a dispatch peer with active recent progress")
+	}
+
+	// 3. Verify sole-peer claim retry re-acquires newly freed workGate slots so one retry refills pipeline.
+	origClaimTO := claimRPCTimeout
+	claimRPCTimeout = 120 * time.Millisecond
+	t.Cleanup(func() { claimRPCTimeout = origClaimTO })
+
+	// Occupy 2 of 4 workGate slots initially (leaving 2 free). While attempt #1 stalls, release those 2 slots!
+	if !ag.workGate.TryAcquire() || !ag.workGate.TryAcquire() {
+		t.Fatalf("expected 2 pre-acquires on workGate(4)")
+	}
+	var (
+		mu       sync.Mutex
+		reqCount []int
+		attempt  atomic.Int32
+		release  = make(chan struct{})
+	)
+	soleA := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		var body protocol.ClaimBatchReq
+		_ = json.NewDecoder(r.Body).Decode(&body)
+		mu.Lock()
+		reqCount = append(reqCount, body.MaxCount)
+		mu.Unlock()
+		if attempt.Add(1) == 1 {
+			ag.workGate.Release()
+			ag.workGate.Release()
+			select {
+			case <-release:
+			case <-r.Context().Done():
+			}
+			return
+		}
+		w.WriteHeader(http.StatusNoContent)
+	}))
+	defer func() {
+		close(release)
+		soleA.Close()
+	}()
+
+	ag.discMu.Lock()
+	ag.discCache["proj-refill"] = cachedDiscover{
+		resp: &protocol.DiscoverResp{
+			ProjectID:   "proj-refill",
+			LeaseTTLSec: 300,
+			Candidates: []protocol.DiscoverCandidate{
+				{ANodeID: "a-refill", PublicAddr: soleA.URL, ReadyCount: 50, AccessJWT: "tok"},
+			},
+		},
+		expiresAt:  time.Now().Add(time.Minute),
+		staleUntil: time.Now().Add(10 * time.Minute),
+	}
+	ag.discMu.Unlock()
+	ag.apiClient = soleA.Client()
+
+	ag.scanProject(context.Background(), "proj-refill")
+	mu.Lock()
+	defer mu.Unlock()
+	if len(reqCount) != 2 || reqCount[0] != 2 || reqCount[1] != 4 {
+		t.Fatalf("expected attempt 1 max_count=2 and retry max_count=4 after slots freed, got %v", reqCount)
+	}
+	if ag.workGate.InFlight() != 0 {
+		t.Fatalf("workGate leaked slots after 204 retry: inFlight=%d", ag.workGate.InFlight())
+	}
+}

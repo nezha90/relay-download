@@ -69,7 +69,10 @@ type Agent struct {
 	logger        *slog.Logger
 	apiMu         sync.RWMutex
 	apiClient     *http.Client
+	ownedAPICli   *http.Client
 	makeAPICli    func() *http.Client
+	claimClient   *http.Client
+	makeClaimCli  func() *http.Client
 	hbClient      *http.Client
 	sseClient     *http.Client
 	streamMu      sync.RWMutex
@@ -94,6 +97,7 @@ type Agent struct {
 	peerCooldown   map[string]time.Time
 	peerThrottle   map[string]time.Time
 	ackPeerBackoff map[string]ackBackoffState
+	peerLastOK     sync.Map // nodeID -> *atomic.Int64 (unix nano of last healthy claim or stream bytes)
 
 	dirMu           sync.RWMutex
 	directiveMode   string              // "" | "all" | "selected"
@@ -246,6 +250,40 @@ func New(cfg *Config, logger *slog.Logger) (*Agent, error) {
 		}
 	}
 
+	makeClaimClient := func() *http.Client {
+		// Dedicated HTTP/1.1 client for claim-batch RPCs so a warm, proven-good CGNAT 5-tuple
+		// to a dispatch node is never evicted by discover/batch-ack errors on other hosts, and
+		// blackholed new handshakes fail fast (2.5s) instead of draining the active worker pipeline.
+		claimTLS := clientTLS.Clone()
+		claimTLS.NextProtos = []string{"http/1.1"}
+		claimTLS.ClientSessionCache = tls.NewLRUClientSessionCache(32)
+		claimDialer := &net.Dialer{
+			Timeout:   2500 * time.Millisecond,
+			KeepAlive: 15 * time.Second,
+		}
+		claimIdle := 120 * time.Second
+		if cfg.StreamConnMaxAgeSec > 0 && time.Duration(cfg.StreamConnMaxAgeSec)*time.Second < claimIdle {
+			claimIdle = time.Duration(cfg.StreamConnMaxAgeSec) * time.Second
+			if claimIdle < 5*time.Second {
+				claimIdle = 5 * time.Second
+			}
+		}
+		return &http.Client{
+			Timeout: 15 * time.Second,
+			Transport: &http.Transport{
+				DialContext:           claimDialer.DialContext,
+				TLSClientConfig:       claimTLS,
+				ForceAttemptHTTP2:     false,
+				TLSNextProto:          make(map[string]func(authority string, c *tls.Conn) http.RoundTripper),
+				MaxIdleConns:          16,
+				MaxIdleConnsPerHost:   4,
+				IdleConnTimeout:       claimIdle,
+				TLSHandshakeTimeout:   2500 * time.Millisecond,
+				ResponseHeaderTimeout: 4 * time.Second,
+			},
+		}
+	}
+
 	makeHBClient := func() *http.Client {
 		// Dedicated HTTP/1.1 client for Center heartbeats so a stalled/half-open keep-alive
 		// socket can be evicted and retried on a fresh TCP/CGNAT 5-tuple without disturbing
@@ -338,21 +376,25 @@ func New(cfg *Config, logger *slog.Logger) (*Agent, error) {
 				idleTimeout = 5 * time.Second
 			}
 		}
+		streamDialer := &net.Dialer{
+			Timeout:   3 * time.Second,
+			KeepAlive: 15 * time.Second,
+		}
 		makeStreamCli = func() *http.Client {
 			h1TLS := clientTLS.Clone()
 			h1TLS.NextProtos = []string{"http/1.1"}
 			h1TLS.ClientSessionCache = tls.NewLRUClientSessionCache(256)
 			return &http.Client{
 				Transport: &http.Transport{
-					DialContext:           cgnatDialer.DialContext,
+					DialContext:           streamDialer.DialContext,
 					TLSClientConfig:       h1TLS,
 					ForceAttemptHTTP2:     false,
 					TLSNextProto:          make(map[string]func(authority string, c *tls.Conn) http.RoundTripper),
 					MaxIdleConns:          perShardPool,
 					MaxIdleConnsPerHost:   perShardPool,
 					IdleConnTimeout:       idleTimeout,
-					TLSHandshakeTimeout:   6 * time.Second,
-					ResponseHeaderTimeout: 12 * time.Second,
+					TLSHandshakeTimeout:   3 * time.Second,
+					ResponseHeaderTimeout: 8 * time.Second,
 					ReadBufferSize:        1 << 20,
 					WriteBufferSize:       256 << 10,
 				},
@@ -378,13 +420,17 @@ func New(cfg *Config, logger *slog.Logger) (*Agent, error) {
 		adaptive.Configure(cfg.ConcurrencyMode, 0, 0, protocol.DefaultTargetBandwidthMbps, cfg.RateLimitMBps)
 	}
 
+	initAPI := makeAPIClient()
 	ag := &Agent{
 		cfg:             cfg,
 		store:           store,
 		logger:          logger.With("component", "agent-b", "node_id", cfg.NodeID),
 		limiter:         limiter,
-		apiClient:       makeAPIClient(),
+		apiClient:       initAPI,
+		ownedAPICli:     initAPI,
 		makeAPICli:      makeAPIClient,
+		claimClient:     makeClaimClient(),
+		makeClaimCli:    makeClaimClient,
 		hbClient:        makeHBClient(),
 		sseClient:       makeSSEClient(),
 		streamClients:   streamClients,
@@ -447,6 +493,18 @@ func (a *Agent) getAPIClient() *http.Client {
 	return cli
 }
 
+func (a *Agent) getClaimClient() *http.Client {
+	a.apiMu.RLock()
+	cli := a.claimClient
+	// If unit tests replaced a.apiClient directly without setting a custom claimClient,
+	// honor the injected test client cleanly.
+	if cli == nil || (a.ownedAPICli != nil && a.apiClient != a.ownedAPICli) {
+		cli = a.apiClient
+	}
+	a.apiMu.RUnlock()
+	return cli
+}
+
 func (a *Agent) getHBClient() *http.Client {
 	a.apiMu.RLock()
 	cli := a.hbClient
@@ -470,14 +528,23 @@ func (a *Agent) rotateAPIClient(expected *http.Client) {
 		return
 	}
 	old := a.apiClient
-	a.apiClient = a.makeAPICli()
+	freshAPI := a.makeAPICli()
+	a.apiClient = freshAPI
+	a.ownedAPICli = freshAPI
+	var oldClaim *http.Client
+	if a.makeClaimCli != nil {
+		oldClaim = a.claimClient
+		a.claimClient = a.makeClaimCli()
+	}
 	a.apiMu.Unlock()
 
-	if old != nil {
-		if tr, ok := old.Transport.(*http.Transport); ok {
-			tr.CloseIdleConnections()
-			for _, delay := range []time.Duration{3 * time.Second, 10 * time.Second, 20 * time.Second} {
-				time.AfterFunc(delay, tr.CloseIdleConnections)
+	for _, retired := range []*http.Client{old, oldClaim} {
+		if retired != nil {
+			if tr, ok := retired.Transport.(*http.Transport); ok {
+				tr.CloseIdleConnections()
+				for _, delay := range []time.Duration{3 * time.Second, 10 * time.Second, 20 * time.Second} {
+					time.AfterFunc(delay, tr.CloseIdleConnections)
+				}
 			}
 		}
 	}
@@ -489,12 +556,8 @@ func (a *Agent) doAPI(req *http.Request) (*http.Response, error) {
 	return a.getAPIClient().Do(req)
 }
 
-func (a *Agent) closeAPIIdleConnections() {
-	if cli := a.getAPIClient(); cli != nil {
-		if tr, ok := cli.Transport.(*http.Transport); ok {
-			tr.CloseIdleConnections()
-		}
-	}
+func (a *Agent) doClaim(req *http.Request) (*http.Response, error) {
+	return a.getClaimClient().Do(req)
 }
 
 func (a *Agent) nextStreamClient() *http.Client {
@@ -1688,7 +1751,7 @@ var (
 	discoverStaleFallbackTTL = 10 * time.Minute
 	heartbeatAttemptTimeout  = 6 * time.Second
 	solePeerClaimCooldown    = 2 * time.Second
-	batchAckRPCTimeout       = 10 * time.Second
+	batchAckRPCTimeout       = 6 * time.Second
 )
 
 func (a *Agent) invalidateDiscover(projectID string) {
@@ -1854,7 +1917,8 @@ func (a *Agent) refreshDiscoverAsync(ctx context.Context, projectID string, expe
 func (a *Agent) discoverWithFreshRetry(ctx context.Context, projectID string) (*protocol.DiscoverResp, error) {
 	disc, err := a.discover(ctx, projectID)
 	if err != nil && ctx.Err() == nil && !isHTTPStatusError(err) {
-		a.closeAPIIdleConnections()
+		// Go's Transport already discarded the failed socket; retry once without closing
+		// unrelated warm keep-alive sockets in the pool.
 		disc, err = a.discover(ctx, projectID)
 	}
 	return disc, err
@@ -2053,6 +2117,72 @@ func (a *Agent) isPeerDead(nodeID string) bool {
 	return ok
 }
 
+func (a *Agent) recordPeerProgress(nodeID string) {
+	if nodeID == "" {
+		return
+	}
+	now := time.Now().UnixNano()
+	if v, ok := a.peerLastOK.Load(nodeID); ok {
+		v.(*atomic.Int64).Store(now)
+		return
+	}
+	ptr := &atomic.Int64{}
+	ptr.Store(now)
+	actual, loaded := a.peerLastOK.LoadOrStore(nodeID, ptr)
+	if loaded {
+		actual.(*atomic.Int64).Store(now)
+	}
+}
+
+func (a *Agent) peerRecentlyHealthy(nodeID string, within time.Duration) bool {
+	if nodeID == "" || within <= 0 {
+		return false
+	}
+	v, ok := a.peerLastOK.Load(nodeID)
+	if !ok {
+		return false
+	}
+	ts := v.(*atomic.Int64).Load()
+	return ts > 0 && time.Since(time.Unix(0, ts)) <= within
+}
+
+func (a *Agent) hasOtherHealthyCandidate(projectID, nodeID string) bool {
+	a.discMu.Lock()
+	ent, ok := a.discCache[projectID]
+	var cands []protocol.DiscoverCandidate
+	if ok && ent.resp != nil {
+		cands = ent.resp.Candidates
+	}
+	a.discMu.Unlock()
+	for _, c := range cands {
+		if c.ANodeID == "" || c.ANodeID == nodeID {
+			continue
+		}
+		if !a.isPeerDead(c.ANodeID) && !a.isPeerThrottled(c.ANodeID) {
+			return true
+		}
+	}
+	return false
+}
+
+// markPeerUnreachable applies peer isolation after a single worker exhausts retries ONLY when
+// the dispatch node is genuinely stalled (no active progress from other concurrent workers in
+// the last 5s), and caps sole-peer cooldown to solePeerClaimCooldown so one CGNAT-dropped file
+// never blacks out the entire claim pipeline for 15 seconds.
+func (a *Agent) markPeerUnreachable(projectID, nodeID string) {
+	if nodeID == "" {
+		return
+	}
+	if a.peerRecentlyHealthy(nodeID, 5*time.Second) {
+		return
+	}
+	if a.hasOtherHealthyCandidate(projectID, nodeID) {
+		a.markPeerDead(nodeID, 15*time.Second)
+	} else {
+		a.markPeerDead(nodeID, solePeerClaimCooldown)
+	}
+}
+
 func (a *Agent) markPeerThrottled(nodeID string, dur time.Duration) {
 	if nodeID == "" {
 		return
@@ -2192,9 +2322,12 @@ func (a *Agent) scanProjectWithLimit(ctx context.Context, projectID string, maxS
 					}
 				}
 				// Sole reachable peer hit a transport error (e.g. stale keep-alive or CGNAT TLS
-				// blackhole): evict idle sockets and retry ONCE on a fresh 5-tuple before backing off.
+				// blackhole): Go's Transport already discarded the bad socket; re-acquire any
+				// newly freed worker slots and retry ONCE immediately so one RPC refills the pipeline.
 				if !hasHealthyOther && status == 0 && ctx.Err() == nil {
-					a.closeAPIIdleConnections()
+					for reserved < limit && a.workGate.TryAcquire() {
+						reserved++
+					}
 					claimed, status, err = a.claimBatchFromA(ctx, cand, projectID, availDisk, disc.LeaseTTLSec, reserved)
 				}
 				if err != nil {
@@ -2225,6 +2358,7 @@ func (a *Agent) scanProjectWithLimit(ctx context.Context, projectID string, maxS
 				}
 			}
 			a.clearPeerDead(cand.ANodeID)
+			a.recordPeerProgress(cand.ANodeID)
 			a.clearAckPeerBackoff(cand.PublicAddr)
 			if status == http.StatusUnauthorized {
 				releaseSlots(reserved)
@@ -2353,8 +2487,8 @@ func (a *Agent) availableDiskFor(dir string) uint64 {
 }
 
 var (
-	discoverRPCTimeout = 8 * time.Second
-	claimRPCTimeout    = 8 * time.Second
+	discoverRPCTimeout = 6 * time.Second
+	claimRPCTimeout    = 4 * time.Second
 )
 
 func (a *Agent) discover(ctx context.Context, projectID string) (*protocol.DiscoverResp, error) {
@@ -2404,7 +2538,7 @@ func (a *Agent) claimBatchFromA(ctx context.Context, cand protocol.DiscoverCandi
 	req.Header.Set("Content-Type", "application/json")
 	req.Header.Set("Authorization", "Bearer "+cand.AccessJWT)
 
-	resp, err := a.doAPI(req)
+	resp, err := a.doClaim(req)
 	if err != nil {
 		return nil, 0, err
 	}
@@ -2448,7 +2582,7 @@ func (a *Agent) claimFromA(ctx context.Context, cand protocol.DiscoverCandidate,
 	req.Header.Set("Content-Type", "application/json")
 	req.Header.Set("Authorization", "Bearer "+cand.AccessJWT)
 
-	resp, err := a.doAPI(req)
+	resp, err := a.doClaim(req)
 	if err != nil {
 		return nil, 0, err
 	}
@@ -2494,7 +2628,7 @@ func (a *Agent) runDownload(ctx context.Context, dl ActiveDownload) {
 	var (
 		continuousSHA string
 		resumed       bool
-		backoff       = 250 * time.Millisecond
+		backoff       = 100 * time.Millisecond
 	)
 
 	chunkThreshold := int64(a.cfg.ChunkThresholdMB) << 20
@@ -2541,7 +2675,7 @@ func (a *Agent) runDownload(ctx context.Context, dl ActiveDownload) {
 			}
 			if !dl.LeaseExpiresAt.IsZero() && time.Now().After(dl.LeaseExpiresAt) {
 				a.logger.Warn("chunked download failed past lease expiry, releasing slot", "file_id", dl.FileID, "a_node", dl.ANodeID, "err", chunkErr)
-				a.markPeerDead(dl.ANodeID, 15*time.Second)
+				a.markPeerUnreachable(dl.ProjectID, dl.ANodeID)
 				_ = os.Remove(dl.PartPath)
 				_ = os.Remove(bitmapPath)
 				_ = a.store.DeleteActive(dl.FileID)
@@ -2623,7 +2757,7 @@ func (a *Agent) runDownload(ctx context.Context, dl ActiveDownload) {
 		if writtenNow > 0 {
 			// Progress made before network drop -> reset backoff and record resume.
 			consecutiveNoProgress = 0
-			backoff = 250 * time.Millisecond
+			backoff = 100 * time.Millisecond
 			resumed = true
 			a.ResumeCount.Add(1)
 			a.logger.Warn("stream interrupted mid-transfer, will resume", "file_id", dl.FileID, "offset", offset+writtenNow, "total", dl.Size, "err", streamErr)
@@ -2634,7 +2768,7 @@ func (a *Agent) runDownload(ctx context.Context, dl ActiveDownload) {
 			if consecutiveNoProgress >= maxConsecutiveNoProgress || (!dl.LeaseExpiresAt.IsZero() && time.Now().After(dl.LeaseExpiresAt)) {
 				a.logger.Warn("dispatch node unreachable after retries, releasing worker slot to protect other downloads",
 					"file_id", dl.FileID, "a_node", dl.ANodeID, "attempts", consecutiveNoProgress, "err", streamErr)
-				a.markPeerDead(dl.ANodeID, 15*time.Second)
+				a.markPeerUnreachable(dl.ProjectID, dl.ANodeID)
 				_ = os.Remove(dl.PartPath)
 				_ = a.store.DeleteActive(dl.FileID)
 				return
@@ -3076,7 +3210,7 @@ func (a *Agent) downloadChunked(ctx context.Context, dl ActiveDownload) (string,
 func (a *Agent) fetchRangeWithRetry(ctx context.Context, dl ActiveDownload, f *os.File, start, end int64, memBuf []byte) (int, error) {
 	u := strings.TrimRight(dl.PublicAddr, "/") + "/api/v1/files/" + url.PathEscape(dl.FileID) + "/stream"
 	cur := start
-	backoff := 200 * time.Millisecond
+	backoff := 100 * time.Millisecond
 
 	for attempt := 0; attempt < 8; attempt++ {
 		if ctx.Err() != nil {
@@ -3086,8 +3220,8 @@ func (a *Agent) fetchRangeWithRetry(ctx context.Context, dl ActiveDownload, f *o
 			return 0, err
 		}
 
-		// Per-attempt stall & slow-flow watchdog: if a single WAN TCP flow stalls for >15s
-		// OR degrades below 32 KB/s after 10s of body transfer (excluding TLS handshake time),
+		// Per-attempt stall & slow-flow watchdog: if a single WAN TCP flow stalls for >8s
+		// OR degrades below 32 KB/s after 6s of body transfer (excluding TLS handshake time),
 		// abort this range attempt and immediately retry on a fresh TCP socket from the pool.
 		reqCtx, reqCancel := context.WithCancel(ctx)
 		attemptStart := time.Now()
@@ -3098,7 +3232,7 @@ func (a *Agent) fetchRangeWithRetry(ctx context.Context, dl ActiveDownload, f *o
 		lastActivity.Store(attemptStart.UnixNano())
 		watchDone := make(chan struct{})
 		go func() {
-			t := time.NewTicker(3 * time.Second)
+			t := time.NewTicker(1 * time.Second)
 			defer t.Stop()
 			for {
 				select {
@@ -3107,14 +3241,14 @@ func (a *Agent) fetchRangeWithRetry(ctx context.Context, dl ActiveDownload, f *o
 				case <-reqCtx.Done():
 					return
 				case <-t.C:
-					if time.Since(time.Unix(0, lastActivity.Load())) > 15*time.Second {
+					if time.Since(time.Unix(0, lastActivity.Load())) > 8*time.Second {
 						watchdogCanceled.Store(true)
 						reqCancel()
 						return
 					}
 					if a.limiter == nil || a.limiter.Rate() <= 0 {
 						if bs := bodyStart.Load(); bs > 0 {
-							if elapsed := time.Since(time.Unix(0, bs)); elapsed > 10*time.Second {
+							if elapsed := time.Since(time.Unix(0, bs)); elapsed > 6*time.Second {
 								if float64(attemptBytes.Load())/elapsed.Seconds() < 32*1024 {
 									watchdogCanceled.Store(true)
 									reqCancel()
@@ -3136,6 +3270,9 @@ func (a *Agent) fetchRangeWithRetry(ctx context.Context, dl ActiveDownload, f *o
 		reqCancel()
 		a.streamGate.Release()
 
+		if written > 0 {
+			a.recordPeerProgress(dl.ANodeID)
+		}
 		cur += written
 		if streamErr == nil && cur > end {
 			return http.StatusPartialContent, nil
@@ -3152,7 +3289,7 @@ func (a *Agent) fetchRangeWithRetry(ctx context.Context, dl ActiveDownload, f *o
 			return status, streamErr
 		}
 		if written > 0 {
-			backoff = 200 * time.Millisecond
+			backoff = 100 * time.Millisecond
 			if attempt > 0 {
 				attempt-- // made forward progress -> don't burn retry budget
 			}
@@ -3264,7 +3401,7 @@ func (a *Agent) streamOnce(ctx context.Context, dl ActiveDownload, offset int64)
 	watchDone := make(chan struct{})
 	defer close(watchDone)
 	go func() {
-		t := time.NewTicker(2 * time.Second)
+		t := time.NewTicker(1 * time.Second)
 		defer t.Stop()
 		for {
 			select {
@@ -3273,14 +3410,14 @@ func (a *Agent) streamOnce(ctx context.Context, dl ActiveDownload, offset int64)
 			case <-reqCtx.Done():
 				return
 			case <-t.C:
-				if time.Since(time.Unix(0, lastActivity.Load())) > 15*time.Second {
+				if time.Since(time.Unix(0, lastActivity.Load())) > 8*time.Second {
 					watchdogCanceled.Store(true)
 					reqCancel()
 					return
 				}
 				if a.limiter == nil || a.limiter.Rate() <= 0 {
 					if bs := bodyStart.Load(); bs > 0 {
-						if elapsed := time.Since(time.Unix(0, bs)); elapsed > 10*time.Second {
+						if elapsed := time.Since(time.Unix(0, bs)); elapsed > 6*time.Second {
 							if float64(attemptBytes.Load())/elapsed.Seconds() < 32*1024 {
 								watchdogCanceled.Store(true)
 								reqCancel()
@@ -3374,6 +3511,7 @@ func (a *Agent) streamOnce(ctx context.Context, dl ActiveDownload, offset int64)
 				written += int64(nw)
 				attemptBytes.Add(int64(nw))
 				a.adaptive.RecordBytes(int64(nw))
+				a.recordPeerProgress(dl.ANodeID)
 			}
 			if wErr != nil {
 				return written, "", resp.StatusCode, wErr
@@ -3667,7 +3805,6 @@ func (a *Agent) flushPendingAcks(ctx context.Context) {
 				doneIDs, fallback, status, err := a.sendBatchAck(reqCtx, addr, chunk)
 				cancel()
 				if err != nil && status == 0 && ctx.Err() == nil {
-					a.closeAPIIdleConnections()
 					retryCtx, retryCancel := context.WithTimeout(ctx, batchAckRPCTimeout)
 					doneIDs, fallback, _, err = a.sendBatchAck(retryCtx, addr, chunk)
 					retryCancel()
