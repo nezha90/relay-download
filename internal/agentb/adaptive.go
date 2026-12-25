@@ -814,9 +814,9 @@ func (c *AdaptiveController) EvaluateWithStreams(dt time.Duration, inFlight, str
 		}
 
 		// Moderate sustained dip (55%..85% of bestGoodput for 3 epochs) while above minConc:
-		// NEVER escalate concurrency into congestion; instead probe downward (-15%) to test if
-		// shedding sockets restores throughput.
-		if c.currentConc > effMin && c.lowGoodputStreak >= 3 &&
+		// NEVER escalate concurrency into congestion before checking downward trim; respect
+		// trimCooldownEpochs so a node proven left-of-knee does not loop downward trims every 30s.
+		if c.currentConc > effMin && c.trimCooldownEpochs == 0 && c.lowGoodputStreak >= 3 &&
 			c.bestGoodput > 0 && c.ewmaGoodput >= c.bestGoodput*0.55 {
 			c.startDownwardTrimLocked(0.15, effMin, "吞吐持续偏低，尝试降并发排拥塞")
 			return c.snapshotLocked()
@@ -834,14 +834,17 @@ func (c *AdaptiveController) EvaluateWithStreams(dt time.Duration, inFlight, str
 			return c.snapshotLocked()
 		}
 
-		// Periodic upward re-probe ONLY when healthy (lowGoodputStreak == 0) to reclaim freed
-		// bandwidth or break out of a 1 Gbps soft reference on 2.5G/10G links.
+		// Periodic upward re-probe: run when healthy (lowGoodputStreak == 0), OR after a recent
+		// downward trim already proved we are not right-of-knee (trimCooldownEpochs > 0), OR at
+		// effMin (where downward trim cannot run) so below-peak links can never deadlock low.
 		reprobeEpochs := 6
 		if inSoftBand {
 			reprobeEpochs = 18
 		}
-		if c.currentConc < effCap && c.lowGoodputStreak == 0 && c.cruiseEpochs >= reprobeEpochs {
+		canProbeUp := c.lowGoodputStreak == 0 || c.trimCooldownEpochs > 0 || c.currentConc <= effMin
+		if c.currentConc < effCap && canProbeUp && c.cruiseEpochs >= reprobeEpochs {
 			c.cruiseEpochs = 0
+			c.lowGoodputStreak = 0
 			c.cliffStreak = 0
 			c.probeBaseGoodput = c.ewmaGoodput
 			c.probePrevConc = c.currentConc
@@ -905,15 +908,32 @@ func (c *AdaptiveController) EvaluateWithStreams(dt time.Duration, inFlight, str
 			c.trimCooldownEpochs = 18
 			c.reason = "瘦身验证无降速，锁定更低并发巡航"
 		} else {
-			// Real throughput dropped >3% -> true knee found, restore prior concurrency immediately.
+			// Real throughput dropped >3% -> true knee or left-of-knee found, restore prior concurrency.
 			restore := clampInt(c.probePrevConc, effMin, effCap)
 			c.currentConc = restore
 			c.sweetSpot = restore
-			c.state = "cruising"
-			c.probeDir = 0
+			c.probePrevConc = restore
 			c.cruiseEpochs = 0
+			c.lowGoodputStreak = 0
 			c.trimCooldownEpochs = 18
-			c.reason = "瘦身触发降速，回调至最优巡航"
+			if restore < effCap && !inSoftBand && c.bestGoodput > 0 && c.ewmaGoodput < c.bestGoodput*0.85 {
+				// Empirically proved cutting concurrency HURTS while still below 85% of historical
+				// peak (e.g. WAN per-flow speed dropped on high_rtt_lossy or h2_pooled starved
+				// sockets): immediately pivot upward from restore, anchoring probeBaseGoodput to
+				// the pre-trim baseline so a flat ISP cap cannot trigger false climbing.
+				if c.ewmaGoodput > c.probeBaseGoodput {
+					c.probeBaseGoodput = c.ewmaGoodput
+				}
+				step := clampInt(int(math.Ceil(float64(restore)*0.18)), 4, 48)
+				c.currentConc = min(effCap, restore+step)
+				c.state = "probing"
+				c.probeDir = 1
+				c.reason = "降并发导致降速，改为向上探优"
+			} else {
+				c.state = "cruising"
+				c.probeDir = 0
+				c.reason = "瘦身触发降速，回调至最优巡航"
+			}
 		}
 		c.currentStreams = computeStreamLimit(c.currentConc, c.streamRatio, max(c.localMaxStreams, c.maxCap), c.suggestedStreamCap)
 		c.applyGatesLocked()

@@ -413,3 +413,107 @@ func TestAdaptiveDownwardTrimDoesNotRatchetDownUnderEWMALag(t *testing.T) {
 		t.Fatalf("expected upward re-probe (not another downward trim) 6 epochs after accepted trim: trimmed=%d next=%+v", trimmedConc, nextProbe)
 	}
 }
+
+func TestAdaptiveLeftOfKneeFailedTrimPivotsUpwardAndNeverDeadlocks(t *testing.T) {
+	// 1. Reproduce live b-nas5sf & nas3sf deadlock:
+	//    Historical peak was 100 MiB/s; per-flow speed drops to 1 MiB/s so at conc=46 throughput
+	//    is 46 MiB/s (between 55% and 85% of peak? Here let's test 60 MiB/s = 60% of 100 MiB/s).
+	//    After 3 epochs lowGoodputStreak triggers downward trim 60 -> 51 -> speed drops 60 -> 51 MiB/s.
+	//    Controller MUST immediately pivot UPWARD (>60) and climb toward 100 MiB/s instead of
+	//    repeating downward trims every 30s while permanently locked out of upward probing!
+	wg := NewDynamicGate(200)
+	sg := NewDynamicGate(200)
+	ac := NewAdaptiveController(protocol.ConcurrencyAuto, 200, 200, 64, wg, sg)
+	ac.Configure(protocol.ConcurrencyAuto, 0, 0, 1000, 0)
+	ac.ApplyWarmStartOnce(60)
+
+	// Seed bestGoodput = 100 MiB/s and park in cruising at 60.
+	ac.RecordBytes(1000 << 20)
+	ac.Evaluate(10*time.Second, 60, 0)
+	ac.RecordBytes(600 << 20) // plateau -> cruising at 60 (ewma ~82)
+	ac.Evaluate(10*time.Second, ac.Snapshot().EffectiveConcurrent, 0)
+	if ac.Snapshot().State != "cruising" || ac.Snapshot().EffectiveConcurrent != 60 {
+		t.Fatalf("expected cruising at 60, got %+v", ac.Snapshot())
+	}
+
+	// Simulate per-flow speed = 1.0 MiB/s per flow (linear in concurrency up to 100 MiB/s):
+	// 3 epochs at 60 MiB/s (< 85% of 100 MiB/s) -> triggers downward trim to 51.
+	var snap AdaptiveSnapshot
+	for i := 0; i < 4; i++ {
+		c := ac.Snapshot().EffectiveConcurrent
+		ac.RecordBytes(int64(c) * 10 << 20)
+		snap = ac.Evaluate(10*time.Second, c, 0)
+		if snap.State == "probing" && snap.EffectiveConcurrent < 60 {
+			break
+		}
+	}
+	if snap.EffectiveConcurrent >= 60 {
+		t.Fatalf("expected moderate dip to test downward trim below 60 first, got %+v", snap)
+	}
+
+	// Next epoch at trimmed concurrency (51): speed drops linearly to 51 MiB/s ->
+	// MUST reject trim, set trimCooldownEpochs, and IMMEDIATELY pivot UPWARD above 60!
+	ac.RecordBytes(int64(snap.EffectiveConcurrent) * 10 << 20)
+	rebound := ac.Evaluate(10*time.Second, snap.EffectiveConcurrent, 0)
+	if rebound.EffectiveConcurrent <= 60 || rebound.State != "probing" {
+		t.Fatalf("failed downward trim below 85%% peak must pivot upward above 60, got %+v", rebound)
+	}
+
+	// Continue running 6 linear epochs -> MUST climb smoothly >= 95 instead of trapping!
+	for i := 0; i < 6; i++ {
+		c := ac.Snapshot().EffectiveConcurrent
+		bps := min(c, 100)
+		ac.RecordBytes(int64(bps) * 10 << 20)
+		snap = ac.Evaluate(10*time.Second, c, 0)
+	}
+	if snap.EffectiveConcurrent < 95 {
+		t.Fatalf("expected controller to climb smoothly >= 95 after left-of-knee pivot, got %+v", snap)
+	}
+
+	// 2. Negative spec: flat ISP cap at 60 MiB/s (neither lower nor higher concurrency beats 60)
+	//    after a failed trim MUST NOT falsely climb using the dipped trim EWMA!
+	wg2 := NewDynamicGate(200)
+	sg2 := NewDynamicGate(200)
+	ac2 := NewAdaptiveController(protocol.ConcurrencyAuto, 200, 200, 64, wg2, sg2)
+	ac2.Configure(protocol.ConcurrencyAuto, 0, 0, 1000, 0)
+	ac2.ApplyWarmStartOnce(60)
+	ac2.RecordBytes(1000 << 20)
+	ac2.Evaluate(10*time.Second, 60, 0)
+	ac2.RecordBytes(600 << 20)
+	ac2.Evaluate(10*time.Second, ac2.Snapshot().EffectiveConcurrent, 0)
+	for i := 0; i < 4; i++ {
+		c := ac2.Snapshot().EffectiveConcurrent
+		ac2.RecordBytes(600 << 20)
+		snap = ac2.Evaluate(10*time.Second, c, 0)
+		if snap.EffectiveConcurrent < 60 {
+			break
+		}
+	}
+	// Trimmed conc (51) gives 51 MiB/s -> rebounds to 71
+	ac2.RecordBytes(510 << 20)
+	reb2 := ac2.Evaluate(10*time.Second, snap.EffectiveConcurrent, 0)
+	if reb2.EffectiveConcurrent <= 60 {
+		t.Fatalf("expected upward rebound above 60, got %+v", reb2)
+	}
+	// At 71, ISP flat cap STILL yields only 60 MiB/s (0% gain over pre-trim 60 MiB/s baseline!)
+	// -> MUST recognize plateau and park cleanly back at 60 (NOT falsely climb to 84!).
+	ac2.RecordBytes(600 << 20)
+	afterCap := ac2.Evaluate(10*time.Second, reb2.EffectiveConcurrent, 0)
+	if afterCap.EffectiveConcurrent != 60 || afterCap.State != "cruising" {
+		t.Fatalf("flat ISP cap after upward pivot must park cleanly at 60 (no false climb), got %+v", afterCap)
+	}
+
+	// 3. Negative spec: while trimCooldownEpochs > 0, sustained 60% of peak MUST NOT loop downward
+	//    trims every 30s; instead periodic upward re-probe runs at epoch 6.
+	for i := 0; i < 6; i++ {
+		c := ac2.Snapshot().EffectiveConcurrent
+		ac2.RecordBytes(600 << 20)
+		afterCap = ac2.Evaluate(10*time.Second, c, 0)
+		if afterCap.EffectiveConcurrent < 60 {
+			t.Fatalf("must not re-trigger downward trim inside trimCooldownEpochs (epoch %d): %+v", i+1, afterCap)
+		}
+	}
+	if afterCap.EffectiveConcurrent <= 60 || afterCap.State != "probing" {
+		t.Fatalf("expected upward re-probe at epoch 6 despite lowGoodputStreak > 0 during trimCooldown: %+v", afterCap)
+	}
+}
