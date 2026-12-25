@@ -225,8 +225,8 @@ func TestAgentApplyNetPolicyHotSwitchAndAntiFlapDwell(t *testing.T) {
 	h2Count := len(ag.streamClients)
 	tr0, _ := ag.streamClients[0].Transport.(*http.Transport)
 	ag.streamMu.RUnlock()
-	if h2Count != 10 || tr0 == nil || !tr0.ForceAttemptHTTP2 || tr0.HTTP2 == nil || tr0.HTTP2.MaxReceiveBufferPerConnection != 32<<20 || tr0.HTTP2.SendPingTimeout != 8*time.Second || tr0.HTTP2.PingTimeout != 3*time.Second {
-		t.Fatalf("expected 10 independent H2 transports with 32MiB conn window & 8s/3s PING health check, got count=%d tr=%+v", h2Count, tr0)
+	if h2Count != 10 || tr0 == nil || !tr0.ForceAttemptHTTP2 || tr0.HTTP2 == nil || tr0.HTTP2.MaxReceiveBufferPerConnection != 32<<20 || tr0.HTTP2.SendPingTimeout != 15*time.Second || tr0.HTTP2.PingTimeout != 8*time.Second {
+		t.Fatalf("expected 10 independent H2 transports with 32MiB conn window & 15s/8s PING health check, got count=%d tr=%+v", h2Count, tr0)
 	}
 
 	// 1b. Stalled H2 slot eviction replaces ONLY the single stalled slot (preserving sibling 9 slots)

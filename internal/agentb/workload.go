@@ -201,14 +201,18 @@ func computeDynamicClaimBatch(cfgBatch int, candReadyCount int, candReadyBytes i
 }
 
 // computeElasticChunkWorkers determines the optimal parallel Range chunk concurrency for a single
-// file based on file size, current streamGate budget, concurrent large files, writable disk count,
-// and network line profile. Returns 1 for single-stream downloads (zero chunk/bitmap overhead).
-func computeElasticChunkWorkers(fileSize int64, cfgChunkConc, cfgChunkSizeMB, cfgChunkThreshMB, streamLimit, activeLarge, activeDisks int, lineProfile string) int {
+// file based on file size, current streamGate budget, total active files in flight, concurrent
+// large files, writable disk count, and network line profile. Returns 1 for single-stream
+// downloads (zero chunk/bitmap overhead).
+func computeElasticChunkWorkers(fileSize int64, cfgChunkConc, cfgChunkSizeMB, cfgChunkThreshMB, streamLimit, totalInFlight, activeLarge, activeDisks int, lineProfile string) int {
 	if fileSize <= 0 {
 		return 1
 	}
 	if activeLarge < 1 {
 		activeLarge = 1
+	}
+	if totalInFlight < activeLarge {
+		totalInFlight = activeLarge
 	}
 	if activeDisks < 1 {
 		activeDisks = 1
@@ -226,7 +230,7 @@ func computeElasticChunkWorkers(fileSize int64, cfgChunkConc, cfgChunkSizeMB, cf
 		}
 		workers := cfgChunkConc
 		if fileSize >= workloadLargeMinBytes && streamLimit > 0 {
-			elastic := elasticTargetForLargeFile(fileSize, streamLimit, activeLarge, activeDisks, lineProfile)
+			elastic := elasticTargetForLargeFile(fileSize, streamLimit, totalInFlight, activeLarge, activeDisks, lineProfile)
 			if elastic > workers {
 				workers = elastic
 			}
@@ -234,21 +238,35 @@ func computeElasticChunkWorkers(fileSize int64, cfgChunkConc, cfgChunkSizeMB, cf
 		return clampWorkersToChunks(workers, fileSize, cfgChunkSizeMB)
 	}
 
-	// 2. Default mode (cfgChunkConc <= 1): keep small & medium files (< 100 MiB) strictly
-	//    single-stream to avoid HDD random-seek overhead, and elastically chunk scarce
-	//    large/huge files (>= 100 MiB) so even 1-3 multi-GiB TARs saturate full 1 Gbps!
+	// 2. Default mode (cfgChunkConc <= 1):
+	//    - Small & medium files (< 100 MiB) ALWAYS stay single-stream.
+	//    - Large files (100 MiB .. 2 GiB) stay single-stream whenever totalInFlight >= 8
+	//      so high-concurrency queues (e.g. 28-200 concurrent podcast files) NEVER multiply
+	//      TCP sockets or random-write HDD seeks; ONLY elastically chunk scarce large/huge
+	//      files when genuine spare streamGate budget exists after accounting for sibling files.
 	if fileSize < workloadLargeMinBytes {
 		return 1
 	}
-	workers := elasticTargetForLargeFile(fileSize, streamLimit, activeLarge, activeDisks, lineProfile)
+	if fileSize < workloadHugeMinBytes && totalInFlight >= 8 {
+		return 1
+	}
+	workers := elasticTargetForLargeFile(fileSize, streamLimit, totalInFlight, activeLarge, activeDisks, lineProfile)
 	return clampWorkersToChunks(workers, fileSize, cfgChunkSizeMB)
 }
 
-func elasticTargetForLargeFile(fileSize int64, streamLimit, activeLarge, activeDisks int, lineProfile string) int {
+func elasticTargetForLargeFile(fileSize int64, streamLimit, totalInFlight, activeLarge, activeDisks int, lineProfile string) int {
 	if streamLimit < 2 {
 		return 1
 	}
-	perFile := streamLimit / max(activeLarge, 1)
+	nonLargeInFlight := totalInFlight - activeLarge
+	if nonLargeInFlight < 0 {
+		nonLargeInFlight = 0
+	}
+	spareBudget := streamLimit - nonLargeInFlight
+	if spareBudget < 2 {
+		return 1
+	}
+	perFile := spareBudget / max(activeLarge, 1)
 	if perFile < 2 {
 		return 1
 	}

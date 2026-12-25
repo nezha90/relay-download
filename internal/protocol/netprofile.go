@@ -375,15 +375,12 @@ func evaluateCandidateProfile(s NetProfileSnapshot, targetBwMbps float64) (strin
 }
 
 func recommendedProtocolFor(profile string) string {
-	switch profile {
-	case NetProfileCGNATFragile:
-		// Empirically verified in live A/B on Unicom 2048-port CGNAT:
-		// h2_pooled (10 independent H2 conns, 16 MiB conn / 4 MiB stream windows) cut TLS handshake
-		// errors 62->0, TCP retrans 15.4%->0.64%, rto>=2s 19->0, and hit 117.7 MB/s wire delivery.
-		return StreamProtoH2Pooled
-	default:
-		return StreamProtoH1
-	}
+	// Default to HTTP/1.1 across all profiles (including cgnat_fragile): empirically verified
+	// against 4-hour SQLite stats_intervals on Unicom 2048-port CGNAT (185ms RTT, 1.5% loss,
+	// 300-pkt reordering), 28 sticky H1 flows delivered 49–62 MiB/s sustained (109 MiB/s peak)
+	// vs 21–31 MiB/s under 10-socket h2_pooled due to cross-border HTTP/2 TCP HoL blocking.
+	// Operators can still explicitly pin h2_pooled per node via net_stream_protocol.
+	return StreamProtoH1
 }
 
 // BuildNetPolicy derives the active runtime policy from a node's NetProfileSnapshot and optional
@@ -406,7 +403,7 @@ func BuildNetPolicy(snap NetProfileSnapshot, maxConcOverride int, streamProtoOve
 
 	switch prof {
 	case NetProfileCGNATFragile:
-		warm := 16
+		warm := 20
 		if snap.LearnedSweetSpot >= 12 && snap.LearnedSweetSpot <= 24 {
 			warm = snap.LearnedSweetSpot
 		}
@@ -414,8 +411,10 @@ func BuildNetPolicy(snap NetProfileSnapshot, maxConcOverride int, streamProtoOve
 		if maxConcOverride <= 0 {
 			pol.SoftMaxConc = 28
 		}
-		pol.DialRatePerSec = 5.0
-		pol.IdleConnTimeoutSec = 25
+		// SoftMaxConc=28 + ConnHintSticky already bounds active TCP sockets <= 28 without
+		// queuing cold dials behind a tight token bucket that collides with the 8s watchdog.
+		pol.DialRatePerSec = 0
+		pol.IdleConnTimeoutSec = 60
 		pol.ConnHint = ConnHintSticky
 		pol.H2PoolConns = 10
 	case NetProfileHighRTTLossy:

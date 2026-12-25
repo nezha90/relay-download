@@ -597,9 +597,9 @@ func buildStreamClientsForSpec(cfg *Config, baseTLS *tls.Config, spec streamTran
 						MaxReadFrameSize:              1 << 20,
 						MaxReceiveBufferPerConnection: 32 << 20,
 						MaxReceiveBufferPerStream:     8 << 20,
-						SendPingTimeout:               8 * time.Second,
-						PingTimeout:                   3 * time.Second,
-						WriteByteTimeout:              5 * time.Second,
+						SendPingTimeout:               15 * time.Second,
+						PingTimeout:                   8 * time.Second,
+						WriteByteTimeout:              10 * time.Second,
 					},
 				},
 			}
@@ -811,7 +811,7 @@ func (a *Agent) applyNetPolicy(pol *protocol.NetPolicy) {
 }
 
 var (
-	h2SlotEvictCooldown = 15 * time.Second
+	h2SlotEvictCooldown = 45 * time.Second
 	streamStallTimeout  = 8 * time.Second
 	streamWatchdogTick  = 1 * time.Second
 )
@@ -3026,12 +3026,19 @@ func (a *Agent) runDownload(ctx context.Context, dl ActiveDownload) {
 	if a.streamGate != nil {
 		streamLim = a.streamGate.Limit()
 	}
+	totalInFlight := 1
+	if a.workGate != nil {
+		if inf := a.workGate.InFlight(); inf > totalInFlight {
+			totalInFlight = inf
+		}
+	}
 	chunkWorkers := computeElasticChunkWorkers(
 		dl.Size,
 		a.cfg.ChunkConcurrency,
 		a.cfg.ChunkSizeMB,
 		a.cfg.ChunkThresholdMB,
 		streamLim,
+		totalInFlight,
 		int(a.activeLargeCount.Load()),
 		activeDisks,
 		a.activeNetProfile(),

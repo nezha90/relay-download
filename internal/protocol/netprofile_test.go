@@ -33,13 +33,13 @@ func TestClassifyNetProfile_OrthogonalProfilesAndHysteresis(t *testing.T) {
 		t.Fatalf("expected LearnedSweetSpot=22, got %d", s1.LearnedSweetSpot)
 	}
 	pol := BuildNetPolicy(s1, 0, "")
-	if pol.WarmStartConc != 22 || pol.SoftMaxConc != 28 || pol.DialRatePerSec != 5.0 || pol.IdleConnTimeoutSec != 25 || pol.ConnHint != ConnHintSticky || pol.StreamProtocol != StreamProtoH2Pooled || pol.H2PoolConns != 10 || pol.StreamProtocolLocked {
-		t.Fatalf("unexpected cgnat_fragile policy (should default to h2_pooled after Phase 2 A/B): %+v", pol)
+	if pol.WarmStartConc != 22 || pol.SoftMaxConc != 28 || pol.DialRatePerSec != 0 || pol.IdleConnTimeoutSec != 60 || pol.ConnHint != ConnHintSticky || pol.StreamProtocol != StreamProtoH1 || pol.H2PoolConns != 10 || pol.StreamProtocolLocked {
+		t.Fatalf("unexpected cgnat_fragile policy (should default to h1 sticky + SoftMaxConc=28 + 60s idle): %+v", pol)
 	}
 	// Stream protocol override locks immediately and survives BuildNetPolicy.
-	polH1 := BuildNetPolicy(s1, 0, StreamProtoH1)
-	if polH1.StreamProtocol != StreamProtoH1 || !polH1.StreamProtocolLocked {
-		t.Fatalf("expected locked h1 override, got %+v", polH1)
+	polH2 := BuildNetPolicy(s1, 0, StreamProtoH2Pooled)
+	if polH2.StreamProtocol != StreamProtoH2Pooled || !polH2.StreamProtocolLocked || polH2.H2PoolConns != 10 {
+		t.Fatalf("expected locked h2_pooled override, got %+v", polH2)
 	}
 	// Manual maxConcOverride disables SoftMaxConc cap.
 	polOvr := BuildNetPolicy(s1, 64, "")

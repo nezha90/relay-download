@@ -517,3 +517,34 @@ func TestAdaptiveLeftOfKneeFailedTrimPivotsUpwardAndNeverDeadlocks(t *testing.T)
 		t.Fatalf("expected upward re-probe at epoch 6 despite lowGoodputStreak > 0 during trimCooldown: %+v", afterCap)
 	}
 }
+
+func TestAdaptiveSoftBandNoChainTrimOnJitter(t *testing.T) {
+	// Reproduces live nas2sf regression: at 108 MiB/s (inside 85..115% of 1000 Mbps soft band),
+	// a +4% WAN jitter tick (108 -> 112 MiB/s) during periodic downward trim MUST accept at most
+	// ONE trim step and park in cruising with 3-min trimCooldown (NEVER chain-cut 115->103->92->82).
+	wg := NewDynamicGate(128)
+	sg := NewDynamicGate(128)
+	ac := NewAdaptiveController(protocol.ConcurrencyAuto, 128, 128, 64, wg, sg)
+	ac.Configure(protocol.ConcurrencyAuto, 0, 0, 1000, 0)
+	ac.ApplyWarmStartOnce(128)
+
+	// Cruise at 128 pulling 108 MiB/s (~906 Mbps, inside soft band [850..1150 Mbps]).
+	ac.RecordBytes(1080 << 20)
+	ac.Evaluate(10*time.Second, 128, 0)
+	for i := 0; i < 6; i++ {
+		ac.RecordBytes(1080 << 20)
+		ac.Evaluate(10*time.Second, 128, 0)
+	}
+	trimmed := ac.Snapshot()
+	if trimmed.EffectiveConcurrent >= 128 || trimmed.State != "probing" {
+		t.Fatalf("expected periodic single-step trim below 128, got %+v", trimmed)
+	}
+
+	// Next epoch at trimmed concurrency gets a +4% WAN jitter spike (112 MiB/s):
+	// MUST accept trimmed conc and enter cruising (NO second consecutive downward cut!).
+	ac.RecordBytes(1120 << 20)
+	after := ac.Evaluate(10*time.Second, trimmed.EffectiveConcurrent, 0)
+	if after.State != "cruising" || after.EffectiveConcurrent != trimmed.EffectiveConcurrent {
+		t.Fatalf("inSoftBand +4%% jitter must NOT chain-cut further: trimmed=%d after=%+v", trimmed.EffectiveConcurrent, after)
+	}
+}

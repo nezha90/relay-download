@@ -870,9 +870,10 @@ func (c *AdaptiveController) EvaluateWithStreams(dt time.Duration, inFlight, str
 	if c.probeDir < 0 {
 		// Evaluate downward trim against BOTH raw epoch goodput and EWMA so EWMA inertia
 		// (55% prior-epoch carry-over) can never mask a -5%..-6% real speed loss and ratchet
-		// concurrency down repeatedly.
-		if c.probeBaseGoodput > 0 && goodput >= c.probeBaseGoodput*1.03 && c.ewmaGoodput >= c.probeBaseGoodput*1.02 {
-			// Lower concurrency genuinely INCREASED throughput -> congestion relief confirmed!
+		// concurrency down repeatedly. When already saturating >=85% of soft ceiling (inSoftBand),
+		// NEVER chain-cut immediately on +/-4% WAN jitter (accept one step + enforce 3-min cooldown).
+		if !inSoftBand && c.probeBaseGoodput > 0 && goodput >= c.probeBaseGoodput*1.06 && c.ewmaGoodput >= c.probeBaseGoodput*1.03 {
+			// Lower concurrency genuinely INCREASED throughput (+6% raw) -> congestion relief confirmed!
 			if c.ewmaGoodput > c.bestGoodput {
 				c.bestGoodput = c.ewmaGoodput
 			}
@@ -894,7 +895,7 @@ func (c *AdaptiveController) EvaluateWithStreams(dt time.Duration, inFlight, str
 			}
 		} else if c.probeBaseGoodput <= 0 ||
 			(goodput >= c.probeBaseGoodput*0.97 && c.ewmaGoodput >= c.probeBaseGoodput*0.985 &&
-				(prevBestGoodput <= 0 || goodput >= prevBestGoodput*0.90)) {
+				(prevBestGoodput <= 0 || goodput >= prevBestGoodput*0.94)) {
 			// Raw throughput held within 97% (and within 90% of peak) with fewer sockets -> accept!
 			// Set trimCooldownEpochs=18 (> reprobeEpochs=6) so below-ceiling links probe upward
 			// before attempting another downward trim instead of ratcheting downward indefinitely.

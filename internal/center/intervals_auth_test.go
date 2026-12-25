@@ -1131,7 +1131,7 @@ func TestActiveProbeEndpointsAuthCooldownPortSpanAndNonceMatching(t *testing.T) 
 	if matchResp.Directive == nil || matchResp.Directive.NetPolicy == nil || matchResp.Directive.NetPolicy.ProbeNonce != "" {
 		t.Fatalf("matching probe nonce must clear pending nonce, got %+v", matchResp.Directive)
 	}
-	if matchResp.Directive.NetPolicy.Profile != protocol.NetProfileCGNATFragile || matchResp.Directive.NetPolicy.StreamProtocol != protocol.StreamProtoH2Pooled {
-		t.Fatalf("expected 3s active probe to immediately classify cgnat_fragile -> h2_pooled, got %+v", matchResp.Directive.NetPolicy)
+	if matchResp.Directive.NetPolicy.Profile != protocol.NetProfileCGNATFragile || matchResp.Directive.NetPolicy.StreamProtocol != protocol.StreamProtoH1 || matchResp.Directive.NetPolicy.ConnHint != protocol.ConnHintSticky {
+		t.Fatalf("expected 3s active probe to immediately classify cgnat_fragile -> h1 sticky, got %+v", matchResp.Directive.NetPolicy)
 	}
 }
