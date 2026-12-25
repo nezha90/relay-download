@@ -902,6 +902,13 @@
               </select>
             </label>
           </div>
+          <label style="margin-top:8px">数据面传输协议（支持热切换，不中断在途文件）
+            <select name="net_stream_protocol" id="edit-net-stream-protocol">
+              <option value="">自动按线路画像推荐</option>
+              <option value="h1">HTTP/1.1 多连接池 (h1)</option>
+              <option value="h2_pooled">HTTP/2 独立多连接池 (h2_pooled · 保长连)</option>
+            </select>
+          </label>
         </div>
 
         <button type="submit" id="edit-b-submit-btn" class="btn primary full">保存配置并立即下发</button>

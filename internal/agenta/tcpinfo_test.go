@@ -29,6 +29,7 @@ func TestShouldRetireStreamConn(t *testing.T) {
 		name    string
 		wallAge time.Duration
 		info    tcpConnInfo
+		sticky  bool
 		want    bool
 	}{
 		{
@@ -125,12 +126,64 @@ func TestShouldRetireStreamConn(t *testing.T) {
 			},
 			want: true,
 		},
+		{
+			name:    "sticky golden CGNAT socket sustaining >=700 KiB/s NEVER retires even at 15% loss and 180s age",
+			wallAge: 3 * time.Minute,
+			info: tcpConnInfo{
+				BytesSent:    500 << 20,
+				BytesRetrans: 75 << 20, // 15% loss
+				DeliveryRate: 5 << 20,  // 5 MiB/s
+				PacingRate:   6 << 20,
+				BusyTimeUS:   180_000_000,
+			},
+			sticky: true,
+			want:   false,
+		},
+		{
+			name:    "sticky socket with moderate 450 KiB/s survives 40s (would retire in non-sticky mode)",
+			wallAge: 42 * time.Second,
+			info: tcpConnInfo{
+				BytesSent:    22 << 20,
+				BytesRetrans: 3600 << 10, // ~16% loss
+				DeliveryRate: 450 * 1024,
+				PacingRate:   550 * 1024,
+				BusyTimeUS:   40_000_000,
+			},
+			sticky: true,
+			want:   false,
+		},
+		{
+			name:    "sticky truly dead/collapsed socket (<256 KiB/s for >=15s) STILL retires",
+			wallAge: 22 * time.Second,
+			info: tcpConnInfo{
+				BytesSent:    2 << 20,
+				BytesRetrans: 400 << 10, // 20% loss
+				DeliveryRate: 50 * 1024,
+				PacingRate:   60 * 1024,
+				BusyTimeUS:   20_000_000,
+			},
+			sticky: true,
+			want:   true,
+		},
+		{
+			name:    "sticky aged zombie socket (>=120s and <512 KiB/s) retires",
+			wallAge: 130 * time.Second,
+			info: tcpConnInfo{
+				BytesSent:    30 << 20,
+				BytesRetrans: 5 << 20,
+				DeliveryRate: 300 * 1024,
+				PacingRate:   350 * 1024,
+				BusyTimeUS:   125_000_000,
+			},
+			sticky: true,
+			want:   true,
+		},
 	}
 
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
-			if got := shouldRetireStreamConn(tc.wallAge, tc.info); got != tc.want {
-				t.Fatalf("shouldRetireStreamConn(%v, %+v) = %v, want %v", tc.wallAge, tc.info, got, tc.want)
+			if got := shouldRetireStreamConn(tc.wallAge, tc.info, tc.sticky); got != tc.want {
+				t.Fatalf("shouldRetireStreamConn(%v, %+v, sticky=%v) = %v, want %v", tc.wallAge, tc.info, tc.sticky, got, tc.want)
 			}
 		})
 	}
@@ -305,7 +358,7 @@ func TestStreamConnRetiresDegradedSocketAndPreservesControlSockets(t *testing.T)
 	_ = claimResp.Body.Close()
 	item := claimed.Items[0]
 
-	fetchStream := func() (localAddr string, reused bool) {
+	fetchStream := func(connHint string) (localAddr string, reused bool) {
 		var mu sync.Mutex
 		trace := &httptrace.ClientTrace{
 			GotConn: func(info httptrace.GotConnInfo) {
@@ -319,6 +372,9 @@ func TestStreamConnRetiresDegradedSocketAndPreservesControlSockets(t *testing.T)
 		}
 		req, _ := http.NewRequestWithContext(httptrace.WithClientTrace(context.Background(), trace), http.MethodGet, pubBase+"/api/v1/files/"+item.FileID+"/stream", nil)
 		req.Header.Set(protocol.HeaderLeaseToken, item.LeaseToken)
+		if connHint != "" {
+			req.Header.Set(protocol.HeaderConnHint, connHint)
+		}
 		resp, err := cli.Do(req)
 		if err != nil {
 			t.Fatalf("stream GET failed: %v", err)
@@ -337,28 +393,50 @@ func TestStreamConnRetiresDegradedSocketAndPreservesControlSockets(t *testing.T)
 	}
 
 	// 1. Clean WAN: two consecutive GET /stream requests reuse the exact same keep-alive socket.
-	addr1, _ := fetchStream()
-	addr2, reused2 := fetchStream()
+	addr1, _ := fetchStream("")
+	addr2, reused2 := fetchStream("")
 	if !reused2 || addr2 != addr1 {
 		t.Fatalf("clean WAN must reuse keep-alive socket: addr1=%s addr2=%s reused=%v", addr1, addr2, reused2)
 	}
 
-	// 2. Degraded mid-stream (after WriteHeader): StateIdle retires socket cleanly with zero client error.
+	// 1b. Sticky hint keeps a moderately-degraded (12s, 60 KiB/s? <15s grace!) socket alive on /stream.
+	degraded.Store(true)
+	addrS1, reusedS1 := fetchStream(protocol.ConnHintSticky)
+	if !reusedS1 || addrS1 != addr2 {
+		t.Fatalf("sticky hint must keep socket alive within 15s grace: prev=%s next=%s reused=%v", addr2, addrS1, reusedS1)
+	}
+	time.Sleep(30 * time.Millisecond)
+	addrS2, reusedS2 := fetchStream(protocol.ConnHintSticky)
+	if !reusedS2 || addrS2 != addrS1 {
+		t.Fatalf("sticky hint must NOT retire socket at StateIdle during 15s grace: prev=%s next=%s reused=%v", addrS1, addrS2, reusedS2)
+	}
+	// Dropping the sticky hint on the SAME reused socket clears meta.sticky and retires it cleanly.
+	addrDrop, reusedDrop := fetchStream("")
+	if !reusedDrop || addrDrop != addrS2 {
+		t.Fatalf("expected request dropping sticky hint to start on existing socket %s, got %s", addrS2, addrDrop)
+	}
 	degraded.Store(false)
+	time.Sleep(30 * time.Millisecond)
+	addrFresh, reusedFresh := fetchStream("")
+	if reusedFresh || addrFresh == addrDrop {
+		t.Fatalf("after dropping sticky hint, degraded socket must retire and dial fresh: prev=%s next=%s reused=%v", addrDrop, addrFresh, reusedFresh)
+	}
+
+	// 2. Degraded mid-stream (after WriteHeader): StateIdle retires socket cleanly with zero client error.
 	flipDegradedOnChunk.Store(true)
-	addr3, reused3 := fetchStream()
-	if !reused3 || addr3 != addr2 {
-		t.Fatalf("expected request starting on clean socket to reuse addr2=%s, got %s (reused=%v)", addr2, addr3, reused3)
+	addr3, reused3 := fetchStream("")
+	if !reused3 || addr3 != addrFresh {
+		t.Fatalf("expected request starting on clean socket to reuse addrFresh=%s, got %s (reused=%v)", addrFresh, addr3, reused3)
 	}
 	// Wait briefly for StateIdle close_notify/FIN to reach client readLoop before next request.
 	time.Sleep(30 * time.Millisecond)
-	addr4, reused4 := fetchStream()
+	addr4, reused4 := fetchStream("")
 	if reused4 || addr4 == addr3 {
 		t.Fatalf("mid-stream degraded socket must be retired at StateIdle for fresh dial: prev=%s next=%s reused=%v", addr3, addr4, reused4)
 	}
 
 	// 3. Already-degraded socket at WriteHeader: Connection: close retires it cleanly so next GET dials fresh.
-	addr5, reused5 := fetchStream()
+	addr5, reused5 := fetchStream("")
 	if reused5 || addr5 == addr4 {
 		t.Fatalf("pre-header degraded socket must be retired via Connection: close: prev=%s next=%s reused=%v", addr4, addr5, reused5)
 	}

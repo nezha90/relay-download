@@ -2198,12 +2198,14 @@ function renderNetProfileBadge(n) {
     if (snap.tls_attempts > 0) parts.push(`TLS超时 ${Number(snap.tls_timeout_pct || 0).toFixed(1)}%`);
     if (snap.single_flow_p50_mbps > 0) parts.push(`单流 ${Number(snap.single_flow_p50_mbps).toFixed(1)} MiB/s`);
     if (snap.handshake_rtt_p50_ms > 0) parts.push(`RTT ${Number(snap.handshake_rtt_p50_ms).toFixed(0)}ms`);
+    if (snap.active_protocol) parts.push(`协议 ${snap.active_protocol}`);
     if (snap.learned_sweet_spot > 0) parts.push(`记忆甜点 ${snap.learned_sweet_spot}`);
     if (snap.diagnosis) parts.push(snap.diagnosis);
   }
   const tip = parts.length ? ` title="${esc(parts.join(' · '))}"` : '';
   const lockTxt = mode === 'locked' ? '🔒 ' : '';
-  return `<span class="badge ${info.cls}"${tip}>${lockTxt}${esc(info.lbl)}</span>`;
+  const protoTag = snap && snap.active_protocol === 'h2_pooled' ? ' · H2池' : '';
+  return `<span class="badge ${info.cls}"${tip}>${lockTxt}${esc(info.lbl)}${protoTag}</span>`;
 }
 
 function renderAdaptiveBadge(n) {
@@ -4142,6 +4144,9 @@ function openEditNodeProjectsModal(nodeId) {
     const curProf = (node.net_snapshot && node.net_snapshot.profile) || node.net_profile || 'standard';
     netProfEl.value = (curProf && curProf !== 'unknown') ? curProf : 'standard';
   }
+  if (form.elements.net_stream_protocol) {
+    form.elements.net_stream_protocol.value = node.net_stream_protocol || '';
+  }
   syncNetProfileLockUI();
   const netBanner = document.getElementById('edit-net-profile-banner');
   if (netBanner) {
@@ -4154,6 +4159,7 @@ function openEditNodeProjectsModal(nodeId) {
       if (snap.tls_attempts > 0) metrics.push(`TLS超时 ${Number(snap.tls_timeout_pct || 0).toFixed(1)}%`);
       if (snap.single_flow_p50_mbps > 0) metrics.push(`单流P50 ${Number(snap.single_flow_p50_mbps).toFixed(1)} MiB/s`);
       if (snap.handshake_rtt_p50_ms > 0) metrics.push(`RTT ${Number(snap.handshake_rtt_p50_ms).toFixed(0)}ms`);
+      if (snap.active_protocol) metrics.push(`当前协议 ${snap.active_protocol}`);
       if (snap.learned_sweet_spot > 0) metrics.push(`记忆甜点 ${snap.learned_sweet_spot}`);
       netBanner.className = `banner ${snap.profile === 'cgnat_fragile' ? 'warn' : 'pass'}`;
       netBanner.textContent = `线路画像：${info.lbl}${metrics.length ? '（' + metrics.join(' · ') + '）' : ''}${snap.diagnosis ? ' — ' + snap.diagnosis : ''}`;
@@ -5128,6 +5134,7 @@ function setupEvents() {
       rate_limit_mbps: Number(fd.get('rate_limit_mbps') || 0),
       target_bandwidth_mbps: targetBwMbps,
       net_profile_mode: netProfileMode,
+      net_stream_protocol: String(fd.get('net_stream_protocol') || '').trim(),
     };
     if (netProfileMode === 'locked') {
       body.net_profile = String(fd.get('net_profile') || 'standard');

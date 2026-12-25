@@ -829,7 +829,7 @@ func (s *Server) handleBHeartbeat(w http.ResponseWriter, r *http.Request, node *
 		SuggestedStreamCap:  suggestedStreamCap,
 		RateLimitMBps:       rateLimitMBps,
 		TargetBandwidthMbps: &targetBW,
-		NetPolicy:           protocol.BuildNetPolicy(netSnap, maxConc),
+		NetPolicy:           protocol.BuildNetPolicy(netSnap, maxConc, node.NetStreamProtocol),
 	}
 	if restricted {
 		dir.ProjectMode = "selected"
@@ -1573,6 +1573,7 @@ func (s *Server) handleAdminListNodes(w http.ResponseWriter, r *http.Request) {
 			v.TargetBandwidthMbps = &tb
 			v.NetProfileMode = protocol.NormalizeNetProfileMode(n.NetProfileMode)
 			v.NetProfile = protocol.NormalizeNetProfile(n.NetProfile)
+			v.NetStreamProtocol = n.NetStreamProtocol
 			v.NetEgressIP = n.NetEgressIP
 			if liveNet := s.hub.GetBNetSnapshot(n.ID); liveNet != nil {
 				v.NetSnapshot = liveNet
@@ -2138,6 +2139,7 @@ type updateNodeReq struct {
 	TargetBandwidthMbps   *float64  `json:"target_bandwidth_mbps,omitempty"`
 	NetProfileMode        string    `json:"net_profile_mode,omitempty"`
 	NetProfile            string    `json:"net_profile,omitempty"`
+	NetStreamProtocol     *string   `json:"net_stream_protocol,omitempty"`
 	Paused                *bool     `json:"paused,omitempty"`
 	PublicAddr            string    `json:"public_addr,omitempty"`
 }
@@ -2359,6 +2361,14 @@ func (s *Server) handleAdminUpdateNode(w http.ResponseWriter, r *http.Request) {
 	if rec.NetProfileMode == protocol.NetProfileModeLocked && (rec.NetProfile == "" || rec.NetProfile == protocol.NetProfileUnknown) {
 		protocol.WriteError(w, http.StatusBadRequest, "locked net_profile_mode requires a concrete net_profile (standard, high_rtt_lossy, cgnat_fragile, or constrained)")
 		return
+	}
+	if req.NetStreamProtocol != nil {
+		sp, ok := protocol.NormalizeStreamProtocolOverride(*req.NetStreamProtocol)
+		if !ok {
+			protocol.WriteError(w, http.StatusBadRequest, "net_stream_protocol must be empty/auto, h1, or h2_pooled")
+			return
+		}
+		rec.NetStreamProtocol = sp
 	}
 	if req.Paused != nil {
 		rec.Paused = *req.Paused

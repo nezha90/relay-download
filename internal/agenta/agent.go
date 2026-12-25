@@ -250,7 +250,7 @@ func (a *Agent) Start(ctx context.Context) error {
 				if !meta.isStream.Load() || meta.protoMajor.Load() != 1 || meta.retired.Load() {
 					return
 				}
-				if info, ok := a.readConnTCPInfo(c); ok && shouldRetireStreamConn(time.Since(meta.createdAt), info) {
+				if info, ok := a.readConnTCPInfo(c); ok && shouldRetireStreamConn(time.Since(meta.createdAt), info, meta.sticky.Load()) {
 					if meta.retired.CompareAndSwap(false, true) {
 						// Gracefully retire loss-degraded HTTP/1.1 data-plane sockets right after
 						// finishRequest() flushes the current file so the next GET dials a fresh
@@ -2019,7 +2019,9 @@ func (a *Agent) handleStream(w http.ResponseWriter, r *http.Request) {
 		if meta, ok := r.Context().Value(streamConnMetaKey{}).(*streamConnMeta); ok && meta != nil {
 			meta.isStream.Store(true)
 			meta.protoMajor.Store(int32(r.ProtoMajor))
-			if info, ok := a.readConnTCPInfo(meta.conn); ok && shouldRetireStreamConn(time.Since(meta.createdAt), info) {
+			sticky := strings.EqualFold(strings.TrimSpace(r.Header.Get(protocol.HeaderConnHint)), protocol.ConnHintSticky)
+			meta.sticky.Store(sticky)
+			if info, ok := a.readConnTCPInfo(meta.conn); ok && shouldRetireStreamConn(time.Since(meta.createdAt), info, sticky) {
 				w.Header().Set("Connection", "close")
 				meta.retired.Store(true)
 			}

@@ -1,10 +1,16 @@
 package agentb
 
 import (
+	"context"
+	"crypto/tls"
 	"errors"
+	"net/http"
+	"path/filepath"
+	"sync"
 	"testing"
 	"time"
 
+	"relay-download/internal/pki"
 	"relay-download/internal/protocol"
 )
 
@@ -29,8 +35,8 @@ func TestNetTelemetryTrackerSlidingWindowAndMedians(t *testing.T) {
 	tr.RecordStreamAttempt(t0.Add(9 * time.Second))
 	tr.RecordStallEvict(t0.Add(9 * time.Second))
 
-	snap := tr.Snapshot(t0.Add(10*time.Second), 60<<20, 24, 520.0, "cruising")
-	if snap.TLSAttempts != 4 || snap.TLSTimeouts != 1 || snap.TLSTimeoutPct != 25.0 {
+	snap := tr.Snapshot(t0.Add(10*time.Second), 60<<20, 24, 520.0, "cruising", protocol.StreamProtoH1)
+	if snap.TLSAttempts != 4 || snap.TLSTimeouts != 1 || snap.TLSTimeoutPct != 25.0 || snap.ActiveProtocol != protocol.StreamProtoH1 {
 		t.Fatalf("unexpected TLS stats: %+v", snap)
 	}
 	if snap.SingleFlowSamples != 3 || snap.SingleFlowP50Bps != 12<<20 {
@@ -44,7 +50,7 @@ func TestNetTelemetryTrackerSlidingWindowAndMedians(t *testing.T) {
 	}
 
 	// Verify old TLS counts expire past the 60s sliding window.
-	expired := tr.Snapshot(t0.Add(75*time.Second), 0, 24, 520.0, "cruising")
+	expired := tr.Snapshot(t0.Add(75*time.Second), 0, 24, 520.0, "cruising", protocol.StreamProtoH1)
 	if expired.TLSAttempts != 0 || expired.TLSTimeouts != 0 || expired.StreamAttempts != 0 {
 		t.Fatalf("expected 60s window counters to expire, got %+v", expired)
 	}
@@ -83,4 +89,185 @@ func TestAdaptiveApplyWarmStartOnceAppliesBeforeFirstEvaluateOnly(t *testing.T) 
 	if got := ac2.Snapshot().EffectiveConcurrent; got != before {
 		t.Fatalf("ApplyWarmStartOnce after Evaluate must be a no-op: before=%d got=%d", before, got)
 	}
+}
+
+func TestAdaptiveSoftMaxConcOverrideAndBreakout(t *testing.T) {
+	wg := NewDynamicGate(128)
+	sg := NewDynamicGate(128)
+	ac := NewAdaptiveController(protocol.ConcurrencyAuto, 128, 128, 64, wg, sg)
+	ac.Configure(protocol.ConcurrencyAuto, 0, 0, 1000, 0)
+
+	// 1. SoftMaxConc=28 + WarmStartConc=12 clamps cap to 28 and starts gently at 12.
+	ac.ApplyNetPolicy(&protocol.NetPolicy{
+		Profile:       protocol.NetProfileCGNATFragile,
+		WarmStartConc: 12,
+		SoftMaxConc:   28,
+	})
+	snap := ac.Snapshot()
+	if snap.EffectiveConcurrent != 12 || snap.MaxConcurrentCap != 28 {
+		t.Fatalf("expected conc=12 cap=28 under SoftMaxConc, got %+v", snap)
+	}
+
+	// Climb repeatedly at modest speed (40 MiB/s -> 320 Mbps < 1150 Mbps): must never exceed SoftMaxConc=28.
+	for i := 0; i < 12; i++ {
+		ac.RecordBytes(int64(400+i*25) << 20)
+		snap = ac.Evaluate(10*time.Second, snap.EffectiveConcurrent, 0)
+	}
+	if snap.EffectiveConcurrent > 28 || snap.MaxConcurrentCap != 28 {
+		t.Fatalf("below-breakout link must respect SoftMaxConc=28, got %+v", snap)
+	}
+
+	// 2. Explicit manual max_concurrent_override (64) MUST always win over SoftMaxConc=28!
+	ac.Configure(protocol.ConcurrencyAuto, 64, 0, 1000, 0)
+	if got := ac.Snapshot().MaxConcurrentCap; got != 64 {
+		t.Fatalf("manual max_concurrent_override=64 must beat SoftMaxConc=28, got cap=%d", got)
+	}
+
+	// 3. Bandwidth-upgrade breakout (>115% of 1000 Mbps = >143.75 MiB/s with no hard rate limit)
+	//    MUST automatically unlock SoftMaxConc=28 so 2.5G/10G upgrades are never capped!
+	wg2 := NewDynamicGate(128)
+	sg2 := NewDynamicGate(128)
+	ac2 := NewAdaptiveController(protocol.ConcurrencyAuto, 128, 128, 64, wg2, sg2)
+	ac2.Configure(protocol.ConcurrencyAuto, 0, 0, 1000, 0)
+	ac2.ApplyNetPolicy(&protocol.NetPolicy{Profile: protocol.NetProfileCGNATFragile, WarmStartConc: 20, SoftMaxConc: 28})
+	// Feed 200 MiB/s (1600 Mbps > 1150 Mbps) -> EWMA crosses 115% breakout!
+	for i := 0; i < 4; i++ {
+		ac2.RecordBytes(2000 << 20)
+		snap = ac2.Evaluate(10*time.Second, snap.EffectiveConcurrent, 0)
+	}
+	if snap.MaxConcurrentCap != 128 {
+		t.Fatalf("expected >115%% target BW breakout to unlock SoftMaxConc -> 128, got %+v", snap)
+	}
+}
+
+func TestDialRateLimiterPacingAndCancelRefund(t *testing.T) {
+	// 20/s (50ms per token), burst 2 -> 6 dials need 4 extra tokens -> >= 150ms.
+	lim := newDialRateLimiter(20.0, 2)
+	start := time.Now()
+	var wg sync.WaitGroup
+	for i := 0; i < 6; i++ {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			if err := lim.Wait(context.Background()); err != nil {
+				t.Errorf("Wait failed: %v", err)
+			}
+		}()
+	}
+	wg.Wait()
+	if elapsed := time.Since(start); elapsed < 140*time.Millisecond {
+		t.Fatalf("expected 6 dials at 20/s burst 2 to take >=140ms, took %v", elapsed)
+	}
+
+	// Canceled context must abort promptly and refund its token so next healthy dial isn't penalized.
+	lim2 := newDialRateLimiter(5.0, 1) // 200ms per token
+	if err := lim2.Wait(context.Background()); err != nil {
+		t.Fatalf("first burst token failed: %v", err)
+	}
+	cCtx, cancel := context.WithTimeout(context.Background(), 20*time.Millisecond)
+	defer cancel()
+	if err := lim2.Wait(cCtx); !errors.Is(err, context.DeadlineExceeded) {
+		t.Fatalf("expected context deadline exceeded, got %v", err)
+	}
+	// Because canceled waiter refunded its token, next healthy dial only waits <=230ms (1 slot, not 2!).
+	t1 := time.Now()
+	if err := lim2.Wait(context.Background()); err != nil {
+		t.Fatalf("healthy dial after cancel failed: %v", err)
+	}
+	if d := time.Since(t1); d > 300*time.Millisecond {
+		t.Fatalf("canceled waiter leaked token (healthy dial took %v, expected <=250ms)", d)
+	}
+}
+
+func TestAgentApplyNetPolicyHotSwitchAndAntiFlapDwell(t *testing.T) {
+	dir := t.TempDir()
+	caCert := filepath.Join(dir, "ca.crt")
+	caKey := filepath.Join(dir, "ca.key")
+	if err := pki.InitCA(caCert, caKey, "agentb-netpol-ca", 365); err != nil {
+		t.Fatalf("InitCA: %v", err)
+	}
+	cfg := &Config{
+		NodeID:         "b-netpol",
+		CenterURL:      "https://127.0.0.1:1",
+		CenterToken:    "tok",
+		CACert:         caCert,
+		StorageDirs:    []string{filepath.Join(dir, "disk1")},
+		StateDir:       filepath.Join(dir, "state"),
+		MaxConcurrent:  64,
+		StreamProtocol: "h1",
+	}
+	ag, err := New(cfg, nil)
+	if err != nil {
+		t.Fatalf("New: %v", err)
+	}
+	defer ag.store.Close()
+
+	if got := ag.activeStreamProtocol(); got != protocol.StreamProtoH1 {
+		t.Fatalf("expected initial protocol h1, got %q", got)
+	}
+
+	// 1. Auto policy transition to h2_pooled + sticky applies immediately on first switch.
+	ag.applyNetPolicy(&protocol.NetPolicy{
+		Profile:            protocol.NetProfileCGNATFragile,
+		Mode:               protocol.NetProfileModeAuto,
+		StreamProtocol:     protocol.StreamProtoH2Pooled,
+		H2PoolConns:        10,
+		DialRatePerSec:     5.0,
+		IdleConnTimeoutSec: 25,
+		ConnHint:           protocol.ConnHintSticky,
+	})
+	if ag.activeStreamProtocol() != protocol.StreamProtoH2Pooled || ag.effectiveConnHint() != protocol.ConnHintSticky {
+		t.Fatalf("expected h2_pooled + sticky, got proto=%q hint=%q", ag.activeStreamProtocol(), ag.effectiveConnHint())
+	}
+	ag.streamMu.RLock()
+	h2Count := len(ag.streamClients)
+	tr0, _ := ag.streamClients[0].Transport.(*http.Transport)
+	ag.streamMu.RUnlock()
+	if h2Count != 10 || tr0 == nil || !tr0.ForceAttemptHTTP2 || tr0.HTTP2 == nil || tr0.HTTP2.MaxReceiveBufferPerConnection != 16<<20 {
+		t.Fatalf("expected 10 independent H2 transports with 16MiB conn window, got count=%d tr=%+v", h2Count, tr0)
+	}
+
+	// 2. Immediate auto flip back to h1 inside 30-min dwell MUST be blocked!
+	ag.applyNetPolicy(&protocol.NetPolicy{
+		Profile:        protocol.NetProfileStandard,
+		Mode:           protocol.NetProfileModeAuto,
+		StreamProtocol: protocol.StreamProtoH1,
+	})
+	if ag.activeStreamProtocol() != protocol.StreamProtoH2Pooled {
+		t.Fatalf("30-min anti-flap dwell must block immediate auto flip back to h1, got %q", ag.activeStreamProtocol())
+	}
+
+	// 3. Explicit StreamProtocolLocked=true MUST bypass dwell immediately!
+	ag.applyNetPolicy(&protocol.NetPolicy{
+		Profile:              protocol.NetProfileCGNATFragile,
+		Mode:                 protocol.NetProfileModeAuto,
+		StreamProtocol:       protocol.StreamProtoH1,
+		StreamProtocolLocked: true,
+		DialRatePerSec:       5.0,
+		IdleConnTimeoutSec:   25,
+		ConnHint:             protocol.ConnHintSticky,
+	})
+	if ag.activeStreamProtocol() != protocol.StreamProtoH1 {
+		t.Fatalf("locked stream protocol must bypass dwell immediately, got %q", ag.activeStreamProtocol())
+	}
+	ag.streamMu.RLock()
+	h1Tr, _ := ag.streamClients[0].Transport.(*http.Transport)
+	ag.streamMu.RUnlock()
+	if h1Tr == nil || h1Tr.ForceAttemptHTTP2 || h1Tr.IdleConnTimeout != 25*time.Second || h1Tr.TLSClientConfig == nil || h1Tr.TLSClientConfig.NextProtos[0] != "http/1.1" {
+		t.Fatalf("expected h1 sticky transport with 25s idle timeout, got %+v", h1Tr)
+	}
+
+	// 4. Un-pinning a locked stream protocol (locked -> auto) must ALSO bypass dwell immediately
+	//    so reverting an A/B override back to auto takes effect without a 30-minute wait.
+	ag.applyNetPolicy(&protocol.NetPolicy{
+		Profile:              protocol.NetProfileCGNATFragile,
+		Mode:                 protocol.NetProfileModeAuto,
+		StreamProtocol:       protocol.StreamProtoH2Pooled,
+		StreamProtocolLocked: false,
+		H2PoolConns:          10,
+	})
+	if ag.activeStreamProtocol() != protocol.StreamProtoH2Pooled {
+		t.Fatalf("un-pinning locked stream protocol must bypass dwell immediately, got %q", ag.activeStreamProtocol())
+	}
+	_ = tls.VersionTLS13
 }

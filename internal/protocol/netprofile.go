@@ -55,6 +55,21 @@ func NormalizeNetProfileMode(s string) string {
 	}
 }
 
+// NormalizeStreamProtocolOverride validates an optional operator stream-protocol override
+// ("" / "auto" => automatic, "h1", or "h2_pooled").
+func NormalizeStreamProtocolOverride(s string) (string, bool) {
+	switch strings.ToLower(strings.TrimSpace(s)) {
+	case "", "auto":
+		return "", true
+	case StreamProtoH1:
+		return StreamProtoH1, true
+	case StreamProtoH2Pooled:
+		return StreamProtoH2Pooled, true
+	default:
+		return "", false
+	}
+}
+
 // NetTelemetry is passively collected by agent-b (plus optional 3s active probe)
 // and piggybacked on regular heartbeats to Center.
 type NetTelemetry struct {
@@ -70,6 +85,7 @@ type NetTelemetry struct {
 	SweetSpot         int     `json:"sweet_spot,omitempty"`           // controller current sweetSpot concurrency
 	PeakGoodputMbps   float64 `json:"peak_goodput_mbps,omitempty"`    // controller best sustained goodput in Mbps
 	AdaptiveState     string  `json:"adaptive_state,omitempty"`       // "probing" | "cruising" | "backoff" | "manual"
+	ActiveProtocol    string  `json:"active_protocol,omitempty"`      // active data-plane protocol ("h1" | "h2_pooled")
 	WindowSec         int     `json:"window_sec,omitempty"`           // sliding telemetry window length in seconds
 	ProbeCompleted    bool    `json:"probe_completed,omitempty"`      // true when freshly populated by active 3s probe
 }
@@ -98,6 +114,7 @@ type NetProfileSnapshot struct {
 	StallEvictRate      float64   `json:"stall_evict_rate,omitempty"` // 0..100%
 	LearnedSweetSpot    int       `json:"learned_sweet_spot,omitempty"`
 	LearnedPeakMbps     float64   `json:"learned_peak_mbps,omitempty"`
+	ActiveProtocol      string    `json:"active_protocol,omitempty"`
 	RecommendedProtocol string    `json:"recommended_protocol,omitempty"`
 	Confidence          string    `json:"confidence,omitempty"` // "low" | "medium" | "high"
 	Diagnosis           string    `json:"diagnosis,omitempty"`
@@ -116,10 +133,11 @@ type NetPolicy struct {
 	SoftMaxConc        int     `json:"soft_max_conc,omitempty"`         // >0 advisory ceiling when no manual override is set
 	DialRatePerSec     float64 `json:"dial_rate_per_sec,omitempty"`     // >0 new TCP dial rate cap (dials/sec)
 	IdleConnTimeoutSec int     `json:"idle_conn_timeout_sec,omitempty"` // >0 tighter idle timeout for short NAT state tables
-	ConnHint           string  `json:"conn_hint,omitempty"`             // "" | "sticky" (sent as X-Relay-Conn-Hint to agent-a)
-	StreamProtocol     string  `json:"stream_protocol,omitempty"`       // "" | "h1" | "h2_pooled"
-	H2PoolConns        int     `json:"h2_pool_conns,omitempty"`         // >0 independent H2 transports when StreamProtocol=="h2_pooled"
-	ProbeNonce         string  `json:"probe_nonce,omitempty"`           // non-empty monotonic token requesting a 1-shot 3s active probe
+	ConnHint             string  `json:"conn_hint,omitempty"`              // "" | "sticky" (sent as X-Relay-Conn-Hint to agent-a)
+	StreamProtocol       string  `json:"stream_protocol,omitempty"`        // "" | "h1" | "h2_pooled"
+	StreamProtocolLocked bool    `json:"stream_protocol_locked,omitempty"` // true when operator explicitly pinned stream protocol (bypasses 30m anti-flap dwell)
+	H2PoolConns          int     `json:"h2_pool_conns,omitempty"`          // >0 independent H2 transports when StreamProtocol=="h2_pooled"
+	ProbeNonce           string  `json:"probe_nonce,omitempty"`            // non-empty monotonic token requesting a 1-shot 3s active probe
 }
 
 const (
@@ -154,6 +172,14 @@ func ClassifyNetProfile(prev NetProfileSnapshot, obs NetObservation, targetBwMbp
 		out.EgressIP = ip
 	}
 	if ipChanged {
+		out.EgressPortSpan = 0
+		out.EgressPortSamples = 0
+		out.TLSTimeoutPct = 0
+		out.TLSAttempts = 0
+		out.SingleFlowP50MBps = 0
+		out.SingleFlowSamples = 0
+		out.HandshakeRTTP50Ms = 0
+		out.StallEvictRate = 0
 		out.LearnedSweetSpot = 0
 		out.LearnedPeakMbps = 0
 		out.CandidateProfile = ""
@@ -191,6 +217,9 @@ func ClassifyNetProfile(prev NetProfileSnapshot, obs NetObservation, targetBwMbp
 		}
 		if tel.StreamAttempts > 0 {
 			out.StallEvictRate = round1(clampFloat(float64(tel.StallEvictCount)*100.0/float64(tel.StreamAttempts), 0, 100))
+		}
+		if ap := strings.ToLower(strings.TrimSpace(tel.ActiveProtocol)); ap == StreamProtoH1 || ap == StreamProtoH2Pooled {
+			out.ActiveProtocol = ap
 		}
 		if tel.PeakGoodputMbps > out.LearnedPeakMbps && !math.IsNaN(tel.PeakGoodputMbps) && !math.IsInf(tel.PeakGoodputMbps, 0) {
 			out.LearnedPeakMbps = round1(tel.PeakGoodputMbps)
@@ -291,9 +320,10 @@ func evaluateCandidateProfile(s NetProfileSnapshot, targetBwMbps float64) (strin
 	// Priority 1: CGNAT / fragile new-connection profile (distinguished from outages by port-block or fast existing flows).
 	if (smallPortBlock && s.TLSAttempts >= 6 && s.TLSTimeoutPct >= 8.0) ||
 		(tightPortBlock && s.TLSAttempts >= 4 && s.TLSTimeoutPct >= 4.0) ||
-		(fastSingleFlow && s.TLSAttempts >= 6 && s.TLSTimeoutPct >= 15.0) {
+		(fastSingleFlow && s.TLSAttempts >= 6 && s.TLSTimeoutPct >= 15.0) ||
+		(smallPortBlock && fastSingleFlow && s.SingleFlowSamples >= 4 && s.StallEvictRate >= 12.0) {
 		conf := "medium"
-		if smallPortBlock && s.TLSAttempts >= 8 {
+		if smallPortBlock && (s.TLSAttempts >= 8 || s.StallEvictRate >= 15.0) {
 			conf = "high"
 		}
 		return NetProfileCGNATFragile, conf
@@ -344,9 +374,9 @@ func recommendedProtocolFor(profile string) string {
 	}
 }
 
-// BuildNetPolicy derives the active runtime policy from a node's NetProfileSnapshot.
-// Single source of truth used by both Center directives and UI previews.
-func BuildNetPolicy(snap NetProfileSnapshot, maxConcOverride int) *NetPolicy {
+// BuildNetPolicy derives the active runtime policy from a node's NetProfileSnapshot and optional
+// operator stream-protocol override. Single source of truth used by both Center directives and UI previews.
+func BuildNetPolicy(snap NetProfileSnapshot, maxConcOverride int, streamProtoOverride string) *NetPolicy {
 	prof := NormalizeNetProfile(snap.Profile)
 	if prof == "" {
 		prof = NetProfileUnknown
@@ -359,18 +389,18 @@ func BuildNetPolicy(snap NetProfileSnapshot, maxConcOverride int) *NetPolicy {
 	pol := &NetPolicy{
 		Profile:        prof,
 		Mode:           mode,
-		StreamProtocol: StreamProtoH1,
+		StreamProtocol: recommendedProtocolFor(prof),
 	}
 
 	switch prof {
 	case NetProfileCGNATFragile:
-		warm := 16
-		if snap.LearnedSweetSpot >= 8 && snap.LearnedSweetSpot <= 28 {
+		warm := 12
+		if snap.LearnedSweetSpot >= 6 && snap.LearnedSweetSpot <= 24 {
 			warm = snap.LearnedSweetSpot
 		}
 		pol.WarmStartConc = warm
 		if maxConcOverride <= 0 {
-			pol.SoftMaxConc = 32
+			pol.SoftMaxConc = 28
 		}
 		pol.DialRatePerSec = 5.0
 		pol.IdleConnTimeoutSec = 25
@@ -400,6 +430,14 @@ func BuildNetPolicy(snap NetProfileSnapshot, maxConcOverride int) *NetPolicy {
 	default:
 		if snap.LearnedSweetSpot >= 12 && snap.LearnedSweetSpot <= 96 {
 			pol.WarmStartConc = snap.LearnedSweetSpot
+		}
+	}
+
+	if sp, ok := NormalizeStreamProtocolOverride(streamProtoOverride); ok && sp != "" {
+		pol.StreamProtocol = sp
+		pol.StreamProtocolLocked = true
+		if sp == StreamProtoH2Pooled && pol.H2PoolConns <= 0 {
+			pol.H2PoolConns = 10
 		}
 	}
 	return pol

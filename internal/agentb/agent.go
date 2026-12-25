@@ -63,10 +63,24 @@ type cachedDiscover struct {
 	refreshing bool
 }
 
+type streamTransportSpec struct {
+	protocol        string  // "h1" | "h2_pooled"
+	h2PoolConns     int     // >0 independent H2 transports when protocol == "h2_pooled"
+	dialRatePerSec  float64 // >0 paces new TCP dials/sec
+	idleTimeoutSec  int     // >0 overrides idle conn timeout (for short NAT state tables)
+	stickyKeepAlive bool    // true uses tighter TCP keepalive & disables forced shard rotation
+}
+
+var (
+	protocolSwitchMinDwell = 30 * time.Minute
+	transportTuneMinDwell  = 60 * time.Second
+)
+
 type Agent struct {
 	cfg           *Config
 	store         *Store
 	logger        *slog.Logger
+	clientTLS     *tls.Config
 	apiMu         sync.RWMutex
 	apiClient     *http.Client
 	ownedAPICli   *http.Client
@@ -75,11 +89,16 @@ type Agent struct {
 	makeClaimCli  func() *http.Client
 	hbClient      *http.Client
 	sseClient     *http.Client
-	streamMu      sync.RWMutex
-	streamClients []*http.Client
-	makeStreamCli func() *http.Client
-	streamIdx     atomic.Uint64
-	limiter       *transfer.RateLimiter
+	streamMu            sync.RWMutex
+	streamClients       []*http.Client
+	makeStreamCli       func() *http.Client
+	streamSpec           streamTransportSpec
+	streamProtoWasLocked bool
+	lastProtoSwitchAt    time.Time
+	lastTransportTuneAt  time.Time
+	netConnHint          string
+	streamIdx           atomic.Uint64
+	limiter             *transfer.RateLimiter
 
 	workGate   *DynamicGate
 	streamGate *DynamicGate
@@ -218,10 +237,6 @@ func New(cfg *Config, logger *slog.Logger) (*Agent, error) {
 			apiIdleTimeout = 5 * time.Second
 		}
 	}
-	fastDialer := &net.Dialer{
-		Timeout:   10 * time.Second,
-		KeepAlive: 30 * time.Second,
-	}
 	// Short dial/TLS timeouts for CGNAT-resilient control & h1 data-plane sockets:
 	// healthy WAN handshakes finish in <1s; a 5-6s stall indicates a blackholed NAT 5-tuple.
 	cgnatDialer := &net.Dialer{
@@ -311,29 +326,6 @@ func New(cfg *Config, logger *slog.Logger) (*Agent, error) {
 		}
 	}
 
-	makeH2StreamClient := func() *http.Client {
-		return &http.Client{
-			// No overall Timeout on streaming/SSE client; bounded by ctx cancellation.
-			Transport: &http.Transport{
-				DialContext:           fastDialer.DialContext,
-				TLSClientConfig:       clientTLS.Clone(),
-				ForceAttemptHTTP2:     true,
-				MaxIdleConns:          8,
-				MaxIdleConnsPerHost:   4,
-				IdleConnTimeout:       90 * time.Second,
-				TLSHandshakeTimeout:   10 * time.Second,
-				ResponseHeaderTimeout: 10 * time.Second,
-				ReadBufferSize:        256 << 10,
-				WriteBufferSize:       64 << 10,
-				HTTP2: &http.HTTP2Config{
-					MaxReadFrameSize:              512 << 10,
-					MaxReceiveBufferPerConnection: 2 << 20,
-					MaxReceiveBufferPerStream:     2 << 20,
-				},
-			},
-		}
-	}
-
 	makeSSEClient := func() *http.Client {
 		return &http.Client{
 			// SSE stays open indefinitely waiting for wakeup events; no ResponseHeaderTimeout.
@@ -348,70 +340,8 @@ func New(cfg *Config, logger *slog.Logger) (*Agent, error) {
 		}
 	}
 
-	var (
-		streamClients []*http.Client
-		makeStreamCli func() *http.Client
-	)
-	if cfg.StreamProtocol == "h1" {
-		// Strict TLS 1.3 + HTTP/1.1 data-plane transport: eliminates HTTP/2's 4MiB flow-control cap
-		// and frame-copy overhead so each TCP socket rides the full 64MiB kernel TCP/BBR window for 10Gbps.
-		poolSize := cfg.MaxTotalStreams
-		if cfg.StreamConns > poolSize {
-			poolSize = cfg.StreamConns
-		}
-		if poolSize < 256 {
-			poolSize = 256
-		}
-		shards := 1
-		if cfg.StreamConnMaxAgeSec > 0 {
-			shards = 8
-		}
-		perShardPool := (poolSize + shards - 1) / shards
-		if perShardPool < 32 {
-			perShardPool = 32
-		}
-		idleTimeout := 90 * time.Second
-		if cfg.StreamConnMaxAgeSec > 0 {
-			idleTimeout = time.Duration(cfg.StreamConnMaxAgeSec) * time.Second
-			if idleTimeout < 5*time.Second {
-				idleTimeout = 5 * time.Second
-			}
-		}
-		streamDialer := &net.Dialer{
-			Timeout:   3 * time.Second,
-			KeepAlive: 15 * time.Second,
-		}
-		makeStreamCli = func() *http.Client {
-			h1TLS := clientTLS.Clone()
-			h1TLS.NextProtos = []string{"http/1.1"}
-			h1TLS.ClientSessionCache = tls.NewLRUClientSessionCache(256)
-			return &http.Client{
-				Transport: &http.Transport{
-					DialContext:           streamDialer.DialContext,
-					TLSClientConfig:       h1TLS,
-					ForceAttemptHTTP2:     false,
-					TLSNextProto:          make(map[string]func(authority string, c *tls.Conn) http.RoundTripper),
-					MaxIdleConns:          perShardPool,
-					MaxIdleConnsPerHost:   perShardPool,
-					IdleConnTimeout:       idleTimeout,
-					TLSHandshakeTimeout:   3 * time.Second,
-					ResponseHeaderTimeout: 8 * time.Second,
-					ReadBufferSize:        1 << 20,
-					WriteBufferSize:       256 << 10,
-				},
-			}
-		}
-		streamClients = make([]*http.Client, shards)
-		for i := range streamClients {
-			streamClients[i] = makeStreamCli()
-		}
-	} else {
-		makeStreamCli = makeH2StreamClient
-		streamClients = make([]*http.Client, cfg.StreamConns)
-		for i := range streamClients {
-			streamClients[i] = makeStreamCli()
-		}
-	}
+	initSpec := defaultStreamTransportSpec(cfg)
+	streamClients, makeStreamCli := buildStreamClientsForSpec(cfg, clientTLS, initSpec)
 
 	limiter := transfer.NewDynamicRateLimiter(int64(cfg.RateLimitMBps * 1024 * 1024))
 	workGate := NewDynamicGate(cfg.MaxConcurrent)
@@ -426,6 +356,7 @@ func New(cfg *Config, logger *slog.Logger) (*Agent, error) {
 		cfg:             cfg,
 		store:           store,
 		logger:          logger.With("component", "agent-b", "node_id", cfg.NodeID),
+		clientTLS:       clientTLS.Clone(),
 		limiter:         limiter,
 		apiClient:       initAPI,
 		ownedAPICli:     initAPI,
@@ -436,6 +367,7 @@ func New(cfg *Config, logger *slog.Logger) (*Agent, error) {
 		sseClient:       makeSSEClient(),
 		streamClients:   streamClients,
 		makeStreamCli:   makeStreamCli,
+		streamSpec:      initSpec,
 		workGate:        workGate,
 		streamGate:      streamGate,
 		adaptive:        adaptive,
@@ -562,6 +494,296 @@ func (a *Agent) doClaim(req *http.Request) (*http.Response, error) {
 	return a.getClaimClient().Do(req)
 }
 
+func defaultStreamTransportSpec(cfg *Config) streamTransportSpec {
+	if cfg != nil && cfg.StreamProtocol != protocol.StreamProtoH1 {
+		conns := cfg.StreamConns
+		if conns < 1 {
+			conns = 8
+		}
+		return streamTransportSpec{
+			protocol:    protocol.StreamProtoH2Pooled,
+			h2PoolConns: conns,
+		}
+	}
+	return streamTransportSpec{
+		protocol: protocol.StreamProtoH1,
+	}
+}
+
+func buildStreamClientsForSpec(cfg *Config, baseTLS *tls.Config, spec streamTransportSpec) ([]*http.Client, func() *http.Client) {
+	keepAlive := 15 * time.Second
+	if spec.stickyKeepAlive {
+		keepAlive = 10 * time.Second
+	}
+	streamDialer := &net.Dialer{
+		Timeout:   3 * time.Second,
+		KeepAlive: keepAlive,
+	}
+	var dialLim *dialRateLimiter
+	if spec.dialRatePerSec > 0 {
+		burst := int(spec.dialRatePerSec) + 1
+		if burst < 2 {
+			burst = 2
+		}
+		if burst > 12 {
+			burst = 12
+		}
+		dialLim = newDialRateLimiter(spec.dialRatePerSec, burst)
+	}
+	dialCtxFn := func(ctx context.Context, network, addr string) (net.Conn, error) {
+		if dialLim != nil {
+			if err := dialLim.Wait(ctx); err != nil {
+				return nil, err
+			}
+		}
+		return streamDialer.DialContext(ctx, network, addr)
+	}
+
+	idleTimeout := 90 * time.Second
+	if cfg != nil && cfg.StreamConnMaxAgeSec > 0 {
+		idleTimeout = time.Duration(cfg.StreamConnMaxAgeSec) * time.Second
+		if idleTimeout < 5*time.Second {
+			idleTimeout = 5 * time.Second
+		}
+	}
+	if spec.idleTimeoutSec > 0 {
+		polIdle := time.Duration(spec.idleTimeoutSec) * time.Second
+		if polIdle < 5*time.Second {
+			polIdle = 5 * time.Second
+		}
+		if polIdle < idleTimeout {
+			idleTimeout = polIdle
+		}
+	}
+
+	if spec.protocol == protocol.StreamProtoH2Pooled {
+		conns := spec.h2PoolConns
+		if conns <= 0 {
+			conns = 10
+		}
+		if conns > 512 {
+			conns = 512
+		}
+		makeH2 := func() *http.Client {
+			h2TLS := baseTLS.Clone()
+			h2TLS.NextProtos = []string{"h2", "http/1.1"}
+			h2TLS.ClientSessionCache = tls.NewLRUClientSessionCache(64)
+			return &http.Client{
+				// No overall Timeout on streaming client; bounded by per-request ctx & stall watchdog.
+				Transport: &http.Transport{
+					DialContext:           dialCtxFn,
+					TLSClientConfig:       h2TLS,
+					ForceAttemptHTTP2:     true,
+					MaxIdleConns:          8,
+					MaxIdleConnsPerHost:   4,
+					IdleConnTimeout:       idleTimeout,
+					TLSHandshakeTimeout:   3 * time.Second,
+					ResponseHeaderTimeout: 8 * time.Second,
+					ReadBufferSize:        1 << 20,
+					WriteBufferSize:       256 << 10,
+					HTTP2: &http.HTTP2Config{
+						MaxReadFrameSize:              512 << 10,
+						MaxReceiveBufferPerConnection: 16 << 20,
+						MaxReceiveBufferPerStream:     4 << 20,
+					},
+				},
+			}
+		}
+		clients := make([]*http.Client, conns)
+		for i := range clients {
+			clients[i] = makeH2()
+		}
+		return clients, makeH2
+	}
+
+	// Strict TLS 1.3 + HTTP/1.1 data-plane transport: eliminates HTTP/2 HoL blocking so each
+	// TCP socket rides the full kernel TCP/BBR window.
+	poolSize := 256
+	if cfg != nil {
+		if cfg.MaxTotalStreams > poolSize {
+			poolSize = cfg.MaxTotalStreams
+		}
+		if cfg.StreamConns > poolSize {
+			poolSize = cfg.StreamConns
+		}
+	}
+	shards := 1
+	if cfg != nil && cfg.StreamConnMaxAgeSec > 0 && !spec.stickyKeepAlive {
+		shards = 8
+	}
+	perShardPool := (poolSize + shards - 1) / shards
+	if perShardPool < 32 {
+		perShardPool = 32
+	}
+	makeH1 := func() *http.Client {
+		h1TLS := baseTLS.Clone()
+		h1TLS.NextProtos = []string{"http/1.1"}
+		h1TLS.ClientSessionCache = tls.NewLRUClientSessionCache(256)
+		return &http.Client{
+			Transport: &http.Transport{
+				DialContext:           dialCtxFn,
+				TLSClientConfig:       h1TLS,
+				ForceAttemptHTTP2:     false,
+				TLSNextProto:          make(map[string]func(authority string, c *tls.Conn) http.RoundTripper),
+				MaxIdleConns:          perShardPool,
+				MaxIdleConnsPerHost:   perShardPool,
+				IdleConnTimeout:       idleTimeout,
+				TLSHandshakeTimeout:   3 * time.Second,
+				ResponseHeaderTimeout: 8 * time.Second,
+				ReadBufferSize:        1 << 20,
+				WriteBufferSize:       256 << 10,
+			},
+		}
+	}
+	clients := make([]*http.Client, shards)
+	for i := range clients {
+		clients[i] = makeH1()
+	}
+	return clients, makeH1
+}
+
+func retireStreamClients(clients []*http.Client) {
+	for _, old := range clients {
+		if old == nil {
+			continue
+		}
+		if tr, ok := old.Transport.(*http.Transport); ok {
+			tr.CloseIdleConnections()
+			for _, delay := range []time.Duration{3 * time.Second, 10 * time.Second, 25 * time.Second} {
+				time.AfterFunc(delay, tr.CloseIdleConnections)
+			}
+		}
+	}
+}
+
+func (a *Agent) effectiveConnHint() string {
+	a.streamMu.RLock()
+	h := a.netConnHint
+	a.streamMu.RUnlock()
+	return h
+}
+
+func (a *Agent) activeStreamProtocol() string {
+	a.streamMu.RLock()
+	p := a.streamSpec.protocol
+	a.streamMu.RUnlock()
+	if p == "" {
+		return protocol.StreamProtoH1
+	}
+	return p
+}
+
+func (a *Agent) desiredStreamTransportSpec(pol *protocol.NetPolicy) streamTransportSpec {
+	spec := defaultStreamTransportSpec(a.cfg)
+	if pol == nil {
+		return spec
+	}
+	// Preserve local YAML stream_protocol until Center either classifies a concrete profile
+	// or explicitly locks a stream protocol override.
+	concrete := pol.Profile != "" && pol.Profile != protocol.NetProfileUnknown
+	if pol.StreamProtocolLocked || concrete {
+		switch strings.ToLower(strings.TrimSpace(pol.StreamProtocol)) {
+		case protocol.StreamProtoH1:
+			spec.protocol = protocol.StreamProtoH1
+			spec.h2PoolConns = 0
+		case protocol.StreamProtoH2Pooled:
+			spec.protocol = protocol.StreamProtoH2Pooled
+			if pol.H2PoolConns > 0 {
+				spec.h2PoolConns = clampInt(pol.H2PoolConns, 2, 32)
+			} else if spec.h2PoolConns <= 0 {
+				spec.h2PoolConns = 10
+			}
+		}
+	}
+	if pol.DialRatePerSec > 0 {
+		spec.dialRatePerSec = pol.DialRatePerSec
+	}
+	if pol.IdleConnTimeoutSec > 0 {
+		spec.idleTimeoutSec = pol.IdleConnTimeoutSec
+	}
+	spec.stickyKeepAlive = strings.EqualFold(strings.TrimSpace(pol.ConnHint), protocol.ConnHintSticky)
+	return spec
+}
+
+// applyNetPolicy applies Center's active transport policy (X-Relay-Conn-Hint, dial rate pacing,
+// tight NAT keepalive, and hot-switchable h1/h2_pooled data plane with 30m anti-flap dwell)
+// without interrupting any in-flight downloads.
+func (a *Agent) applyNetPolicy(pol *protocol.NetPolicy) {
+	hint := ""
+	if pol != nil && strings.EqualFold(strings.TrimSpace(pol.ConnHint), protocol.ConnHintSticky) {
+		hint = protocol.ConnHintSticky
+	}
+	isLocked := pol != nil && (pol.StreamProtocolLocked || pol.Mode == protocol.NetProfileModeLocked)
+	desired := a.desiredStreamTransportSpec(pol)
+	now := time.Now()
+
+	a.streamMu.Lock()
+	a.netConnHint = hint
+	if a.clientTLS == nil {
+		a.streamMu.Unlock()
+		return
+	}
+	wasLocked := a.streamProtoWasLocked
+	// Bypass 30-min anti-flap dwell when operator explicitly pins OR un-pins stream protocol / profile.
+	bypassDwell := isLocked || (wasLocked && !isLocked)
+	cur := a.streamSpec
+	if desired == cur {
+		a.streamProtoWasLocked = isLocked
+		a.streamMu.Unlock()
+		return
+	}
+	protoChanged := desired.protocol != cur.protocol
+	if protoChanged && !bypassDwell && !a.lastProtoSwitchAt.IsZero() && now.Sub(a.lastProtoSwitchAt) < protocolSwitchMinDwell {
+		desired.protocol = cur.protocol
+		desired.h2PoolConns = cur.h2PoolConns
+		if desired == cur {
+			a.streamProtoWasLocked = isLocked
+			a.streamMu.Unlock()
+			return
+		}
+		protoChanged = false
+	}
+	if !protoChanged && !bypassDwell && !a.lastTransportTuneAt.IsZero() && now.Sub(a.lastTransportTuneAt) < transportTuneMinDwell {
+		a.streamProtoWasLocked = isLocked
+		a.streamMu.Unlock()
+		return
+	}
+	baseTLS := a.clientTLS
+	a.streamMu.Unlock()
+
+	newClients, newMake := buildStreamClientsForSpec(a.cfg, baseTLS, desired)
+
+	a.streamMu.Lock()
+	a.streamProtoWasLocked = isLocked
+	if desired == a.streamSpec {
+		a.streamMu.Unlock()
+		retireStreamClients(newClients)
+		return
+	}
+	oldClients := a.streamClients
+	oldSpec := a.streamSpec
+	a.streamClients = newClients
+	a.makeStreamCli = newMake
+	a.streamSpec = desired
+	if desired.protocol != oldSpec.protocol {
+		a.lastProtoSwitchAt = now
+	}
+	a.lastTransportTuneAt = now
+	a.streamMu.Unlock()
+
+	retireStreamClients(oldClients)
+	if a.logger != nil {
+		a.logger.Info("hot-switched stream transport policy",
+			"old_proto", oldSpec.protocol,
+			"new_proto", desired.protocol,
+			"h2_pool_conns", desired.h2PoolConns,
+			"dial_rate_per_sec", desired.dialRatePerSec,
+			"idle_timeout_sec", desired.idleTimeoutSec,
+			"sticky", desired.stickyKeepAlive,
+		)
+	}
+}
+
 func (a *Agent) nextStreamClient() *http.Client {
 	a.streamMu.RLock()
 	n := uint64(len(a.streamClients))
@@ -599,8 +821,20 @@ func (a *Agent) streamRotateLoop(ctx context.Context) {
 		case <-ctx.Done():
 			return
 		case <-ticker.C:
-			fresh := a.makeStreamCli()
+			a.streamMu.RLock()
+			sticky := a.streamSpec.stickyKeepAlive
+			makeFn := a.makeStreamCli
+			a.streamMu.RUnlock()
+			if sticky || makeFn == nil {
+				continue
+			}
+			fresh := makeFn()
 			a.streamMu.Lock()
+			if a.streamSpec.stickyKeepAlive || len(a.streamClients) == 0 {
+				a.streamMu.Unlock()
+				retireStreamClients([]*http.Client{fresh})
+				continue
+			}
 			idx := nextShard % len(a.streamClients)
 			old := a.streamClients[idx]
 			a.streamClients[idx] = fresh
@@ -612,16 +846,7 @@ func (a *Agent) streamRotateLoop(ctx context.Context) {
 				a.rotateAPIClient(nil)
 			}
 
-			if old != nil {
-				if tr, ok := old.Transport.(*http.Transport); ok {
-					tr.CloseIdleConnections()
-					// Sweep again after in-flight requests on the retired shard finish so
-					// aged sockets never sit open until IdleConnTimeout.
-					for _, delay := range []time.Duration{3 * time.Second, 10 * time.Second, 25 * time.Second} {
-						time.AfterFunc(delay, tr.CloseIdleConnections)
-					}
-				}
-			}
+			retireStreamClients([]*http.Client{old})
 		}
 	}
 }
@@ -1387,10 +1612,9 @@ func (a *Agent) applyDirective(dir *protocol.ReceiverDirective, legacyAllowed []
 		}
 		if a.adaptive != nil {
 			a.adaptive.Configure(dir.ConcurrencyMode, dir.MaxConcurrent, dir.SuggestedStreamCap, dir.EffectiveTargetBandwidthMbps(), effRateMBps)
-			if dir.NetPolicy != nil && dir.NetPolicy.WarmStartConc > 0 {
-				a.adaptive.ApplyWarmStartOnce(dir.NetPolicy.WarmStartConc)
-			}
+			a.adaptive.ApplyNetPolicy(dir.NetPolicy)
 		}
+		a.applyNetPolicy(dir.NetPolicy)
 	}
 
 	if scopeChanged || policyChanged {
@@ -3276,7 +3500,7 @@ func (a *Agent) fetchRangeWithRetry(ctx context.Context, dl ActiveDownload, f *o
 		if a.netTracker != nil {
 			a.netTracker.RecordStreamAttempt(time.Now())
 		}
-		written, status, streamErr := a.streamRangeOnce(reqCtx, dl.ANodeID, u, dl.LeaseToken, f, cur, end, subMem, &lastActivity, &bodyStart, &attemptBytes)
+		written, status, streamErr := a.streamRangeOnce(reqCtx, ctx, dl.ANodeID, u, dl.LeaseToken, f, cur, end, subMem, &lastActivity, &bodyStart, &attemptBytes)
 		close(watchDone)
 		reqCancel()
 		a.streamGate.Release()
@@ -3323,15 +3547,18 @@ func (a *Agent) fetchRangeWithRetry(ctx context.Context, dl ActiveDownload, f *o
 	return 0, fmt.Errorf("range %d-%d exhausted retries at offset %d", start, end, cur)
 }
 
-func (a *Agent) streamRangeOnce(ctx context.Context, aNodeID, streamURL, leaseToken string, f *os.File, start, end int64, memBuf []byte, lastActivity, bodyStart, attemptBytes *atomic.Int64) (int64, int, error) {
+func (a *Agent) streamRangeOnce(ctx, parentCtx context.Context, aNodeID, streamURL, leaseToken string, f *os.File, start, end int64, memBuf []byte, lastActivity, bodyStart, attemptBytes *atomic.Int64) (int64, int, error) {
 	req, err := http.NewRequestWithContext(ctx, http.MethodGet, streamURL, nil)
 	if err != nil {
 		return 0, 0, err
 	}
 	req.Header.Set(protocol.HeaderLeaseToken, leaseToken)
 	req.Header.Set("Range", fmt.Sprintf("bytes=%d-%d", start, end))
+	if hint := a.effectiveConnHint(); hint != "" {
+		req.Header.Set(protocol.HeaderConnHint, hint)
+	}
 
-	resp, err := a.nextStreamClient().Do(a.withTLSTrace(req, ctx, aNodeID))
+	resp, err := a.nextStreamClient().Do(a.withTLSTrace(req, parentCtx, aNodeID))
 	if err != nil {
 		return 0, 0, err
 	}
@@ -3452,6 +3679,9 @@ func (a *Agent) streamOnce(ctx context.Context, dl ActiveDownload, offset int64)
 	req.Header.Set(protocol.HeaderLeaseToken, dl.LeaseToken)
 	if offset > 0 {
 		req.Header.Set("Range", fmt.Sprintf("bytes=%d-", offset))
+	}
+	if hint := a.effectiveConnHint(); hint != "" {
+		req.Header.Set(protocol.HeaderConnHint, hint)
 	}
 
 	if a.netTracker != nil {
@@ -3585,7 +3815,7 @@ func (a *Agent) leaseRenewLoop(ctx context.Context, dl *ActiveDownload) {
 			}
 			req.Header.Set("Content-Type", "application/json")
 			req.Header.Set(protocol.HeaderLeaseToken, dl.LeaseToken)
-			resp, err := a.doAPI(req)
+			resp, err := a.doAPI(a.withTLSTrace(req, ctx, dl.ANodeID))
 			if err == nil {
 				_ = resp.Body.Close()
 			}
@@ -3608,7 +3838,7 @@ func (a *Agent) sendAck(ctx context.Context, ack PendingAck) error {
 	req.Header.Set("Content-Type", "application/json")
 	req.Header.Set(protocol.HeaderLeaseToken, ack.LeaseToken)
 
-	resp, err := a.doAPI(req)
+	resp, err := a.doAPI(a.withTLSTrace(req, ctx, ""))
 	if err != nil {
 		return err
 	}
@@ -3633,7 +3863,7 @@ func (a *Agent) sendNack(ctx context.Context, dl ActiveDownload, reason string) 
 	}
 	req.Header.Set("Content-Type", "application/json")
 	req.Header.Set(protocol.HeaderLeaseToken, dl.LeaseToken)
-	resp, err := a.doAPI(req)
+	resp, err := a.doAPI(a.withTLSTrace(req, ctx, dl.ANodeID))
 	if err != nil {
 		return err
 	}
@@ -3685,7 +3915,7 @@ func (a *Agent) sendBatchAck(ctx context.Context, publicAddr string, acks []Pend
 	}
 	req.Header.Set("Content-Type", "application/json")
 
-	resp, err := a.doAPI(req)
+	resp, err := a.doAPI(a.withTLSTrace(req, ctx, ""))
 	if err != nil {
 		return nil, false, 0, err
 	}
@@ -4011,7 +4241,7 @@ func (a *Agent) sendHeartbeat(ctx context.Context) {
 		snap = a.adaptive.Snapshot()
 		if a.netTracker != nil {
 			ewmaBps, sweetSpot, peakMbps, st := a.adaptive.TelemetryStats()
-			netTel = a.netTracker.Snapshot(time.Now(), ewmaBps, sweetSpot, peakMbps, st)
+			netTel = a.netTracker.Snapshot(time.Now(), ewmaBps, sweetSpot, peakMbps, st, a.activeStreamProtocol())
 		}
 	}
 	var effRateMBps float64

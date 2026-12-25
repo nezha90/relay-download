@@ -191,6 +191,7 @@ type NodeRecord struct {
 	TargetBandwidthMbps   *float64            `json:"target_bandwidth_mbps,omitempty"`
 	NetProfileMode        string              `json:"net_profile_mode,omitempty"`
 	NetProfile            string              `json:"net_profile,omitempty"`
+	NetStreamProtocol     string              `json:"net_stream_protocol,omitempty"`
 	NetEgressIP           string              `json:"net_egress_ip,omitempty"`
 	NetSnapshot           *NetProfileSnapshot `json:"net_snapshot,omitempty"`
 	Paused                bool                `json:"paused,omitempty"`
@@ -587,6 +588,7 @@ type LiveNodeView struct {
 	TargetBandwidthMbps   *float64              `json:"target_bandwidth_mbps,omitempty"`
 	NetProfileMode        string                `json:"net_profile_mode,omitempty"`
 	NetProfile            string                `json:"net_profile,omitempty"`
+	NetStreamProtocol     string                `json:"net_stream_protocol,omitempty"`
 	NetEgressIP           string                `json:"net_egress_ip,omitempty"`
 	NetSnapshot           *NetProfileSnapshot   `json:"net_snapshot,omitempty"`
 	Paused                bool                  `json:"paused,omitempty"`

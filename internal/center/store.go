@@ -233,6 +233,7 @@ CREATE INDEX IF NOT EXISTS idx_admin_audit_logs_created ON admin_audit_logs(crea
 		`ALTER TABLE nodes ADD COLUMN target_bandwidth_mbps REAL NOT NULL DEFAULT 1000`,
 		`ALTER TABLE nodes ADD COLUMN net_profile_mode TEXT NOT NULL DEFAULT 'auto'`,
 		`ALTER TABLE nodes ADD COLUMN net_profile TEXT NOT NULL DEFAULT 'unknown'`,
+		`ALTER TABLE nodes ADD COLUMN net_stream_protocol TEXT NOT NULL DEFAULT ''`,
 		`ALTER TABLE nodes ADD COLUMN net_egress_ip TEXT NOT NULL DEFAULT ''`,
 		`ALTER TABLE nodes ADD COLUMN net_metrics_json TEXT NOT NULL DEFAULT '{}'`,
 	}
@@ -525,6 +526,7 @@ func (s *Store) UpsertNode(ctx context.Context, n protocol.NodeRecord, rawToken 
 	if netProf == "" {
 		netProf = protocol.NetProfileUnknown
 	}
+	netStreamProto, _ := protocol.NormalizeStreamProtocolOverride(n.NetStreamProtocol)
 	netMetricsJSON := "{}"
 	if n.NetSnapshot != nil {
 		if b, mErr := json.Marshal(n.NetSnapshot); mErr == nil && len(b) > 0 {
@@ -572,8 +574,8 @@ func (s *Store) UpsertNode(ctx context.Context, n protocol.NodeRecord, rawToken 
 	}
 	tokHash := auth.HashToken(rawToken)
 	_, err := s.db.ExecContext(ctx, `
-INSERT INTO nodes (id, name, role, owner_account_id, projects_json, project_schedule, project_weights_json, disk_policy, disk_affinity, active_disk_window, storage_dirs_json, disk_projects_json, disabled_disks_json, unplug_locked_disks_json, disk_gen, max_disk_usage_pct, concurrency_mode, max_concurrent_override, rate_limit_mbps, target_bandwidth_mbps, net_profile_mode, net_profile, net_egress_ip, net_metrics_json, paused, public_addr, token_hash, created_at)
-VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+INSERT INTO nodes (id, name, role, owner_account_id, projects_json, project_schedule, project_weights_json, disk_policy, disk_affinity, active_disk_window, storage_dirs_json, disk_projects_json, disabled_disks_json, unplug_locked_disks_json, disk_gen, max_disk_usage_pct, concurrency_mode, max_concurrent_override, rate_limit_mbps, target_bandwidth_mbps, net_profile_mode, net_profile, net_stream_protocol, net_egress_ip, net_metrics_json, paused, public_addr, token_hash, created_at)
+VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
 ON CONFLICT(id) DO UPDATE SET
 	name=excluded.name,
 	role=excluded.role,
@@ -596,12 +598,13 @@ ON CONFLICT(id) DO UPDATE SET
 	target_bandwidth_mbps=excluded.target_bandwidth_mbps,
 	net_profile_mode=excluded.net_profile_mode,
 	net_profile=excluded.net_profile,
+	net_stream_protocol=excluded.net_stream_protocol,
 	net_egress_ip=excluded.net_egress_ip,
 	net_metrics_json=excluded.net_metrics_json,
 	paused=excluded.paused,
 	public_addr=excluded.public_addr,
 	token_hash=CASE WHEN ? != '' THEN excluded.token_hash ELSE nodes.token_hash END
-`, n.ID, n.Name, n.Role, strings.TrimSpace(n.OwnerAccountID), string(projJSON), n.ProjectSchedule, string(projectWeightsJSON), n.DiskPolicy, diskAffInt, n.ActiveDiskWindow, string(storageDirsJSON), string(diskProjectsJSON), string(disDisksJSON), string(unplugLockedJSON), n.DiskGen, n.MaxDiskUsagePct, n.ConcurrencyMode, n.MaxConcurrentOverride, n.RateLimitMBps, targetBW, netMode, netProf, strings.TrimSpace(n.NetEgressIP), netMetricsJSON, pausedInt, n.PublicAddr, tokHash, n.CreatedAt, rawToken)
+`, n.ID, n.Name, n.Role, strings.TrimSpace(n.OwnerAccountID), string(projJSON), n.ProjectSchedule, string(projectWeightsJSON), n.DiskPolicy, diskAffInt, n.ActiveDiskWindow, string(storageDirsJSON), string(diskProjectsJSON), string(disDisksJSON), string(unplugLockedJSON), n.DiskGen, n.MaxDiskUsagePct, n.ConcurrencyMode, n.MaxConcurrentOverride, n.RateLimitMBps, targetBW, netMode, netProf, netStreamProto, strings.TrimSpace(n.NetEgressIP), netMetricsJSON, pausedInt, n.PublicAddr, tokHash, n.CreatedAt, rawToken)
 	return err
 }
 
@@ -742,9 +745,9 @@ func (s *Store) AuthenticateNode(ctx context.Context, id, rawToken, expectedRole
 	var pausedInt, diskAffInt int
 	var targetBW float64
 	err := s.db.QueryRowContext(ctx, `
-SELECT id, name, role, owner_account_id, projects_json, project_schedule, project_weights_json, disk_policy, disk_affinity, active_disk_window, storage_dirs_json, disk_projects_json, disabled_disks_json, unplug_locked_disks_json, disk_gen, max_disk_usage_pct, concurrency_mode, max_concurrent_override, rate_limit_mbps, target_bandwidth_mbps, net_profile_mode, net_profile, net_egress_ip, net_metrics_json, paused, public_addr, token_hash, created_at
+SELECT id, name, role, owner_account_id, projects_json, project_schedule, project_weights_json, disk_policy, disk_affinity, active_disk_window, storage_dirs_json, disk_projects_json, disabled_disks_json, unplug_locked_disks_json, disk_gen, max_disk_usage_pct, concurrency_mode, max_concurrent_override, rate_limit_mbps, target_bandwidth_mbps, net_profile_mode, net_profile, net_stream_protocol, net_egress_ip, net_metrics_json, paused, public_addr, token_hash, created_at
 FROM nodes WHERE id = ?
-`, id).Scan(&sn.ID, &sn.Name, &sn.Role, &sn.OwnerAccountID, &projJSON, &sn.ProjectSchedule, &projWeightsJSON, &sn.DiskPolicy, &diskAffInt, &sn.ActiveDiskWindow, &storageDirsJSON, &diskProjectsJSON, &disDisksJSON, &unplugLockedJSON, &sn.DiskGen, &sn.MaxDiskUsagePct, &sn.ConcurrencyMode, &sn.MaxConcurrentOverride, &sn.RateLimitMBps, &targetBW, &sn.NetProfileMode, &sn.NetProfile, &sn.NetEgressIP, &netMetricsJSON, &pausedInt, &sn.PublicAddr, &sn.TokenHash, &sn.CreatedAt)
+`, id).Scan(&sn.ID, &sn.Name, &sn.Role, &sn.OwnerAccountID, &projJSON, &sn.ProjectSchedule, &projWeightsJSON, &sn.DiskPolicy, &diskAffInt, &sn.ActiveDiskWindow, &storageDirsJSON, &diskProjectsJSON, &disDisksJSON, &unplugLockedJSON, &sn.DiskGen, &sn.MaxDiskUsagePct, &sn.ConcurrencyMode, &sn.MaxConcurrentOverride, &sn.RateLimitMBps, &targetBW, &sn.NetProfileMode, &sn.NetProfile, &sn.NetStreamProtocol, &sn.NetEgressIP, &netMetricsJSON, &pausedInt, &sn.PublicAddr, &sn.TokenHash, &sn.CreatedAt)
 	if errors.Is(err, sql.ErrNoRows) {
 		return nil, ErrNotFound
 	}
@@ -757,6 +760,7 @@ FROM nodes WHERE id = ?
 	sn.TargetBandwidthMbps = &targetBW
 	sn.NetProfileMode = protocol.NormalizeNetProfileMode(sn.NetProfileMode)
 	sn.NetProfile = protocol.NormalizeNetProfile(sn.NetProfile)
+	sn.NetStreamProtocol, _ = protocol.NormalizeStreamProtocolOverride(sn.NetStreamProtocol)
 	sn.NetSnapshot = decodeNetSnapshotJSON(netMetricsJSON, sn.NetProfileMode, sn.NetProfile, sn.NetEgressIP)
 	if expectedRole != "" && sn.Role != expectedRole {
 		return nil, errors.New("role mismatch")
@@ -794,7 +798,7 @@ FROM nodes WHERE id = ?
 
 func (s *Store) ListNodes(ctx context.Context) ([]protocol.NodeRecord, error) {
 	rows, err := s.db.QueryContext(ctx, `
-SELECT id, name, role, owner_account_id, projects_json, project_schedule, project_weights_json, disk_policy, disk_affinity, active_disk_window, storage_dirs_json, disk_projects_json, disabled_disks_json, unplug_locked_disks_json, disk_gen, max_disk_usage_pct, concurrency_mode, max_concurrent_override, rate_limit_mbps, target_bandwidth_mbps, net_profile_mode, net_profile, net_egress_ip, net_metrics_json, paused, public_addr, created_at
+SELECT id, name, role, owner_account_id, projects_json, project_schedule, project_weights_json, disk_policy, disk_affinity, active_disk_window, storage_dirs_json, disk_projects_json, disabled_disks_json, unplug_locked_disks_json, disk_gen, max_disk_usage_pct, concurrency_mode, max_concurrent_override, rate_limit_mbps, target_bandwidth_mbps, net_profile_mode, net_profile, net_stream_protocol, net_egress_ip, net_metrics_json, paused, public_addr, created_at
 FROM nodes ORDER BY role ASC, created_at ASC
 `)
 	if err != nil {
@@ -807,7 +811,7 @@ FROM nodes ORDER BY role ASC, created_at ASC
 		var projJSON, projWeightsJSON, storageDirsJSON, diskProjectsJSON, disDisksJSON, unplugLockedJSON, netMetricsJSON string
 		var pausedInt, diskAffInt int
 		var targetBW float64
-		if err := rows.Scan(&n.ID, &n.Name, &n.Role, &n.OwnerAccountID, &projJSON, &n.ProjectSchedule, &projWeightsJSON, &n.DiskPolicy, &diskAffInt, &n.ActiveDiskWindow, &storageDirsJSON, &diskProjectsJSON, &disDisksJSON, &unplugLockedJSON, &n.DiskGen, &n.MaxDiskUsagePct, &n.ConcurrencyMode, &n.MaxConcurrentOverride, &n.RateLimitMBps, &targetBW, &n.NetProfileMode, &n.NetProfile, &n.NetEgressIP, &netMetricsJSON, &pausedInt, &n.PublicAddr, &n.CreatedAt); err != nil {
+		if err := rows.Scan(&n.ID, &n.Name, &n.Role, &n.OwnerAccountID, &projJSON, &n.ProjectSchedule, &projWeightsJSON, &n.DiskPolicy, &diskAffInt, &n.ActiveDiskWindow, &storageDirsJSON, &diskProjectsJSON, &disDisksJSON, &unplugLockedJSON, &n.DiskGen, &n.MaxDiskUsagePct, &n.ConcurrencyMode, &n.MaxConcurrentOverride, &n.RateLimitMBps, &targetBW, &n.NetProfileMode, &n.NetProfile, &n.NetStreamProtocol, &n.NetEgressIP, &netMetricsJSON, &pausedInt, &n.PublicAddr, &n.CreatedAt); err != nil {
 			return nil, err
 		}
 		n.Paused = pausedInt != 0
@@ -817,6 +821,7 @@ FROM nodes ORDER BY role ASC, created_at ASC
 		n.TargetBandwidthMbps = &tb
 		n.NetProfileMode = protocol.NormalizeNetProfileMode(n.NetProfileMode)
 		n.NetProfile = protocol.NormalizeNetProfile(n.NetProfile)
+		n.NetStreamProtocol, _ = protocol.NormalizeStreamProtocolOverride(n.NetStreamProtocol)
 		n.NetSnapshot = decodeNetSnapshotJSON(netMetricsJSON, n.NetProfileMode, n.NetProfile, n.NetEgressIP)
 		_ = json.Unmarshal([]byte(projJSON), &n.Projects)
 		_ = json.Unmarshal([]byte(projWeightsJSON), &n.ProjectWeights)
@@ -854,9 +859,9 @@ func (s *Store) GetNode(ctx context.Context, id string) (*protocol.NodeRecord, e
 	var pausedInt, diskAffInt int
 	var targetBW float64
 	err := s.db.QueryRowContext(ctx, `
-SELECT id, name, role, owner_account_id, projects_json, project_schedule, project_weights_json, disk_policy, disk_affinity, active_disk_window, storage_dirs_json, disk_projects_json, disabled_disks_json, unplug_locked_disks_json, disk_gen, max_disk_usage_pct, concurrency_mode, max_concurrent_override, rate_limit_mbps, target_bandwidth_mbps, net_profile_mode, net_profile, net_egress_ip, net_metrics_json, paused, public_addr, created_at
+SELECT id, name, role, owner_account_id, projects_json, project_schedule, project_weights_json, disk_policy, disk_affinity, active_disk_window, storage_dirs_json, disk_projects_json, disabled_disks_json, unplug_locked_disks_json, disk_gen, max_disk_usage_pct, concurrency_mode, max_concurrent_override, rate_limit_mbps, target_bandwidth_mbps, net_profile_mode, net_profile, net_stream_protocol, net_egress_ip, net_metrics_json, paused, public_addr, created_at
 FROM nodes WHERE id = ?
-`, id).Scan(&n.ID, &n.Name, &n.Role, &n.OwnerAccountID, &projJSON, &n.ProjectSchedule, &projWeightsJSON, &n.DiskPolicy, &diskAffInt, &n.ActiveDiskWindow, &storageDirsJSON, &diskProjectsJSON, &disDisksJSON, &unplugLockedJSON, &n.DiskGen, &n.MaxDiskUsagePct, &n.ConcurrencyMode, &n.MaxConcurrentOverride, &n.RateLimitMBps, &targetBW, &n.NetProfileMode, &n.NetProfile, &n.NetEgressIP, &netMetricsJSON, &pausedInt, &n.PublicAddr, &n.CreatedAt)
+`, id).Scan(&n.ID, &n.Name, &n.Role, &n.OwnerAccountID, &projJSON, &n.ProjectSchedule, &projWeightsJSON, &n.DiskPolicy, &diskAffInt, &n.ActiveDiskWindow, &storageDirsJSON, &diskProjectsJSON, &disDisksJSON, &unplugLockedJSON, &n.DiskGen, &n.MaxDiskUsagePct, &n.ConcurrencyMode, &n.MaxConcurrentOverride, &n.RateLimitMBps, &targetBW, &n.NetProfileMode, &n.NetProfile, &n.NetStreamProtocol, &n.NetEgressIP, &netMetricsJSON, &pausedInt, &n.PublicAddr, &n.CreatedAt)
 	if errors.Is(err, sql.ErrNoRows) {
 		return nil, ErrNotFound
 	}
@@ -869,6 +874,7 @@ FROM nodes WHERE id = ?
 	n.TargetBandwidthMbps = &targetBW
 	n.NetProfileMode = protocol.NormalizeNetProfileMode(n.NetProfileMode)
 	n.NetProfile = protocol.NormalizeNetProfile(n.NetProfile)
+	n.NetStreamProtocol, _ = protocol.NormalizeStreamProtocolOverride(n.NetStreamProtocol)
 	n.NetSnapshot = decodeNetSnapshotJSON(netMetricsJSON, n.NetProfileMode, n.NetProfile, n.NetEgressIP)
 	_ = json.Unmarshal([]byte(projJSON), &n.Projects)
 	_ = json.Unmarshal([]byte(projWeightsJSON), &n.ProjectWeights)

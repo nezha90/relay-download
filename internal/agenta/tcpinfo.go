@@ -28,6 +28,7 @@ type streamConnMeta struct {
 	conn       net.Conn
 	isStream   atomic.Bool
 	protoMajor atomic.Int32
+	sticky     atomic.Bool
 	retired    atomic.Bool
 }
 
@@ -47,6 +48,13 @@ const (
 	// still sustaining >= 700 KiB/s (e.g. a fast ECMP path).
 	retireAgedBusySec = 35.0
 	retireAgedRateBps = 700 * 1024
+	// Under sticky mode (CGNAT / fragile new-connection receivers sending X-Relay-Conn-Hint: sticky),
+	// keep established sockets alive much longer and NEVER retire sockets sustaining >= 700 KiB/s,
+	// only evicting genuinely collapsed/zombie sockets so we avoid triggering CGNAT TLS storms.
+	retireStickyDegradedBusySec = 15.0
+	retireStickyDegradedRateBps = 256 * 1024
+	retireStickyAgedBusySec     = 120.0
+	retireStickyAgedRateBps     = 512 * 1024
 	// Sanity upper bound to ignore kernel UINT64_MAX "unlimited" pacing_rate on non-BBR sockets.
 	maxValidPacingRateBps = 100 << 30
 )
@@ -55,7 +63,10 @@ const (
 // sustained WAN packet loss AND has degraded (e.g., BBR v1 PROBE_BW ratchet-down,
 // bad ECMP hash, or ISP per-flow long-connection QoS policing).
 // On clean WAN links (< 3% loss), it always returns false so keep-alive sockets persist.
-func shouldRetireStreamConn(wallAge time.Duration, info tcpConnInfo) bool {
+// When sticky is true (receiver requested X-Relay-Conn-Hint: sticky due to CGNAT/fragile dials),
+// fast established sockets (>= 700 KiB/s) are NEVER retired regardless of loss or age, and only
+// severely degraded sockets are retired after longer grace periods.
+func shouldRetireStreamConn(wallAge time.Duration, info tcpConnInfo, sticky bool) bool {
 	var lossPct float64
 	switch {
 	case info.BytesSent >= retireMinBytesSent:
@@ -86,6 +97,26 @@ func shouldRetireStreamConn(wallAge time.Duration, info tcpConnInfo) bool {
 	var avgGoodput float64
 	if busySec >= 1.0 && info.BytesSent > info.BytesRetrans {
 		avgGoodput = float64(info.BytesSent-info.BytesRetrans) / busySec
+	}
+
+	if sticky {
+		if liveRate >= retireAgedRateBps {
+			return false
+		}
+		if busySec >= retireStickyDegradedBusySec {
+			if liveRate > 0 && liveRate < retireStickyDegradedRateBps {
+				return true
+			}
+			if liveRate == 0 && busySec >= 20.0 && avgGoodput > 0 && avgGoodput < retireStickyDegradedRateBps {
+				return true
+			}
+		}
+		if busySec >= retireStickyAgedBusySec {
+			if liveRate == 0 || liveRate < retireStickyAgedRateBps {
+				return true
+			}
+		}
+		return false
 	}
 
 	if busySec >= retireDegradedBusySec {

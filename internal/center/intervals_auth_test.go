@@ -870,3 +870,95 @@ func TestLiveSpeedRingAndActive24hConsistency(t *testing.T) {
 		t.Fatalf("sum of active_24h speeds (%d) diverged from overview 5m active_24h (%d)", sumB, iv24.ActiveAvgSpeedBps)
 	}
 }
+
+func TestNetStreamProtocolOverrideValidationAndHeartbeatPersistence(t *testing.T) {
+	dir := t.TempDir()
+	caCert := filepath.Join(dir, "ca.crt")
+	caKey := filepath.Join(dir, "ca.key")
+	if err := pki.InitCA(caCert, caKey, "Test CA", 365); err != nil {
+		t.Fatalf("InitCA: %v", err)
+	}
+	srvCert := filepath.Join(dir, "center.crt")
+	srvKey := filepath.Join(dir, "center.key")
+	if err := pki.IssueCert(caCert, caKey, srvCert, srvKey, "center", []string{"127.0.0.1"}, nil, 365); err != nil {
+		t.Fatalf("IssueCert: %v", err)
+	}
+	srv, err := New(&Config{
+		Listen:       "127.0.0.1:0",
+		TLSCert:      srvCert,
+		TLSKey:       srvKey,
+		CACert:       caCert,
+		DBPath:       filepath.Join(dir, "center.db"),
+		ReleasesDir:  filepath.Join(dir, "releases"),
+		JWTSecret:    "jwt-secret",
+		CenterSecret: "center-secret",
+		AdminToken:   "adm-tok",
+	}, nil)
+	if err != nil {
+		t.Fatalf("New: %v", err)
+	}
+	defer srv.Shutdown(context.Background())
+	h := srv.routes()
+
+	cReq := httptest.NewRequest(http.MethodPost, "/api/v1/admin/nodes", strings.NewReader(`{"id":"rx-h2","name":"NAS H2","role":"agent_b","projects":[]}`))
+	cReq.Header.Set(protocol.HeaderAdminToken, "adm-tok")
+	cRec := httptest.NewRecorder()
+	h.ServeHTTP(cRec, cReq)
+	if cRec.Code != http.StatusOK {
+		t.Fatalf("create node: %d %s", cRec.Code, cRec.Body.String())
+	}
+	var created struct {
+		Token string `json:"token"`
+	}
+	_ = json.Unmarshal(cRec.Body.Bytes(), &created)
+
+	// 1. Invalid net_stream_protocol must be rejected with HTTP 400.
+	badReq := httptest.NewRequest(http.MethodPut, "/api/v1/admin/nodes/rx-h2", strings.NewReader(`{"net_stream_protocol":"quic"}`))
+	badReq.Header.Set(protocol.HeaderAdminToken, "adm-tok")
+	badRec := httptest.NewRecorder()
+	h.ServeHTTP(badRec, badReq)
+	if badRec.Code != http.StatusBadRequest {
+		t.Fatalf("expected 400 for invalid net_stream_protocol, got %d %s", badRec.Code, badRec.Body.String())
+	}
+
+	// 2. Pin to h2_pooled via admin API.
+	okReq := httptest.NewRequest(http.MethodPut, "/api/v1/admin/nodes/rx-h2", strings.NewReader(`{"net_stream_protocol":"h2_pooled"}`))
+	okReq.Header.Set(protocol.HeaderAdminToken, "adm-tok")
+	okRec := httptest.NewRecorder()
+	h.ServeHTTP(okRec, okReq)
+	if okRec.Code != http.StatusOK {
+		t.Fatalf("expected 200 pinning h2_pooled, got %d %s", okRec.Code, okRec.Body.String())
+	}
+
+	// 3. Heartbeat triggers UpdateNodeNetProfile; net_stream_protocol must survive and push locked h2_pooled policy!
+	hbReq := httptest.NewRequest(http.MethodPost, "/api/v1/b/heartbeat", strings.NewReader(`{"node_id":"rx-h2","projects":[],"net_telemetry":{"tls_attempts":10,"single_flow_p50_bps":8388608,"single_flow_samples":6,"handshake_rtt_p50_ms":180,"active_speed_bps":62914560,"active_protocol":"h2_pooled"}}`))
+	hbReq.RemoteAddr = "36.34.5.128:18001"
+	hbReq.Header.Set(protocol.HeaderNodeID, "rx-h2")
+	hbReq.Header.Set(protocol.HeaderNodeToken, created.Token)
+	hbRec := httptest.NewRecorder()
+	h.ServeHTTP(hbRec, hbReq)
+	if hbRec.Code != http.StatusOK {
+		t.Fatalf("heartbeat failed: %d %s", hbRec.Code, hbRec.Body.String())
+	}
+	var hbResp protocol.HeartbeatResp
+	_ = json.Unmarshal(hbRec.Body.Bytes(), &hbResp)
+	if hbResp.Directive == nil || hbResp.Directive.NetPolicy == nil {
+		t.Fatalf("expected NetPolicy in heartbeat directive")
+	}
+	pol := hbResp.Directive.NetPolicy
+	if pol.StreamProtocol != protocol.StreamProtoH2Pooled || !pol.StreamProtocolLocked || pol.H2PoolConns != 10 {
+		t.Fatalf("expected locked h2_pooled policy with 10 conns, got %+v", pol)
+	}
+
+	// 4. Verify persisted DB record still holds net_stream_protocol="h2_pooled" and active_protocol="h2_pooled".
+	rec, err := srv.store.GetNode(context.Background(), "rx-h2")
+	if err != nil {
+		t.Fatalf("GetNode: %v", err)
+	}
+	if rec.NetStreamProtocol != protocol.StreamProtoH2Pooled {
+		t.Fatalf("expected persisted net_stream_protocol=h2_pooled after heartbeat flush, got %q", rec.NetStreamProtocol)
+	}
+	if rec.NetSnapshot == nil || rec.NetSnapshot.ActiveProtocol != protocol.StreamProtoH2Pooled {
+		t.Fatalf("expected persisted ActiveProtocol=h2_pooled, got %+v", rec.NetSnapshot)
+	}
+}

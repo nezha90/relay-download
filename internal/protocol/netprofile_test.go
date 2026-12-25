@@ -32,9 +32,19 @@ func TestClassifyNetProfile_OrthogonalProfilesAndHysteresis(t *testing.T) {
 	if s1.LearnedSweetSpot != 22 {
 		t.Fatalf("expected LearnedSweetSpot=22, got %d", s1.LearnedSweetSpot)
 	}
-	pol := BuildNetPolicy(s1, 0)
-	if pol.WarmStartConc != 22 || pol.SoftMaxConc != 32 || pol.DialRatePerSec != 5.0 || pol.IdleConnTimeoutSec != 25 || pol.ConnHint != ConnHintSticky {
+	pol := BuildNetPolicy(s1, 0, "")
+	if pol.WarmStartConc != 22 || pol.SoftMaxConc != 28 || pol.DialRatePerSec != 5.0 || pol.IdleConnTimeoutSec != 25 || pol.ConnHint != ConnHintSticky || pol.StreamProtocolLocked {
 		t.Fatalf("unexpected cgnat_fragile policy: %+v", pol)
+	}
+	// Stream protocol override locks immediately and survives BuildNetPolicy.
+	polH2 := BuildNetPolicy(s1, 0, StreamProtoH2Pooled)
+	if polH2.StreamProtocol != StreamProtoH2Pooled || !polH2.StreamProtocolLocked || polH2.H2PoolConns != 10 {
+		t.Fatalf("expected locked h2_pooled override, got %+v", polH2)
+	}
+	// Manual maxConcOverride disables SoftMaxConc cap.
+	polOvr := BuildNetPolicy(s1, 64, "")
+	if polOvr.SoftMaxConc != 0 {
+		t.Fatalf("expected SoftMaxConc=0 when maxConcOverride=64, got %+v", polOvr)
 	}
 
 	// 2. Hysteresis anti-flap: 1 or 2 clean windows must NOT exit cgnat_fragile prematurely (requires 3).
@@ -123,7 +133,7 @@ func TestClassifyNetProfile_HighRTTLossyOutageImmunityLockedAndIPReset(t *testin
 	if sMob.Profile != NetProfileHighRTTLossy {
 		t.Fatalf("expected high_rtt_lossy, got %+v", sMob)
 	}
-	polMob := BuildNetPolicy(sMob, 0)
+	polMob := BuildNetPolicy(sMob, 0, "")
 	if polMob.WarmStartConc != 82 || polMob.ConnHint != "" || polMob.DialRatePerSec != 0 {
 		t.Fatalf("unexpected high_rtt_lossy policy: %+v", polMob)
 	}
@@ -142,13 +152,15 @@ func TestClassifyNetProfile_HighRTTLossyOutageImmunityLockedAndIPReset(t *testin
 		t.Fatalf("outage/backoff must not corrupt profile or learned sweetSpot: %+v", sOutage)
 	}
 
-	// 3. Egress IP change resets learned memory and auto profile so new line re-learns cleanly.
-	sNewIP := ClassifyNetProfile(sMob, NetObservation{
+	// 3. Egress IP change resets learned memory, stale metrics, and auto profile so new line re-learns cleanly.
+	sMobWithStall := sMob
+	sMobWithStall.StallEvictRate = 25.0
+	sNewIP := ClassifyNetProfile(sMobWithStall, NetObservation{
 		Now:      t0.Add(4 * time.Minute),
 		EgressIP: "1.2.3.4",
 	}, 1000)
-	if sNewIP.Profile != NetProfileUnknown || sNewIP.LearnedSweetSpot != 0 || sNewIP.EgressIP != "1.2.3.4" {
-		t.Fatalf("egress IP change must reset auto profile and learned memory: %+v", sNewIP)
+	if sNewIP.Profile != NetProfileUnknown || sNewIP.LearnedSweetSpot != 0 || sNewIP.EgressIP != "1.2.3.4" || sNewIP.StallEvictRate != 0 || sNewIP.SingleFlowSamples != 0 {
+		t.Fatalf("egress IP change must reset auto profile, learned memory, and stale metrics: %+v", sNewIP)
 	}
 
 	// 4. Locked mode preserves operator-chosen profile across IP change and opposite telemetry.
@@ -171,5 +183,44 @@ func TestClassifyNetProfile_HighRTTLossyOutageImmunityLockedAndIPReset(t *testin
 	}
 	if sLocked.EgressIP != "36.34.5.128" || sLocked.TLSTimeoutPct != 40.0 {
 		t.Fatalf("locked mode must still refresh live telemetry metrics: %+v", sLocked)
+	}
+}
+
+func TestClassifyNetProfile_FastFlowStallEvictCGNATAndProtocolOverride(t *testing.T) {
+	t0 := time.Date(2026, 12, 25, 4, 0, 0, 0, time.UTC)
+
+	// Empirical Unicom CGNAT signature: 2048-port block + fast established flows (4.8 MiB/s) +
+	// heavy mid-stream stall evictions (20%) even when low-volume passive TLS timeouts show 0%.
+	snap := ClassifyNetProfile(NetProfileSnapshot{}, NetObservation{
+		Now:               t0,
+		EgressIP:          "36.34.5.128",
+		EgressPortSpan:    2028,
+		EgressPortSamples: 29,
+		Telemetry: &NetTelemetry{
+			TLSAttempts:       20,
+			SingleFlowP50Bps:  5 << 20,
+			SingleFlowSamples: 16,
+			HandshakeRTTP50Ms: 195,
+			StreamAttempts:    50,
+			StallEvictCount:   10, // 20%
+			ActiveSpeedBps:    40 << 20,
+			ActiveProtocol:    StreamProtoH2Pooled,
+		},
+	}, 1000)
+	if snap.Profile != NetProfileCGNATFragile || snap.Confidence != "high" {
+		t.Fatalf("expected high-confidence cgnat_fragile from fast-flow + stall evict + port block, got %+v", snap)
+	}
+	if snap.ActiveProtocol != StreamProtoH2Pooled {
+		t.Fatalf("expected ActiveProtocol=%s, got %q", StreamProtoH2Pooled, snap.ActiveProtocol)
+	}
+
+	if v, ok := NormalizeStreamProtocolOverride("auto"); !ok || v != "" {
+		t.Fatalf("expected auto -> '', true; got %q, %v", v, ok)
+	}
+	if v, ok := NormalizeStreamProtocolOverride("h2_pooled"); !ok || v != StreamProtoH2Pooled {
+		t.Fatalf("expected h2_pooled, true; got %q, %v", v, ok)
+	}
+	if _, ok := NormalizeStreamProtocolOverride("quic"); ok {
+		t.Fatalf("expected invalid protocol 'quic' to be rejected")
 	}
 }

@@ -148,6 +148,8 @@ type AdaptiveController struct {
 	streamRatio         float64
 	minConc             int
 	maxCap              int
+	maxConcOverride     int
+	softMaxConc         int // >0 advisory profile ceiling when maxConcOverride == 0 (auto-breaks out >115% target BW)
 	suggestedStreamCap  int
 	targetBandwidthMbps float64 // soft reference ceiling in Mbps (default 1000; 0 = disabled)
 	hardRateLimitMBps   float64 // effective hard rate limit in MiB/s (0 = unlimited)
@@ -321,6 +323,7 @@ func (c *AdaptiveController) Configure(mode string, maxConcOverride, suggestedSt
 			newCap = 1024
 		}
 	}
+	c.maxConcOverride = maxConcOverride
 	c.maxCap = newCap
 	c.minConc = computeMinConc(newCap)
 	c.suggestedStreamCap = suggestedStreamCap
@@ -333,6 +336,8 @@ func (c *AdaptiveController) Configure(mode string, maxConcOverride, suggestedSt
 	c.targetBandwidthMbps = targetBandwidthMbps
 	c.hardRateLimitMBps = hardRateLimitMBps
 
+	effCap := c.effectiveCapLocked()
+	effMin := c.effectiveMinLocked(effCap)
 	if c.mode == protocol.ConcurrencyManual {
 		c.currentConc = newCap
 		c.sweetSpot = newCap
@@ -340,23 +345,23 @@ func (c *AdaptiveController) Configure(mode string, maxConcOverride, suggestedSt
 		c.probeDir = 0
 		c.reason = "手动固定并发"
 	} else {
-		if c.currentConc > newCap {
-			c.currentConc = newCap
+		if c.currentConc > effCap {
+			c.currentConc = effCap
 		}
-		if c.currentConc < c.minConc {
-			c.currentConc = c.minConc
+		if c.currentConc < effMin {
+			c.currentConc = effMin
 		}
-		if c.sweetSpot > newCap {
-			c.sweetSpot = newCap
+		if c.sweetSpot > effCap {
+			c.sweetSpot = effCap
 		}
-		if c.sweetSpot < c.minConc {
-			c.sweetSpot = c.minConc
+		if c.sweetSpot < effMin {
+			c.sweetSpot = effMin
 		}
-		if c.probePrevConc > newCap {
-			c.probePrevConc = newCap
+		if c.probePrevConc > effCap {
+			c.probePrevConc = effCap
 		}
-		if c.probePrevConc < c.minConc {
-			c.probePrevConc = c.minConc
+		if c.probePrevConc < effMin {
+			c.probePrevConc = effMin
 		}
 		if c.state == "manual" {
 			c.state = "probing"
@@ -368,6 +373,92 @@ func (c *AdaptiveController) Configure(mode string, maxConcOverride, suggestedSt
 	}
 	c.currentStreams = computeStreamLimit(c.currentConc, c.streamRatio, max(c.localMaxStreams, c.maxCap), c.suggestedStreamCap)
 	c.applyGatesLocked()
+}
+
+// effectiveCapLocked returns the active concurrency upper bound. Manual mode and explicit
+// max_concurrent_override always win. Otherwise an advisory SoftMaxConc from Center's network
+// profile bounds concurrency UNLESS live goodput breaks out >115% above target_bandwidth_mbps
+// (with no hard rate limit), so line upgrades (2.5G/10G) are never artificially capped.
+func (c *AdaptiveController) effectiveCapLocked() int {
+	if c.mode == protocol.ConcurrencyManual || c.maxConcOverride > 0 || c.softMaxConc <= 0 || c.softMaxConc >= c.maxCap {
+		return c.maxCap
+	}
+	if c.hardRateLimitMBps <= 0 {
+		if softRef := c.effectiveSoftRefBpsLocked(); softRef > 0 && c.ewmaGoodput > softRef*1.15 {
+			return c.maxCap
+		}
+	}
+	return c.softMaxConc
+}
+
+func (c *AdaptiveController) effectiveMinLocked(effCap int) int {
+	m := computeMinConc(effCap)
+	if m > effCap {
+		return effCap
+	}
+	return m
+}
+
+// ApplyNetPolicy applies Center's network-profile advisory ceiling (SoftMaxConc) and one-shot
+// boot warm-start concurrency without overriding explicit operator concurrency overrides.
+func (c *AdaptiveController) ApplyNetPolicy(pol *protocol.NetPolicy) {
+	if c == nil {
+		return
+	}
+	c.mu.Lock()
+	defer c.mu.Unlock()
+
+	softCap := 0
+	warm := 0
+	if pol != nil {
+		if pol.SoftMaxConc > 0 {
+			softCap = pol.SoftMaxConc
+			if softCap > 1024 {
+				softCap = 1024
+			}
+		}
+		warm = pol.WarmStartConc
+	}
+	c.softMaxConc = softCap
+	if c.mode != protocol.ConcurrencyAuto {
+		return
+	}
+
+	effCap := c.effectiveCapLocked()
+	effMin := c.effectiveMinLocked(effCap)
+	changed := false
+	if warm > 0 && !c.warmStartApplied && !c.evaluatedOnce {
+		clamped := clampInt(warm, effMin, effCap)
+		c.warmStartApplied = true
+		c.currentConc = clamped
+		c.sweetSpot = clamped
+		c.probePrevConc = clamped
+		changed = true
+	}
+	if c.currentConc > effCap {
+		c.currentConc = effCap
+		changed = true
+	}
+	if c.currentConc < effMin {
+		c.currentConc = effMin
+		changed = true
+	}
+	if c.sweetSpot > effCap {
+		c.sweetSpot = effCap
+	}
+	if c.sweetSpot < effMin {
+		c.sweetSpot = effMin
+	}
+	if c.probePrevConc > effCap {
+		c.probePrevConc = effCap
+	}
+	if c.probePrevConc < effMin {
+		c.probePrevConc = effMin
+	}
+	if changed {
+		c.currentStreams = computeStreamLimit(c.currentConc, c.streamRatio, max(c.localMaxStreams, c.maxCap), c.suggestedStreamCap)
+		c.applyGatesLocked()
+	}
 }
 
 // effectiveSoftRefBpsLocked returns the effective soft reference ceiling in bytes/sec,
@@ -408,7 +499,9 @@ func (c *AdaptiveController) ApplyWarmStartOnce(warmStartConc int) {
 	if c.warmStartApplied || c.evaluatedOnce || c.mode != protocol.ConcurrencyAuto {
 		return
 	}
-	clamped := clampInt(warmStartConc, c.minConc, c.maxCap)
+	effCap := c.effectiveCapLocked()
+	effMin := c.effectiveMinLocked(effCap)
+	clamped := clampInt(warmStartConc, effMin, effCap)
 	c.warmStartApplied = true
 	c.currentConc = clamped
 	c.sweetSpot = clamped
@@ -434,14 +527,7 @@ func (c *AdaptiveController) Snapshot() AdaptiveSnapshot {
 	}
 	c.mu.Lock()
 	defer c.mu.Unlock()
-	return AdaptiveSnapshot{
-		Mode:                c.mode,
-		EffectiveConcurrent: c.currentConc,
-		MaxConcurrentCap:    c.maxCap,
-		EffectiveStreams:    c.currentStreams,
-		State:               c.state,
-		Reason:              c.reason,
-	}
+	return c.snapshotLocked()
 }
 
 // Evaluate runs one closed-loop control step for an elapsed window dt.
@@ -490,6 +576,20 @@ func (c *AdaptiveController) Evaluate(dt time.Duration, inFlight int, pendingAck
 	// Gentle decay on historical peak so long-term network shifts are re-learned.
 	c.bestGoodput *= 0.996
 
+	effCap := c.effectiveCapLocked()
+	effMin := c.effectiveMinLocked(effCap)
+	if c.currentConc > effCap {
+		c.currentConc = effCap
+		if c.sweetSpot > effCap {
+			c.sweetSpot = effCap
+		}
+		if c.probePrevConc > effCap {
+			c.probePrevConc = effCap
+		}
+		c.currentStreams = computeStreamLimit(c.currentConc, c.streamRatio, max(c.localMaxStreams, c.maxCap), c.suggestedStreamCap)
+		c.applyGatesLocked()
+	}
+
 	// 1. Hard backpressure signals -> immediate multiplicative decrease (AIMD beta = 0.80).
 	// Anchor diskLag to static configured caps (never currentConc!) to prevent death-spiral cascades
 	// when ack_batch_size is large (e.g. 384 files buffered normally every 3s).
@@ -500,8 +600,8 @@ func (c *AdaptiveController) Evaluate(dt time.Duration, inFlight int, pendingAck
 	diskLag := pendingAcks > diskLagLimit
 	if bp503 > 0 || (c.cooldownEpochs == 0 && (highErrs || diskLag)) {
 		next := int(math.Floor(float64(c.currentConc) * 0.80))
-		if next < c.minConc {
-			next = c.minConc
+		if next < effMin {
+			next = effMin
 		}
 		c.currentConc = next
 		c.sweetSpot = next
@@ -555,13 +655,13 @@ func (c *AdaptiveController) Evaluate(dt time.Duration, inFlight int, pendingAck
 			c.bestGoodput = c.ewmaGoodput
 			c.sweetSpot = c.currentConc
 			c.lowGoodputStreak = 0
-		} else if inFlight >= c.minConc && util >= 0.25 && c.currentConc > c.minConc &&
+		} else if inFlight >= effMin && util >= 0.25 && c.currentConc > effMin &&
 			c.bestGoodput > 0 && c.ewmaGoodput < c.bestGoodput*0.55 {
 			c.lowGoodputStreak++
 			if c.lowGoodputStreak >= 3 {
 				next := int(math.Floor(float64(c.currentConc) * 0.65))
-				if next < c.minConc {
-					next = c.minConc
+				if next < effMin {
+					next = effMin
 				}
 				c.currentConc = next
 				c.sweetSpot = next
@@ -625,15 +725,15 @@ func (c *AdaptiveController) Evaluate(dt time.Duration, inFlight int, pendingAck
 		// Generalized congestion escape: at ANY concurrency above minConc (not only maxCap!),
 		// if throughput collapses severely (<55% of bestGoodput for 3 epochs) without HTTP 503s
 		// (e.g. CGNAT/WAN packet-loss congestion), proactively step down to relieve queueing.
-		if c.currentConc > c.minConc &&
+		if c.currentConc > effMin &&
 			c.lowGoodputStreak >= 3 && c.bestGoodput > 0 && c.ewmaGoodput < c.bestGoodput*0.55 {
 			factor := 0.65
-			if c.currentConc >= c.maxCap {
+			if c.currentConc >= effCap {
 				factor = 0.55
 			}
 			next := int(math.Floor(float64(c.currentConc) * factor))
-			if next < c.minConc {
-				next = c.minConc
+			if next < effMin {
+				next = effMin
 			}
 			c.currentConc = next
 			c.sweetSpot = next
@@ -654,21 +754,21 @@ func (c *AdaptiveController) Evaluate(dt time.Duration, inFlight int, pendingAck
 		// Moderate sustained dip (55%..85% of bestGoodput for 3 epochs) while above minConc:
 		// NEVER escalate concurrency into congestion; instead probe downward (-15%) to test if
 		// shedding sockets restores throughput.
-		if c.currentConc > c.minConc && c.lowGoodputStreak >= 3 &&
+		if c.currentConc > effMin && c.lowGoodputStreak >= 3 &&
 			c.bestGoodput > 0 && c.ewmaGoodput >= c.bestGoodput*0.55 {
-			c.startDownwardTrimLocked(0.15, "吞吐持续偏低，尝试降并发排拥塞")
+			c.startDownwardTrimLocked(0.15, effMin, "吞吐持续偏低，尝试降并发排拥塞")
 			return c.snapshotLocked()
 		}
 
 		// Periodic downward trim while flat & saturated: sheds redundant sockets (and rescues
 		// links that warm-started above their CGNAT/router knee) with zero throughput sacrifice.
 		if c.lowGoodputStreak == 0 && !grew && c.trimCooldownEpochs == 0 &&
-			c.currentConc > c.minConc && c.cruiseEpochs >= 6 {
+			c.currentConc > effMin && c.cruiseEpochs >= 6 {
 			trimFrac := 0.12
 			if inSoftBand {
 				trimFrac = 0.10
 			}
-			c.startDownwardTrimLocked(trimFrac, "反向瘦身探优，寻找最小满速并发")
+			c.startDownwardTrimLocked(trimFrac, effMin, "反向瘦身探优，寻找最小满速并发")
 			return c.snapshotLocked()
 		}
 
@@ -678,7 +778,7 @@ func (c *AdaptiveController) Evaluate(dt time.Duration, inFlight int, pendingAck
 		if inSoftBand {
 			reprobeEpochs = 18
 		}
-		if c.currentConc < c.maxCap && c.lowGoodputStreak == 0 && c.cruiseEpochs >= reprobeEpochs {
+		if c.currentConc < effCap && c.lowGoodputStreak == 0 && c.cruiseEpochs >= reprobeEpochs {
 			c.cruiseEpochs = 0
 			c.cliffStreak = 0
 			c.probeBaseGoodput = c.ewmaGoodput
@@ -693,7 +793,7 @@ func (c *AdaptiveController) Evaluate(dt time.Duration, inFlight int, pendingAck
 				step = clampInt(int(math.Ceil(float64(c.currentConc)*0.15)), 4, 48)
 				c.reason = "周期探优，检测可用剩余带宽"
 			}
-			c.currentConc = min(c.maxCap, c.currentConc+step)
+			c.currentConc = min(effCap, c.currentConc+step)
 			c.state = "probing"
 			c.currentStreams = computeStreamLimit(c.currentConc, c.streamRatio, max(c.localMaxStreams, c.maxCap), c.suggestedStreamCap)
 			c.applyGatesLocked()
@@ -714,9 +814,9 @@ func (c *AdaptiveController) Evaluate(dt time.Duration, inFlight int, pendingAck
 			c.sweetSpot = c.currentConc
 			c.probeBaseGoodput = c.ewmaGoodput
 			c.probePrevConc = c.currentConc
-			if c.currentConc > c.minConc {
+			if c.currentConc > effMin {
 				step := clampInt(int(math.Ceil(float64(c.currentConc)*0.15)), 2, 24)
-				c.currentConc = max(c.minConc, c.currentConc-step)
+				c.currentConc = max(effMin, c.currentConc-step)
 				c.state = "probing"
 				c.probeDir = -1
 				c.reason = "降并发后吞吐反升，继续瘦身避拥塞"
@@ -744,7 +844,7 @@ func (c *AdaptiveController) Evaluate(dt time.Duration, inFlight int, pendingAck
 			c.reason = "瘦身验证无降速，锁定更低并发巡航"
 		} else {
 			// Real throughput dropped >3% -> true knee found, restore prior concurrency immediately.
-			restore := clampInt(c.probePrevConc, c.minConc, c.maxCap)
+			restore := clampInt(c.probePrevConc, effMin, effCap)
 			c.currentConc = restore
 			c.sweetSpot = restore
 			c.state = "cruising"
@@ -771,7 +871,7 @@ func (c *AdaptiveController) Evaluate(dt time.Duration, inFlight int, pendingAck
 		c.sweetSpot = c.currentConc
 		c.probeBaseGoodput = c.ewmaGoodput
 		c.probePrevConc = c.currentConc
-		if c.currentConc < c.maxCap {
+		if c.currentConc < effCap {
 			var step int
 			if inSoftBand {
 				step = clampInt(int(math.Ceil(float64(c.currentConc)*0.05)), 2, 6)
@@ -780,7 +880,7 @@ func (c *AdaptiveController) Evaluate(dt time.Duration, inFlight int, pendingAck
 				step = clampInt(int(math.Ceil(float64(c.currentConc)*0.18)), 4, 48)
 				c.reason = "吞吐随并发提升，继续探优"
 			}
-			c.currentConc = min(c.maxCap, c.currentConc+step)
+			c.currentConc = min(effCap, c.currentConc+step)
 			c.state = "probing"
 			c.probeDir = 1
 		} else {
@@ -794,11 +894,11 @@ func (c *AdaptiveController) Evaluate(dt time.Duration, inFlight int, pendingAck
 		c.cliffStreak++
 		if c.cliffStreak >= 2 {
 			back := int(math.Floor(float64(c.currentConc) * 0.85))
-			if c.sweetSpot >= c.minConc && c.sweetSpot < back {
+			if c.sweetSpot >= effMin && c.sweetSpot < back {
 				back = c.sweetSpot
 			}
-			if back < c.minConc {
-				back = c.minConc
+			if back < effMin {
+				back = effMin
 			}
 			c.currentConc = back
 			c.sweetSpot = back
@@ -814,7 +914,7 @@ func (c *AdaptiveController) Evaluate(dt time.Duration, inFlight int, pendingAck
 	} else {
 		// Plateau (0.80 .. gainThresh): bandwidth ceiling saturated -> park at optimal sweetSpot.
 		c.cliffStreak = 0
-		if c.sweetSpot >= c.minConc && c.sweetSpot <= c.currentConc {
+		if c.sweetSpot >= effMin && c.sweetSpot <= c.currentConc {
 			c.currentConc = c.sweetSpot
 		}
 		c.probePrevConc = c.currentConc
@@ -833,7 +933,7 @@ func (c *AdaptiveController) Evaluate(dt time.Duration, inFlight int, pendingAck
 	return c.snapshotLocked()
 }
 
-func (c *AdaptiveController) startDownwardTrimLocked(frac float64, reason string) {
+func (c *AdaptiveController) startDownwardTrimLocked(frac float64, effMin int, reason string) {
 	c.cruiseEpochs = 0
 	c.lowGoodputStreak = 0
 	c.cliffStreak = 0
@@ -842,7 +942,7 @@ func (c *AdaptiveController) startDownwardTrimLocked(frac float64, reason string
 	c.sweetSpot = c.currentConc
 	c.probeDir = -1
 	step := clampInt(int(math.Ceil(float64(c.currentConc)*frac)), 2, 24)
-	c.currentConc = max(c.minConc, c.currentConc-step)
+	c.currentConc = max(effMin, c.currentConc-step)
 	c.state = "probing"
 	c.reason = reason
 	c.currentStreams = computeStreamLimit(c.currentConc, c.streamRatio, max(c.localMaxStreams, c.maxCap), c.suggestedStreamCap)
@@ -853,7 +953,7 @@ func (c *AdaptiveController) snapshotLocked() AdaptiveSnapshot {
 	return AdaptiveSnapshot{
 		Mode:                c.mode,
 		EffectiveConcurrent: c.currentConc,
-		MaxConcurrentCap:    c.maxCap,
+		MaxConcurrentCap:    c.effectiveCapLocked(),
 		EffectiveStreams:    c.currentStreams,
 		State:               c.state,
 		Reason:              c.reason,

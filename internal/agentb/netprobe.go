@@ -135,7 +135,7 @@ func (t *netTelemetryTracker) RecordStallEvict(now time.Time) {
 	t.mu.Unlock()
 }
 
-func (t *netTelemetryTracker) Snapshot(now time.Time, activeSpeedBps int64, sweetSpot int, peakMbps float64, adaptiveState string) *protocol.NetTelemetry {
+func (t *netTelemetryTracker) Snapshot(now time.Time, activeSpeedBps int64, sweetSpot int, peakMbps float64, adaptiveState, activeProtocol string) *protocol.NetTelemetry {
 	if t == nil {
 		return nil
 	}
@@ -200,7 +200,77 @@ func (t *netTelemetryTracker) Snapshot(now time.Time, activeSpeedBps int64, swee
 		SweetSpot:         sweetSpot,
 		PeakGoodputMbps:   peakMbps,
 		AdaptiveState:     adaptiveState,
+		ActiveProtocol:    activeProtocol,
 		WindowSec:         netTelWindowSec,
+	}
+}
+
+// dialRateLimiter is a lightweight context-cancellable token-bucket limiter for pacing
+// new outbound TCP dials on CGNAT / state-table-fragile receivers without thundering herds.
+// Zero rate disables limiting with negligible overhead.
+type dialRateLimiter struct {
+	mu     sync.Mutex
+	rate   float64 // dials/sec
+	burst  float64
+	tokens float64
+	last   time.Time
+}
+
+func newDialRateLimiter(ratePerSec float64, burst int) *dialRateLimiter {
+	if ratePerSec <= 0 {
+		return nil
+	}
+	if burst < 1 {
+		burst = 1
+	}
+	return &dialRateLimiter{
+		rate:   ratePerSec,
+		burst:  float64(burst),
+		tokens: float64(burst),
+		last:   time.Now(),
+	}
+}
+
+func (l *dialRateLimiter) Wait(ctx context.Context) error {
+	if l == nil || l.rate <= 0 {
+		return nil
+	}
+	if err := ctx.Err(); err != nil {
+		return err
+	}
+	l.mu.Lock()
+	now := time.Now()
+	if !l.last.IsZero() && now.After(l.last) {
+		l.tokens += now.Sub(l.last).Seconds() * l.rate
+		if l.tokens > l.burst {
+			l.tokens = l.burst
+		}
+	}
+	l.last = now
+	l.tokens -= 1.0
+	var waitDur time.Duration
+	if l.tokens < 0 {
+		waitDur = time.Duration((-l.tokens / l.rate) * float64(time.Second))
+	}
+	l.mu.Unlock()
+
+	if waitDur <= 0 {
+		return nil
+	}
+	timer := time.NewTimer(waitDur)
+	defer timer.Stop()
+	select {
+	case <-ctx.Done():
+		// Refund reserved token so canceled dials never starve healthy peers.
+		l.mu.Lock()
+		l.tokens += 1.0
+		if l.tokens > l.burst {
+			l.tokens = l.burst
+		}
+		l.mu.Unlock()
+		return ctx.Err()
+	case <-timer.C:
+		return nil
 	}
 }
 
