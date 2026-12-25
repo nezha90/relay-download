@@ -555,6 +555,103 @@ func TestClusterQuotaFairShareAndActiveReceiversSync(t *testing.T) {
 	}
 }
 
+func TestTargetBandwidthMbpsDefaultZeroUpdateAndDirective(t *testing.T) {
+	dir := t.TempDir()
+	caCert := filepath.Join(dir, "ca.crt")
+	caKey := filepath.Join(dir, "ca.key")
+	if err := pki.InitCA(caCert, caKey, "Test CA", 365); err != nil {
+		t.Fatalf("InitCA: %v", err)
+	}
+	srvCert := filepath.Join(dir, "center.crt")
+	srvKey := filepath.Join(dir, "center.key")
+	if err := pki.IssueCert(caCert, caKey, srvCert, srvKey, "center", []string{"127.0.0.1"}, nil, 365); err != nil {
+		t.Fatalf("IssueCert: %v", err)
+	}
+	srv, err := New(&Config{
+		Listen:       "127.0.0.1:0",
+		TLSCert:      srvCert,
+		TLSKey:       srvKey,
+		CACert:       caCert,
+		DBPath:       filepath.Join(dir, "center.db"),
+		ReleasesDir:  filepath.Join(dir, "releases"),
+		JWTSecret:    "jwt-secret",
+		CenterSecret: "center-secret",
+		AdminToken:   "admin-secret-token-1234",
+	}, nil)
+	if err != nil {
+		t.Fatalf("New: %v", err)
+	}
+	defer srv.Shutdown(context.Background())
+	h := srv.routes()
+
+	doAdmin := func(method, path, body string) *httptest.ResponseRecorder {
+		req := httptest.NewRequest(method, path, strings.NewReader(body))
+		req.Header.Set(protocol.HeaderAdminToken, "admin-secret-token-1234")
+		req.Header.Set("Content-Type", "application/json")
+		rec := httptest.NewRecorder()
+		h.ServeHTTP(rec, req)
+		return rec
+	}
+
+	// 1. Omitting target_bandwidth_mbps defaults to 1000 Mbps in DB, list view, and ReceiverDirective.
+	rec := doAdmin(http.MethodPost, "/api/v1/admin/nodes", `{"id":"b-def","name":"b-def","role":"agent_b","token":"tok-b-def"}`)
+	if rec.Code != http.StatusOK {
+		t.Fatalf("create b-def: %d %s", rec.Code, rec.Body.String())
+	}
+	hb := func(id, tok string) protocol.HeartbeatResp {
+		req := httptest.NewRequest(http.MethodPost, "/api/v1/b/heartbeat", strings.NewReader(`{"node_id":"`+id+`"}`))
+		req.Header.Set(protocol.HeaderNodeID, id)
+		req.Header.Set(protocol.HeaderNodeToken, tok)
+		r := httptest.NewRecorder()
+		h.ServeHTTP(r, req)
+		if r.Code != http.StatusOK {
+			t.Fatalf("heartbeat %s: %d %s", id, r.Code, r.Body.String())
+		}
+		var out protocol.HeartbeatResp
+		_ = json.Unmarshal(r.Body.Bytes(), &out)
+		return out
+	}
+	rDef := hb("b-def", "tok-b-def")
+	if rDef.Directive == nil || rDef.Directive.TargetBandwidthMbps == nil || *rDef.Directive.TargetBandwidthMbps != 1000 {
+		t.Fatalf("expected default target_bandwidth_mbps=1000 in directive, got %+v", rDef.Directive)
+	}
+
+	// 2. Explicitly setting target_bandwidth_mbps=0 disables soft ref and must NOT revert to 1000.
+	if rec := doAdmin(http.MethodPut, "/api/v1/admin/nodes/b-def", `{"target_bandwidth_mbps":0}`); rec.Code != http.StatusOK {
+		t.Fatalf("update target_bandwidth_mbps=0: %d %s", rec.Code, rec.Body.String())
+	}
+	rZero := hb("b-def", "tok-b-def")
+	if rZero.Directive == nil || rZero.Directive.TargetBandwidthMbps == nil || *rZero.Directive.TargetBandwidthMbps != 0 {
+		t.Fatalf("expected explicit 0 target_bandwidth_mbps in directive, got %+v", rZero.Directive)
+	}
+
+	// 3. Updating another field while omitting target_bandwidth_mbps must preserve 0 (never overwrite back to 1000).
+	if rec := doAdmin(http.MethodPut, "/api/v1/admin/nodes/b-def", `{"name":"b-def-renamed"}`); rec.Code != http.StatusOK {
+		t.Fatalf("partial update omitting target_bandwidth_mbps: %d %s", rec.Code, rec.Body.String())
+	}
+	rStillZero := hb("b-def", "tok-b-def")
+	if rStillZero.Directive == nil || rStillZero.Directive.TargetBandwidthMbps == nil || *rStillZero.Directive.TargetBandwidthMbps != 0 {
+		t.Fatalf("expected omitted PUT to preserve 0 target_bandwidth_mbps, got %+v", rStillZero.Directive)
+	}
+
+	// 4. Custom 2500 Mbps works and appears on GET /api/v1/admin/nodes; negative / huge values rejected with 400.
+	if rec := doAdmin(http.MethodPut, "/api/v1/admin/nodes/b-def", `{"target_bandwidth_mbps":2500}`); rec.Code != http.StatusOK {
+		t.Fatalf("update target_bandwidth_mbps=2500: %d %s", rec.Code, rec.Body.String())
+	}
+	listRec := doAdmin(http.MethodGet, "/api/v1/admin/nodes?role=agent_b", "")
+	var views []protocol.LiveNodeView
+	_ = json.Unmarshal(listRec.Body.Bytes(), &views)
+	if len(views) != 1 || views[0].TargetBandwidthMbps == nil || *views[0].TargetBandwidthMbps != 2500 {
+		t.Fatalf("expected live node view target_bandwidth_mbps=2500, got %+v", views)
+	}
+	if rec := doAdmin(http.MethodPut, "/api/v1/admin/nodes/b-def", `{"target_bandwidth_mbps":-10}`); rec.Code != http.StatusBadRequest {
+		t.Fatalf("expected 400 for negative target_bandwidth_mbps, got %d", rec.Code)
+	}
+	if rec := doAdmin(http.MethodPut, "/api/v1/admin/nodes/b-def", `{"target_bandwidth_mbps":2000000}`); rec.Code != http.StatusBadRequest {
+		t.Fatalf("expected 400 for oversized target_bandwidth_mbps, got %d", rec.Code)
+	}
+}
+
 func TestWindowEntityStatsTracksRecentFailedAndLastFailedAt(t *testing.T) {
 	st, err := OpenStore(filepath.Join(t.TempDir(), "center.db"))
 	if err != nil {

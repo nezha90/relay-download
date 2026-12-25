@@ -874,12 +874,15 @@
               <span>手动固定并发</span>
             </label>
           </div>
-          <div class="form-grid-2">
+          <div class="form-grid-3">
             <label>单机并发上限 (0 = 使用节点默认上限)
               <input name="max_concurrent_override" type="number" value="0" min="0" max="1024" />
             </label>
             <label>单机动态限速 MB/s (0 = 不限速，热生效)
               <input name="rate_limit_mbps" type="number" value="0" min="0" step="1" />
+            </label>
+            <label>参考带宽上限 Mbps (默认 1000，软参考不限速，0 = 关闭)
+              <input name="target_bandwidth_mbps" type="number" value="1000" min="0" max="1000000" step="100" />
             </label>
           </div>
         </div>

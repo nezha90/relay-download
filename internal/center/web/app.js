@@ -4090,6 +4090,9 @@ function openEditNodeProjectsModal(nodeId) {
   form.elements.concurrency_mode.value = node.concurrency_mode || 'auto';
   form.elements.max_concurrent_override.value = node.max_concurrent_override || 0;
   form.elements.rate_limit_mbps.value = node.rate_limit_mbps || 0;
+  if (form.elements.target_bandwidth_mbps) {
+    form.elements.target_bandwidth_mbps.value = node.target_bandwidth_mbps ?? 1000;
+  }
   const liveBanner = document.getElementById('edit-adaptive-live-banner');
   if (liveBanner) {
     if (node.online && node.effective_concurrent > 0) {
@@ -5039,6 +5042,8 @@ function setupEvents() {
       }
     }
 
+    const rawTargetBw = String(fd.get('target_bandwidth_mbps') ?? '').trim();
+    const targetBwMbps = rawTargetBw === '' ? 1000 : Number(rawTargetBw);
     const body = {
       name,
       projects: projs,
@@ -5051,6 +5056,7 @@ function setupEvents() {
       concurrency_mode: String(fd.get('concurrency_mode') || 'auto'),
       max_concurrent_override: Number(fd.get('max_concurrent_override') || 0),
       rate_limit_mbps: Number(fd.get('rate_limit_mbps') || 0),
+      target_bandwidth_mbps: targetBwMbps,
     };
     if (!isCustomer()) {
       body.owner_account_id = String(fd.get('owner_account_id') || '').trim();

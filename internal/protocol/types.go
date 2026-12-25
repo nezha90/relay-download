@@ -80,8 +80,10 @@ const (
 )
 
 const (
-	ConcurrencyAuto   = "auto"   // intelligent adaptive concurrency (gradient throughput probing + AIMD backpressure)
-	ConcurrencyManual = "manual" // fixed concurrency ceiling
+	ConcurrencyAuto            = "auto"   // intelligent adaptive concurrency (gradient throughput probing + AIMD backpressure)
+	ConcurrencyManual          = "manual" // fixed concurrency ceiling
+	DefaultTargetBandwidthMbps = 1000.0   // default soft reference ceiling (1 Gbps) for auto concurrency fine-tuning; 0 = disabled
+	MaxTargetBandwidthMbps     = 1000000.0
 )
 
 type DiskStatus struct {
@@ -128,10 +130,21 @@ type ReceiverDirective struct {
 	DisabledDisks      []string          `json:"disabled_disks,omitempty"`       // storage root dirs disabled via console or auto-locked on unplug
 	DiskGen            int64    `json:"disk_gen,omitempty"`             // monotonic operator disk-config generation (clears prior unplug latch on re-enable)
 	MaxDiskUsagePct    float64  `json:"max_disk_usage_pct,omitempty"`   // customizable mandatory disk watermark ceiling [1..99], default 85
-	ConcurrencyMode    string   `json:"concurrency_mode,omitempty"`     // "auto" | "manual"
-	MaxConcurrent      int      `json:"max_concurrent,omitempty"`       // >0 overrides effective upper concurrency cap
-	SuggestedStreamCap int      `json:"suggested_stream_cap,omitempty"` // >0 cluster-wide fair-share stream ceiling from dispatch capacity
-	RateLimitMBps      float64  `json:"rate_limit_mbps,omitempty"`      // >0 hot rate cap in MB/s (0 = unlimited)
+	ConcurrencyMode     string   `json:"concurrency_mode,omitempty"`     // "auto" | "manual"
+	MaxConcurrent       int      `json:"max_concurrent,omitempty"`       // >0 overrides effective upper concurrency cap
+	SuggestedStreamCap  int      `json:"suggested_stream_cap,omitempty"` // >0 cluster-wide fair-share stream ceiling from dispatch capacity
+	RateLimitMBps       float64  `json:"rate_limit_mbps,omitempty"`      // >0 hot rate cap in MB/s (0 = unlimited)
+	TargetBandwidthMbps *float64 `json:"target_bandwidth_mbps,omitempty"` // soft reference ceiling in Mbps (nil = default 1000, 0 = disabled; never hard-caps speed)
+}
+
+func (d ReceiverDirective) EffectiveTargetBandwidthMbps() float64 {
+	if d.TargetBandwidthMbps == nil {
+		return DefaultTargetBandwidthMbps
+	}
+	if *d.TargetBandwidthMbps < 0 {
+		return 0
+	}
+	return *d.TargetBandwidthMbps
 }
 
 type Project struct {
@@ -173,9 +186,20 @@ type NodeRecord struct {
 	ConcurrencyMode       string    `json:"concurrency_mode,omitempty"`
 	MaxConcurrentOverride int       `json:"max_concurrent_override,omitempty"`
 	RateLimitMBps         float64   `json:"rate_limit_mbps,omitempty"`
+	TargetBandwidthMbps   *float64  `json:"target_bandwidth_mbps,omitempty"`
 	Paused                bool      `json:"paused,omitempty"`
 	PublicAddr            string    `json:"public_addr,omitempty"`
 	CreatedAt             time.Time `json:"created_at"`
+}
+
+func (n NodeRecord) EffectiveTargetBandwidthMbps() float64 {
+	if n.TargetBandwidthMbps == nil {
+		return DefaultTargetBandwidthMbps
+	}
+	if *n.TargetBandwidthMbps < 0 {
+		return 0
+	}
+	return *n.TargetBandwidthMbps
 }
 
 func (n NodeRecord) DiskAffinityEnabled() bool {
@@ -553,6 +577,7 @@ type LiveNodeView struct {
 	ConcurrencyMode       string                `json:"concurrency_mode,omitempty"`
 	MaxConcurrentOverride int                   `json:"max_concurrent_override,omitempty"`
 	RateLimitMBps         float64               `json:"rate_limit_mbps,omitempty"`
+	TargetBandwidthMbps   *float64              `json:"target_bandwidth_mbps,omitempty"`
 	Paused                bool                  `json:"paused,omitempty"`
 	AwaitingDisk          bool                  `json:"awaiting_disk,omitempty"`
 	EffectiveConcurrent   int                   `json:"effective_concurrent,omitempty"`

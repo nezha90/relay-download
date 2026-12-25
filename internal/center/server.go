@@ -8,6 +8,7 @@ import (
 	"fmt"
 	"io/fs"
 	"log/slog"
+	"math"
 	"net"
 	"net/http"
 	"net/netip"
@@ -804,24 +805,26 @@ func (s *Server) handleBHeartbeat(w http.ResponseWriter, r *http.Request, node *
 	} else {
 		dirWeights = cloneIntMap(node.ProjectWeights)
 	}
+	targetBW := node.EffectiveTargetBandwidthMbps()
 	dir := &protocol.ReceiverDirective{
-		Paused:             effPaused,
-		ProjectMode:        "all",
-		KnownProjects:      knownIDs,
-		ProjectSchedule:    node.ProjectSchedule,
-		ProjectWeights:     dirWeights,
-		DiskPolicy:         node.DiskPolicy,
-		DiskAffinity:       &diskAff,
-		ActiveDiskWindow:   node.ActiveDiskWindow,
-		StorageDirs:        append([]string(nil), node.StorageDirs...),
-		DiskProjects:       cloneStringMap(node.DiskProjects),
-		DisabledDisks:      append([]string(nil), node.DisabledDisks...),
-		DiskGen:            node.DiskGen,
-		MaxDiskUsagePct:    transfer.NormalizeMaxDiskUsagePct(node.MaxDiskUsagePct),
-		ConcurrencyMode:    node.ConcurrencyMode,
-		MaxConcurrent:      maxConc,
-		SuggestedStreamCap: suggestedStreamCap,
-		RateLimitMBps:      rateLimitMBps,
+		Paused:              effPaused,
+		ProjectMode:         "all",
+		KnownProjects:       knownIDs,
+		ProjectSchedule:     node.ProjectSchedule,
+		ProjectWeights:      dirWeights,
+		DiskPolicy:          node.DiskPolicy,
+		DiskAffinity:        &diskAff,
+		ActiveDiskWindow:    node.ActiveDiskWindow,
+		StorageDirs:         append([]string(nil), node.StorageDirs...),
+		DiskProjects:        cloneStringMap(node.DiskProjects),
+		DisabledDisks:       append([]string(nil), node.DisabledDisks...),
+		DiskGen:             node.DiskGen,
+		MaxDiskUsagePct:     transfer.NormalizeMaxDiskUsagePct(node.MaxDiskUsagePct),
+		ConcurrencyMode:     node.ConcurrencyMode,
+		MaxConcurrent:       maxConc,
+		SuggestedStreamCap:  suggestedStreamCap,
+		RateLimitMBps:       rateLimitMBps,
+		TargetBandwidthMbps: &targetBW,
 	}
 	if restricted {
 		dir.ProjectMode = "selected"
@@ -1559,6 +1562,8 @@ func (s *Server) handleAdminListNodes(w http.ResponseWriter, r *http.Request) {
 				})
 			}
 		} else if n.Role == protocol.RoleAgentB {
+			tb := n.EffectiveTargetBandwidthMbps()
+			v.TargetBandwidthMbps = &tb
 			if ws, ok := bWinStats[n.ID]; ok {
 				v.WindowCompleted = ws.Completed
 				v.WindowFailed = ws.Failed
@@ -1624,6 +1629,7 @@ type createNodeReq struct {
 	ConcurrencyMode       string   `json:"concurrency_mode,omitempty"`
 	MaxConcurrentOverride int      `json:"max_concurrent_override,omitempty"`
 	RateLimitMBps         float64  `json:"rate_limit_mbps,omitempty"`
+	TargetBandwidthMbps   *float64 `json:"target_bandwidth_mbps,omitempty"`
 	PublicAddr            string   `json:"public_addr"`
 	Token                 string   `json:"token,omitempty"`
 }
@@ -2033,9 +2039,18 @@ func (s *Server) handleAdminCreateNode(w http.ResponseWriter, r *http.Request) {
 		protocol.WriteError(w, http.StatusBadRequest, "max_concurrent_override must be between 0 and 1024")
 		return
 	}
-	if req.RateLimitMBps < 0 {
+	if math.IsNaN(req.RateLimitMBps) || math.IsInf(req.RateLimitMBps, 0) || req.RateLimitMBps < 0 {
 		protocol.WriteError(w, http.StatusBadRequest, "rate_limit_mbps must be >= 0")
 		return
+	}
+	targetBW := protocol.DefaultTargetBandwidthMbps
+	if req.TargetBandwidthMbps != nil {
+		v := *req.TargetBandwidthMbps
+		if math.IsNaN(v) || math.IsInf(v, 0) || v < 0 || v > protocol.MaxTargetBandwidthMbps {
+			protocol.WriteError(w, http.StatusBadRequest, "target_bandwidth_mbps must be between 0 and 1000000")
+			return
+		}
+		targetBW = v
 	}
 	if req.Name == "" {
 		req.Name = req.ID
@@ -2066,6 +2081,7 @@ func (s *Server) handleAdminCreateNode(w http.ResponseWriter, r *http.Request) {
 		ConcurrencyMode:       cm,
 		MaxConcurrentOverride: req.MaxConcurrentOverride,
 		RateLimitMBps:         req.RateLimitMBps,
+		TargetBandwidthMbps:   &targetBW,
 		PublicAddr:            req.PublicAddr,
 		CreatedAt:             time.Now().UTC(),
 	}
@@ -2098,6 +2114,7 @@ type updateNodeReq struct {
 	ConcurrencyMode       string    `json:"concurrency_mode,omitempty"`
 	MaxConcurrentOverride *int      `json:"max_concurrent_override,omitempty"`
 	RateLimitMBps         *float64  `json:"rate_limit_mbps,omitempty"`
+	TargetBandwidthMbps   *float64  `json:"target_bandwidth_mbps,omitempty"`
 	Paused                *bool     `json:"paused,omitempty"`
 	PublicAddr            string    `json:"public_addr,omitempty"`
 }
@@ -2283,11 +2300,19 @@ func (s *Server) handleAdminUpdateNode(w http.ResponseWriter, r *http.Request) {
 	}
 	if req.RateLimitMBps != nil {
 		v := *req.RateLimitMBps
-		if v < 0 {
+		if math.IsNaN(v) || math.IsInf(v, 0) || v < 0 {
 			protocol.WriteError(w, http.StatusBadRequest, "rate_limit_mbps must be >= 0")
 			return
 		}
 		rec.RateLimitMBps = v
+	}
+	if req.TargetBandwidthMbps != nil {
+		v := *req.TargetBandwidthMbps
+		if math.IsNaN(v) || math.IsInf(v, 0) || v < 0 || v > protocol.MaxTargetBandwidthMbps {
+			protocol.WriteError(w, http.StatusBadRequest, "target_bandwidth_mbps must be between 0 and 1000000")
+			return
+		}
+		rec.TargetBandwidthMbps = &v
 	}
 	if req.Paused != nil {
 		rec.Paused = *req.Paused
