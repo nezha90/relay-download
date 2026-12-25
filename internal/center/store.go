@@ -656,16 +656,230 @@ func decodeNetSnapshotJSON(raw, mode, profile, egressIP string) *protocol.NetPro
 	s.Mode = protocol.NormalizeNetProfileMode(mode)
 	if s.Mode == protocol.NetProfileModeLocked {
 		s.Profile = protocol.NormalizeNetProfile(profile)
+		s.RecommendedProtocol = protocol.RecommendedProtocolFor(s.Profile)
+		s.Diagnosis = protocol.BuildNetDiagnosis(s)
 	} else if s.Profile == "" {
 		s.Profile = protocol.NormalizeNetProfile(profile)
 	}
 	if s.EgressIP == "" {
 		s.EgressIP = egressIP
 	}
+	if s.RecommendedProtocol == "" {
+		s.RecommendedProtocol = protocol.RecommendedProtocolFor(s.Profile)
+	}
 	if s.Diagnosis == "" {
 		s.Diagnosis = protocol.BuildNetDiagnosis(s)
 	}
 	return &s
+}
+
+// UpdateNodeTx atomically loads a node inside a SQLite transaction, invokes mutate to apply
+// validated field edits, and selectively writes ONLY the touched groups of columns so concurrent
+// unplug latches (AutoLockUnpluggedDisks) and live NetProfile flushes (UpdateNodeNetProfile)
+// are never clobbered by unrelated admin updates.
+func (s *Store) UpdateNodeTx(
+	ctx context.Context,
+	nodeID string,
+	mutate func(rec *protocol.NodeRecord) (diskTouched bool, netTouched bool, err error),
+) (*protocol.NodeRecord, error) {
+	tx, err := s.db.BeginTx(ctx, nil)
+	if err != nil {
+		return nil, err
+	}
+	defer tx.Rollback()
+
+	var n protocol.NodeRecord
+	var projJSON, projWeightsJSON, storageDirsJSON, diskProjectsJSON, disDisksJSON, unplugLockedJSON, netMetricsJSON string
+	var pausedInt, diskAffInt int
+	var targetBW float64
+	err = tx.QueryRowContext(ctx, `
+SELECT id, name, role, owner_account_id, projects_json, project_schedule, project_weights_json, disk_policy, disk_affinity, active_disk_window, storage_dirs_json, disk_projects_json, disabled_disks_json, unplug_locked_disks_json, disk_gen, max_disk_usage_pct, concurrency_mode, max_concurrent_override, rate_limit_mbps, target_bandwidth_mbps, net_profile_mode, net_profile, net_stream_protocol, net_egress_ip, net_metrics_json, paused, public_addr, created_at
+FROM nodes WHERE id = ?
+`, nodeID).Scan(&n.ID, &n.Name, &n.Role, &n.OwnerAccountID, &projJSON, &n.ProjectSchedule, &projWeightsJSON, &n.DiskPolicy, &diskAffInt, &n.ActiveDiskWindow, &storageDirsJSON, &diskProjectsJSON, &disDisksJSON, &unplugLockedJSON, &n.DiskGen, &n.MaxDiskUsagePct, &n.ConcurrencyMode, &n.MaxConcurrentOverride, &n.RateLimitMBps, &targetBW, &n.NetProfileMode, &n.NetProfile, &n.NetStreamProtocol, &n.NetEgressIP, &netMetricsJSON, &pausedInt, &n.PublicAddr, &n.CreatedAt)
+	if errors.Is(err, sql.ErrNoRows) {
+		return nil, ErrNotFound
+	}
+	if err != nil {
+		return nil, err
+	}
+	n.Paused = pausedInt != 0
+	aff := diskAffInt != 0
+	n.DiskAffinity = &aff
+	tb := targetBW
+	n.TargetBandwidthMbps = &tb
+	n.NetProfileMode = protocol.NormalizeNetProfileMode(n.NetProfileMode)
+	n.NetProfile = protocol.NormalizeNetProfile(n.NetProfile)
+	n.NetStreamProtocol, _ = protocol.NormalizeStreamProtocolOverride(n.NetStreamProtocol)
+	n.NetSnapshot = decodeNetSnapshotJSON(netMetricsJSON, n.NetProfileMode, n.NetProfile, n.NetEgressIP)
+	_ = json.Unmarshal([]byte(projJSON), &n.Projects)
+	_ = json.Unmarshal([]byte(projWeightsJSON), &n.ProjectWeights)
+	if len(n.ProjectWeights) == 0 {
+		n.ProjectWeights = nil
+	}
+	_ = json.Unmarshal([]byte(storageDirsJSON), &n.StorageDirs)
+	_ = json.Unmarshal([]byte(diskProjectsJSON), &n.DiskProjects)
+	if len(n.DiskProjects) == 0 {
+		n.DiskProjects = nil
+	}
+	_ = json.Unmarshal([]byte(disDisksJSON), &n.DisabledDisks)
+	_ = json.Unmarshal([]byte(unplugLockedJSON), &n.UnplugLockedDisks)
+	if n.ProjectSchedule == "" {
+		n.ProjectSchedule = protocol.ScheduleFIFO
+	}
+	if n.DiskPolicy == "" {
+		n.DiskPolicy = protocol.DiskPolicyAffinityHash
+	}
+	if n.ActiveDiskWindow <= 0 {
+		n.ActiveDiskWindow = 10
+	}
+	n.MaxDiskUsagePct = transfer.NormalizeMaxDiskUsagePct(n.MaxDiskUsagePct)
+	if n.ConcurrencyMode == "" {
+		n.ConcurrencyMode = protocol.ConcurrencyAuto
+	}
+
+	diskTouched, netTouched, mErr := mutate(&n)
+	if mErr != nil {
+		return nil, mErr
+	}
+
+	// Normalize fields before writing back.
+	if sched := normalizeProjectSchedule(n.ProjectSchedule); sched != "" {
+		n.ProjectSchedule = sched
+	} else {
+		n.ProjectSchedule = protocol.ScheduleFIFO
+	}
+	if dp := normalizeDiskPolicy(n.DiskPolicy); dp != "" {
+		n.DiskPolicy = dp
+	} else {
+		n.DiskPolicy = protocol.DiskPolicyAffinityHash
+	}
+	if cm := normalizeConcurrencyMode(n.ConcurrencyMode); cm != "" {
+		n.ConcurrencyMode = cm
+	} else {
+		n.ConcurrencyMode = protocol.ConcurrencyAuto
+	}
+	if n.MaxConcurrentOverride < 0 {
+		n.MaxConcurrentOverride = 0
+	}
+	if n.RateLimitMBps < 0 {
+		n.RateLimitMBps = 0
+	}
+	newTargetBW := n.EffectiveTargetBandwidthMbps()
+	if newTargetBW > protocol.MaxTargetBandwidthMbps {
+		newTargetBW = protocol.MaxTargetBandwidthMbps
+	}
+	n.ActiveDiskWindow = max(1, min(256, n.ActiveDiskWindow))
+	n.MaxDiskUsagePct = transfer.NormalizeMaxDiskUsagePct(n.MaxDiskUsagePct)
+	newNetStreamProto, _ := protocol.NormalizeStreamProtocolOverride(n.NetStreamProtocol)
+
+	newProjJSON, _ := json.Marshal(n.Projects)
+	if n.Projects == nil {
+		newProjJSON = []byte("[]")
+	}
+	newProjWeightsJSON, _ := json.Marshal(n.ProjectWeights)
+	if len(n.ProjectWeights) == 0 {
+		newProjWeightsJSON = []byte("{}")
+	}
+	newDiskProjectsJSON, _ := json.Marshal(n.DiskProjects)
+	if len(n.DiskProjects) == 0 {
+		newDiskProjectsJSON = []byte("{}")
+	}
+	newPaused := 0
+	if n.Paused {
+		newPaused = 1
+	}
+	newDiskAff := 1
+	if !n.DiskAffinityEnabled() {
+		newDiskAff = 0
+	}
+
+	if _, err := tx.ExecContext(ctx, `
+UPDATE nodes SET
+	name = ?,
+	owner_account_id = ?,
+	projects_json = ?,
+	project_schedule = ?,
+	project_weights_json = ?,
+	disk_policy = ?,
+	disk_affinity = ?,
+	active_disk_window = ?,
+	disk_projects_json = ?,
+	max_disk_usage_pct = ?,
+	concurrency_mode = ?,
+	max_concurrent_override = ?,
+	rate_limit_mbps = ?,
+	target_bandwidth_mbps = ?,
+	net_stream_protocol = ?,
+	paused = ?,
+	public_addr = ?
+WHERE id = ?
+`, n.Name, strings.TrimSpace(n.OwnerAccountID), string(newProjJSON), n.ProjectSchedule, string(newProjWeightsJSON), n.DiskPolicy, newDiskAff, n.ActiveDiskWindow, string(newDiskProjectsJSON), n.MaxDiskUsagePct, n.ConcurrencyMode, n.MaxConcurrentOverride, n.RateLimitMBps, newTargetBW, newNetStreamProto, newPaused, n.PublicAddr, nodeID); err != nil {
+		return nil, err
+	}
+
+	if diskTouched {
+		newStorageJSON, _ := json.Marshal(n.StorageDirs)
+		if n.StorageDirs == nil {
+			newStorageJSON = []byte("[]")
+		}
+		newDisJSON, _ := json.Marshal(n.DisabledDisks)
+		if n.DisabledDisks == nil {
+			newDisJSON = []byte("[]")
+		}
+		newUnplugJSON, _ := json.Marshal(n.UnplugLockedDisks)
+		if n.UnplugLockedDisks == nil {
+			newUnplugJSON = []byte("[]")
+		}
+		if _, err := tx.ExecContext(ctx, `
+UPDATE nodes SET
+	storage_dirs_json = ?,
+	disabled_disks_json = ?,
+	unplug_locked_disks_json = ?,
+	disk_gen = ?
+WHERE id = ?
+`, string(newStorageJSON), string(newDisJSON), string(newUnplugJSON), n.DiskGen, nodeID); err != nil {
+			return nil, err
+		}
+	}
+
+	if netTouched {
+		netMode := protocol.NormalizeNetProfileMode(n.NetProfileMode)
+		if netMode == "" {
+			netMode = protocol.NetProfileModeAuto
+		}
+		netProf := protocol.NormalizeNetProfile(n.NetProfile)
+		if netProf == "" {
+			netProf = protocol.NetProfileUnknown
+		}
+		var snap protocol.NetProfileSnapshot
+		if n.NetSnapshot != nil {
+			snap = *n.NetSnapshot
+		}
+		snap.Mode = netMode
+		snap.Profile = netProf
+		snap.CandidateProfile = ""
+		snap.CandidateStreak = 0
+		snap.LastWindowAt = time.Time{}
+		snap.RecommendedProtocol = protocol.RecommendedProtocolFor(netProf)
+		snap.Diagnosis = protocol.BuildNetDiagnosis(snap)
+		snapCopy := snap
+		n.NetSnapshot = &snapCopy
+		snapBytes, _ := json.Marshal(snap)
+		if _, err := tx.ExecContext(ctx, `
+UPDATE nodes SET
+	net_profile_mode = ?,
+	net_profile = ?,
+	net_metrics_json = ?
+WHERE id = ?
+`, netMode, netProf, string(snapBytes), nodeID); err != nil {
+			return nil, err
+		}
+	}
+
+	if err := tx.Commit(); err != nil {
+		return nil, err
+	}
+	return &n, nil
 }
 
 // AutoLockUnpluggedDisks atomically adds newly unplugged/swapped disk paths to disabled_disks_json
@@ -940,6 +1154,8 @@ func (s *Store) RecordSummaryEventsApplied(ctx context.Context, events []protoco
 		ts := ev.Timestamp
 		if ts.IsZero() {
 			ts = time.Now().UTC()
+		} else {
+			ts = ts.UTC()
 		}
 		res, err := tx.ExecContext(ctx, `INSERT OR IGNORE INTO event_dedup (event_id, created_at) VALUES (?, ?)`, ev.EventID, ts)
 		if err != nil {
@@ -1125,6 +1341,12 @@ WHERE rowid IN (SELECT rowid FROM event_dedup WHERE created_at < ? LIMIT ?)
 func (s *Store) CleanupOldIntervals(ctx context.Context, retention time.Duration) error {
 	cutoff := time.Now().UTC().Add(-retention).Unix()
 	_, err := s.db.ExecContext(ctx, `DELETE FROM stats_intervals WHERE bucket_ts < ?`, cutoff)
+	return err
+}
+
+func (s *Store) CleanupOldAdminAuditLogs(ctx context.Context, retention time.Duration) error {
+	cutoff := time.Now().UTC().Add(-retention)
+	_, err := s.db.ExecContext(ctx, `DELETE FROM admin_audit_logs WHERE created_at < ?`, cutoff)
 	return err
 }
 

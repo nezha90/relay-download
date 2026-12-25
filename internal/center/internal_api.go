@@ -145,7 +145,7 @@ func (s *Server) handleInternalSyncProject(w http.ResponseWriter, r *http.Reques
 		protocol.WriteError(w, http.StatusBadRequest, "project_id required")
 		return
 	}
-	if !validIDRe.MatchString(projID) {
+	if !protocol.IsValidID(projID) {
 		protocol.WriteError(w, http.StatusBadRequest, "invalid project id: only [A-Za-z0-9._-] (1-64 chars) allowed")
 		return
 	}

@@ -297,3 +297,156 @@ func TestClassifyNetProfile_FastFlowStallEvictCGNATAndProtocolOverride(t *testin
 		t.Fatalf("egress IP change must reset cgnat_fragile and reclassify cleanly, got %+v", rotated)
 	}
 }
+
+func TestClassifyNetProfile_NegativeInvariantsProductionGroundTruth(t *testing.T) {
+	t0 := time.Date(2026, 12, 25, 9, 30, 0, 0, time.UTC)
+
+	// 1. Real production ground truth (b-nas5sf / nas2sf): China Mobile high_rtt_lossy nodes ALSO
+	//    observe small egress_port_span (831..919). A multi-minute 10% TLS blip MUST NEVER demote
+	//    a confirmed slow-flow high-RTT node to cgnat_fragile (SoftMaxConc=10 -> -82% collapse).
+	nas2 := ClassifyNetProfile(NetProfileSnapshot{}, NetObservation{
+		Now:               t0,
+		EgressIP:          "112.32.135.46",
+		EgressPortSpan:    831,
+		EgressPortSamples: 12,
+		Telemetry: &NetTelemetry{
+			TLSAttempts:       120,
+			TLSTimeouts:       0,
+			SingleFlowP50Bps:  2 << 20, // 2.0 MiB/s
+			SingleFlowSamples: 64,
+			HandshakeRTTP50Ms: 265,
+			ActiveSpeedBps:    105 << 20,
+			SweetSpot:         98,
+			AdaptiveState:     "cruising",
+		},
+	}, 1000)
+	if nas2.Profile != NetProfileHighRTTLossy {
+		t.Fatalf("nas2sf baseline expected high_rtt_lossy, got %+v", nas2)
+	}
+	cur := nas2
+	for i := 1; i <= 4; i++ {
+		cur = ClassifyNetProfile(cur, NetObservation{
+			Now:               t0.Add(time.Duration(i*70) * time.Second),
+			EgressIP:          "112.32.135.46",
+			EgressPortSpan:    831,
+			EgressPortSamples: 16,
+			Telemetry: &NetTelemetry{
+				TLSAttempts:       50,
+				TLSTimeouts:       6, // 12% evening blip
+				TLSTimeoutPct:     12.0,
+				SingleFlowP50Bps:  1900 << 10,
+				SingleFlowSamples: 64,
+				HandshakeRTTP50Ms: 270,
+				ActiveSpeedBps:    85 << 20,
+				SweetSpot:         96,
+				AdaptiveState:     "cruising",
+			},
+		}, 1000)
+		if cur.Profile != NetProfileHighRTTLossy {
+			t.Fatalf("small-port-span China Mobile high_rtt_lossy must NEVER flip to %s on TLS blip (window %d): %+v", cur.Profile, i, cur)
+		}
+	}
+
+	// 2. Stateless sliding-window TLS metrics: a 1-window startup TLS spike followed by a clean
+	//    keep-alive window (TLSAttempts == 0) MUST decay TLSTimeoutPct to 0 and NEVER trigger
+	//    cgnat_fragile on the second window via stale latched metrics.
+	clean := ClassifyNetProfile(NetProfileSnapshot{}, NetObservation{
+		Now:               t0,
+		EgressIP:          "203.0.113.10",
+		EgressPortSpan:    35000,
+		EgressPortSamples: 12,
+		Telemetry: &NetTelemetry{
+			TLSAttempts:       12,
+			TLSTimeouts:       0,
+			SingleFlowP50Bps:  12 << 20,
+			SingleFlowSamples: 6,
+			HandshakeRTTP50Ms: 80,
+			ActiveSpeedBps:    90 << 20,
+		},
+	}, 1000)
+	if clean.Profile != NetProfileStandard {
+		t.Fatalf("expected standard baseline, got %+v", clean)
+	}
+	w1 := ClassifyNetProfile(clean, NetObservation{
+		Now:               t0.Add(70 * time.Second),
+		EgressIP:          "203.0.113.10",
+		EgressPortSpan:    35000,
+		EgressPortSamples: 12,
+		Telemetry: &NetTelemetry{
+			TLSAttempts:       6,
+			TLSTimeouts:       1, // 16.7% 1-window spike
+			SingleFlowP50Bps:  12 << 20,
+			SingleFlowSamples: 6,
+			ActiveSpeedBps:    90 << 20,
+		},
+	}, 1000)
+	if w1.Profile != NetProfileStandard || w1.CandidateStreak != 1 {
+		t.Fatalf("1-window spike should only set streak=1, got %+v", w1)
+	}
+	w2 := ClassifyNetProfile(w1, NetObservation{
+		Now:               t0.Add(140 * time.Second),
+		EgressIP:          "203.0.113.10",
+		EgressPortSpan:    35000,
+		EgressPortSamples: 12,
+		Telemetry: &NetTelemetry{
+			TLSAttempts:       0, // steady keep-alive, zero new dials
+			SingleFlowP50Bps:  12 << 20,
+			SingleFlowSamples: 6,
+			ActiveSpeedBps:    95 << 20,
+		},
+	}, 1000)
+	if w2.Profile != NetProfileStandard || w2.TLSTimeoutPct != 0 || w2.CandidateStreak != 0 {
+		t.Fatalf("zero-dial steady keep-alive window must clear stale TLSTimeoutPct and stay standard, got %+v", w2)
+	}
+
+	// 3. Active 3s probe on mitigated CGNAT node (nas3sf real state: port_span=1029, 0% TLS timeouts)
+	//    MUST NOT falsely downgrade cgnat_fragile -> standard!
+	nas3 := NetProfileSnapshot{
+		Profile:           NetProfileCGNATFragile,
+		Mode:              NetProfileModeAuto,
+		EgressIP:          "36.34.5.128",
+		EgressPortSpan:    1029,
+		EgressPortSamples: 32,
+		SingleFlowP50MBps: 13.78,
+		SingleFlowSamples: 64,
+		HandshakeRTTP50Ms: 189.3,
+		ActiveProtocol:    StreamProtoH1,
+	}
+	nas3Probed := ClassifyNetProfile(nas3, NetObservation{
+		Now:               t0.Add(3 * time.Minute),
+		EgressIP:          "36.34.5.128",
+		EgressPortSpan:    1029,
+		EgressPortSamples: 32,
+		Telemetry: &NetTelemetry{
+			TLSAttempts:       12,
+			TLSTimeouts:       0,
+			SingleFlowP50Bps:  13 << 20,
+			SingleFlowSamples: 64,
+			HandshakeRTTP50Ms: 189.3,
+			ActiveSpeedBps:    35 << 20,
+			ActiveProtocol:    StreamProtoH1,
+			ProbeCompleted:    true,
+			ProbeNonce:        "p-1",
+		},
+	}, 1000)
+	if nas3Probed.Profile != NetProfileCGNATFragile {
+		t.Fatalf("active 3s probe while still on small CGNAT port block (1029) must NOT downgrade to %s: %+v", nas3Probed.Profile, nas3Probed)
+	}
+
+	// 4. Clean idle public-IP node completing 3s active probe (0% TLS timeouts, wide port span,
+	//    zero file samples, zero dispatch RTT) MUST classify as standard instead of staying unknown.
+	idlePublic := ClassifyNetProfile(NetProfileSnapshot{}, NetObservation{
+		Now:               t0,
+		EgressIP:          "198.51.100.20",
+		EgressPortSpan:    42000,
+		EgressPortSamples: 12,
+		Telemetry: &NetTelemetry{
+			TLSAttempts:    12,
+			TLSTimeouts:    0,
+			ProbeCompleted: true,
+		},
+	}, 1000)
+	if idlePublic.Profile != NetProfileStandard {
+		t.Fatalf("idle clean public-IP node after 3s probe must classify as standard, got %+v", idlePublic)
+	}
+}

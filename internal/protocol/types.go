@@ -131,9 +131,10 @@ type ReceiverDirective struct {
 	DisabledDisks      []string          `json:"disabled_disks,omitempty"`       // storage root dirs disabled via console or auto-locked on unplug
 	DiskGen            int64    `json:"disk_gen,omitempty"`             // monotonic operator disk-config generation (clears prior unplug latch on re-enable)
 	MaxDiskUsagePct    float64  `json:"max_disk_usage_pct,omitempty"`   // customizable mandatory disk watermark ceiling [1..99], default 85
-	ConcurrencyMode     string   `json:"concurrency_mode,omitempty"`     // "auto" | "manual"
-	MaxConcurrent       int      `json:"max_concurrent,omitempty"`       // >0 overrides effective upper concurrency cap
-	SuggestedStreamCap  int      `json:"suggested_stream_cap,omitempty"` // >0 cluster-wide fair-share stream ceiling from dispatch capacity
+	ConcurrencyMode     string     `json:"concurrency_mode,omitempty"`     // "auto" | "manual"
+	MaxConcurrent       int        `json:"max_concurrent,omitempty"`       // >0 overrides effective upper concurrency cap (min of node override and project cap)
+	ManualMaxConcurrent bool       `json:"manual_max_concurrent,omitempty"` // true only when operator set explicit per-node max_concurrent_override
+	SuggestedStreamCap  int        `json:"suggested_stream_cap,omitempty"` // >0 cluster-wide fair-share stream ceiling from dispatch capacity
 	RateLimitMBps       float64    `json:"rate_limit_mbps,omitempty"`      // >0 hot rate cap in MB/s (0 = unlimited)
 	TargetBandwidthMbps *float64   `json:"target_bandwidth_mbps,omitempty"` // soft reference ceiling in Mbps (nil = default 1000, 0 = disabled; never hard-caps speed)
 	NetPolicy           *NetPolicy `json:"net_policy,omitempty"`           // adaptive receiver network profile policy pushed by Center

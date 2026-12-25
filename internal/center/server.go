@@ -14,7 +14,6 @@ import (
 	"net/netip"
 	"net/url"
 	"path"
-	"regexp"
 	"sort"
 	"strconv"
 	"strings"
@@ -27,8 +26,6 @@ import (
 	"relay-download/internal/protocol"
 	"relay-download/internal/transfer"
 )
-
-var validIDRe = regexp.MustCompile(`^[A-Za-z0-9._-]{1,64}$`)
 
 func validateHTTPSAddr(raw string) error {
 	u, err := url.Parse(raw)
@@ -146,7 +143,7 @@ func (s *Server) ensureKnownProjects(ctx context.Context, ids []string, hints ma
 	seen := make(map[string]struct{})
 	for _, raw := range ids {
 		id := strings.TrimSpace(raw)
-		if id == "" || !validIDRe.MatchString(id) {
+		if id == "" || !protocol.IsValidID(id) {
 			continue
 		}
 		if _, ok := s.knownProjects.Load(id); ok {
@@ -174,7 +171,7 @@ func (s *Server) ensureKnownProjects(ctx context.Context, ids []string, hints ma
 			}
 			for _, cid := range h.CustomerIDs {
 				cid = strings.TrimSpace(cid)
-				if cid != "" && validIDRe.MatchString(cid) {
+				if cid != "" && protocol.IsValidID(cid) {
 					ch.CustomerIDs = append(ch.CustomerIDs, cid)
 					if len(ch.CustomerIDs) >= 16 {
 						break
@@ -360,6 +357,9 @@ func (s *Server) dedupCleanupLoop(ctx context.Context) {
 		if err := s.store.CleanupOldIntervals(ctx, 31*24*time.Hour); err != nil {
 			s.logger.Warn("cleanup interval stats failed", "err", err)
 		}
+		if err := s.store.CleanupOldAdminAuditLogs(ctx, 90*24*time.Hour); err != nil {
+			s.logger.Warn("cleanup admin audit logs failed", "err", err)
+		}
 	}
 	// Run an initial cleanup shortly after boot so restarts prune stale dedup rows promptly.
 	initTimer := time.NewTimer(1 * time.Minute)
@@ -390,7 +390,7 @@ func (s *Server) routes() http.Handler {
 	mux.HandleFunc("POST /api/v1/b/heartbeat", s.requireNode(protocol.RoleAgentB, s.handleBHeartbeat))
 	mux.HandleFunc("GET /api/v1/b/events", s.requireNode(protocol.RoleAgentB, s.handleBEventsSSE))
 	mux.HandleFunc("GET /api/v1/b/discover", s.requireNode(protocol.RoleAgentB, s.handleBDiscover))
-	mux.HandleFunc("GET /api/v1/b/probe/ping", s.requireNode(protocol.RoleAgentB, s.handleBProbePing))
+	mux.HandleFunc("GET /api/v1/b/probe/ping", s.rateLimitProbePing(s.requireNode(protocol.RoleAgentB, s.handleBProbePing)))
 
 	// Shared node release download (Agent A or B pulls its own role's binary over TLS 1.3)
 	mux.HandleFunc("GET /api/v1/releases/{id}/download", s.requireNode("", s.handleNodeDownloadRelease))
@@ -420,7 +420,7 @@ func (s *Server) registerAdminRoutes(mux *http.ServeMux, wrapConsole, wrapAdmin,
 	mux.HandleFunc("GET /api/v1/admin/overview", wrapConsole(s.handleAdminOverview))
 	mux.HandleFunc("GET /api/v1/admin/projects", wrapConsole(s.handleAdminListProjects))
 	mux.HandleFunc("POST /api/v1/admin/projects", wrapAdmin(s.handleAdminUpsertProject))
-	mux.HandleFunc("PUT /api/v1/admin/projects/{id}/accounts", wrapAdmin(s.handleAdminAssignProjectAccounts))
+	mux.HandleFunc("PUT /api/v1/admin/projects/{id}/accounts", wrapStrictSuperAdmin(s.handleAdminAssignProjectAccounts))
 	mux.HandleFunc("DELETE /api/v1/admin/projects/{id}", wrapStrictSuperAdmin(s.handleAdminDeleteProject))
 	mux.HandleFunc("GET /api/v1/admin/nodes", wrapConsole(s.handleAdminListNodes))
 	mux.HandleFunc("GET /api/v1/admin/nodes/{id}/disks", wrapConsole(s.handleAdminGetNodeDisks))
@@ -497,9 +497,29 @@ func (s *Server) isTrustedAdminRequest(r *http.Request) bool {
 	return remoteAddrInPrefixes(r.RemoteAddr, s.trustedAdmin)
 }
 
+func (s *Server) rateLimitProbePing(next http.HandlerFunc) http.HandlerFunc {
+	return func(w http.ResponseWriter, r *http.Request) {
+		key := strings.TrimSpace(r.Header.Get(protocol.HeaderNodeID))
+		if key == "" {
+			host, _ := parseRemoteIPPort(r.RemoteAddr)
+			key = "ip:" + host
+		}
+		if !s.hub.AllowProbePing(key, time.Now().UTC()) {
+			w.Header().Set("Connection", "close")
+			w.Header().Set("Retry-After", "2")
+			protocol.WriteError(w, http.StatusTooManyRequests, "probe ping rate limit exceeded")
+			return
+		}
+		next(w, r)
+	}
+}
+
 func (s *Server) isTrustedInternalRequest(r *http.Request) bool {
 	if len(s.internalTrusted) > 0 {
 		return remoteAddrInPrefixes(r.RemoteAddr, s.internalTrusted)
+	}
+	if s.cfg.SSOOnlyAdminConsole {
+		return false
 	}
 	return s.isTrustedAdminRequest(r)
 }
@@ -562,6 +582,58 @@ func (s *Server) effectiveReceiverAccess(ctx context.Context, node *StoredNode) 
 		}
 	}
 	return allowed, true, len(allowed) > 0
+}
+
+// effectiveReceiverScopes resolves the SSOT authorization scope for every receiver node
+// in a single accounts query so HRW routing, cluster quotas, and overview counts share identical rules.
+func (s *Server) effectiveReceiverScopes(ctx context.Context, dbNodes []protocol.NodeRecord) map[string]EffectiveNodeScope {
+	accs, err := s.store.ListAccounts(ctx)
+	accByID := make(map[string]protocol.AccountRecord, len(accs))
+	if err == nil {
+		for _, a := range accs {
+			accByID[a.ID] = a
+		}
+	}
+	scopes := make(map[string]EffectiveNodeScope, len(dbNodes))
+	for _, n := range dbNodes {
+		if n.Role != protocol.RoleAgentB {
+			continue
+		}
+		ownerID := strings.TrimSpace(n.OwnerAccountID)
+		if ownerID == "" {
+			scopes[n.ID] = EffectiveNodeScope{
+				Projects:   append([]string(nil), n.Projects...),
+				Restricted: len(n.Projects) > 0,
+				Active:     true,
+			}
+			continue
+		}
+		acc, ok := accByID[ownerID]
+		if !ok || !acc.Enabled || len(acc.Projects) == 0 {
+			scopes[n.ID] = EffectiveNodeScope{Projects: []string{}, Restricted: true, Active: false}
+			continue
+		}
+		if len(n.Projects) == 0 {
+			scopes[n.ID] = EffectiveNodeScope{
+				Projects:   append([]string(nil), acc.Projects...),
+				Restricted: true,
+				Active:     true,
+			}
+			continue
+		}
+		allowed := make([]string, 0, len(n.Projects))
+		for _, p := range n.Projects {
+			if nodeAllowsProject(acc.Projects, p) {
+				allowed = append(allowed, p)
+			}
+		}
+		scopes[n.ID] = EffectiveNodeScope{
+			Projects:   allowed,
+			Restricted: true,
+			Active:     len(allowed) > 0,
+		}
+	}
+	return scopes
 }
 
 func (s *Server) processUnplugLatches(ctx context.Context, node *StoredNode, disks []protocol.DiskStatus) {
@@ -678,7 +750,8 @@ func (s *Server) handleAHeartbeat(w http.ResponseWriter, r *http.Request, node *
 			affMap[p.ID] = p.GroupAffinityEnabled()
 		}
 		if dbNodes, nErr := s.store.ListNodes(r.Context()); nErr == nil {
-			hbResp.ActiveReceivers = s.hub.ActiveReceiversByProject(projIDs, dbNodes)
+			scopes := s.effectiveReceiverScopes(r.Context(), dbNodes)
+			hbResp.ActiveReceivers = s.hub.ActiveReceiversByProject(projIDs, dbNodes, scopes)
 		}
 		hbResp.ProjectAffinity = affMap
 	}
@@ -786,9 +859,14 @@ func (s *Server) handleBHeartbeat(w http.ResponseWriter, r *http.Request, node *
 	req.Paused = effPaused
 	s.processUnplugLatches(r.Context(), node, req.Disks)
 	s.hub.UpdateB(req)
-	netSnap, shouldPersistNet := s.hub.ProcessBNetTelemetry(node, r.RemoteAddr, req.NetTelemetry, time.Now().UTC())
+	nowUTC := time.Now().UTC()
+	netSnap, shouldPersistNet := s.hub.ProcessBNetTelemetry(node, r.RemoteAddr, req.NetTelemetry, nowUTC)
 	if shouldPersistNet {
-		_ = s.store.UpdateNodeNetProfile(r.Context(), node.ID, netSnap.Mode, netSnap.Profile, netSnap.EgressIP, netSnap)
+		if uErr := s.store.UpdateNodeNetProfile(r.Context(), node.ID, netSnap.Mode, netSnap.Profile, netSnap.EgressIP, netSnap); uErr != nil {
+			s.logger.Warn("persist node net profile failed", "node_id", node.ID, "err", uErr)
+		} else {
+			s.hub.MarkBNetPersisted(node.ID, nowUTC)
+		}
 	}
 	hbResp := s.processNodeHeartbeatUpgrade(r.Context(), node.ID, req.Version, req.UpgradeAttemptID, req.UpgradeStatus, req.UpgradeError)
 	hbResp.Paused = effPaused
@@ -800,18 +878,28 @@ func (s *Server) handleBHeartbeat(w http.ResponseWriter, r *http.Request, node *
 		knownIDs = append(knownIDs, p.ID)
 	}
 	dbNodes, _ := s.store.ListNodes(r.Context())
-	maxConc, suggestedStreamCap, rateLimitMBps := s.hub.ComputeClusterQuotas(node, projs, dbNodes)
+	scopes := s.effectiveReceiverScopes(r.Context(), dbNodes)
+	maxConc, suggestedStreamCap, rateLimitMBps := s.hub.ComputeClusterQuotas(node, projs, dbNodes, scopes)
 
 	diskAff := node.DiskAffinityEnabled()
-	var dirWeights map[string]int
+	var (
+		dirWeights      map[string]int
+		dirDiskProjects map[string]string
+	)
 	if restricted {
 		dirWeights = filterProjectWeights(node.ProjectWeights, func(p string) bool {
 			return nodeAllowsProject(effProjects, p)
 		})
+		dirDiskProjects = filterDiskProjects(node.DiskProjects, func(p string) bool {
+			return nodeAllowsProject(effProjects, p)
+		})
 	} else {
 		dirWeights = cloneIntMap(node.ProjectWeights)
+		dirDiskProjects = cloneStringMap(node.DiskProjects)
 	}
-	netPolicy := protocol.BuildNetPolicy(netSnap, maxConc, node.NetStreamProtocol)
+	// Pass explicit per-node manual override (NOT project cluster cap!) into BuildNetPolicy so
+	// setting a project-wide MaxTotalConcurrent never disables cgnat_fragile SoftMaxConc protection.
+	netPolicy := protocol.BuildNetPolicy(netSnap, node.MaxConcurrentOverride, node.NetStreamProtocol)
 	if nonce := s.hub.ActiveBProbeNonce(node.ID); nonce != "" {
 		netPolicy.ProbeNonce = nonce
 	}
@@ -826,12 +914,13 @@ func (s *Server) handleBHeartbeat(w http.ResponseWriter, r *http.Request, node *
 		DiskAffinity:        &diskAff,
 		ActiveDiskWindow:    node.ActiveDiskWindow,
 		StorageDirs:         append([]string(nil), node.StorageDirs...),
-		DiskProjects:        cloneStringMap(node.DiskProjects),
+		DiskProjects:        dirDiskProjects,
 		DisabledDisks:       append([]string(nil), node.DisabledDisks...),
 		DiskGen:             node.DiskGen,
 		MaxDiskUsagePct:     transfer.NormalizeMaxDiskUsagePct(node.MaxDiskUsagePct),
 		ConcurrencyMode:     node.ConcurrencyMode,
 		MaxConcurrent:       maxConc,
+		ManualMaxConcurrent: node.MaxConcurrentOverride > 0,
 		SuggestedStreamCap:  suggestedStreamCap,
 		RateLimitMBps:       rateLimitMBps,
 		TargetBandwidthMbps: &targetBW,
@@ -918,7 +1007,7 @@ func (s *Server) handleBEventsSSE(w http.ResponseWriter, r *http.Request, node *
 				continue
 			}
 			for pid, av := range aSt.Availability {
-				if av.ReadyCount > 0 && validIDRe.MatchString(pid) {
+				if av.ReadyCount > 0 && protocol.IsValidID(pid) {
 					if _, dup := notified[pid]; !dup {
 						notified[pid] = struct{}{}
 						_, _ = fmt.Fprintf(w, "event: wakeup\ndata: %s\n\n", pid)
@@ -929,7 +1018,7 @@ func (s *Server) handleBEventsSSE(w http.ResponseWriter, r *http.Request, node *
 		}
 	} else {
 		for _, p := range projects {
-			if validIDRe.MatchString(p) && len(s.hub.DiscoverCandidates(p)) > 0 {
+			if protocol.IsValidID(p) && len(s.hub.DiscoverCandidates(p)) > 0 {
 				_, _ = fmt.Fprintf(w, "event: wakeup\ndata: %s\n\n", p)
 				flusher.Flush()
 			}
@@ -944,7 +1033,7 @@ func (s *Server) handleBEventsSSE(w http.ResponseWriter, r *http.Request, node *
 		case <-sseCtx.Done():
 			return
 		case proj := <-ch:
-			if !validIDRe.MatchString(proj) {
+			if !protocol.IsValidID(proj) {
 				continue
 			}
 			_, _ = fmt.Fprintf(w, "event: wakeup\ndata: %s\n\n", proj)
@@ -1198,6 +1287,7 @@ func (s *Server) handleAdminOverview(w http.ResponseWriter, r *http.Request) {
 	}
 
 	accessibleB := make(map[string]protocol.NodeRecord, len(nodes))
+	bScopes := s.effectiveReceiverScopes(ctx, nodes)
 	for _, n := range nodes {
 		if n.Role == protocol.RoleAgentA {
 			if principal.IsAdmin() {
@@ -1304,7 +1394,11 @@ func (s *Server) handleAdminOverview(w http.ResponseWriter, r *http.Request) {
 					continue
 				}
 			}
-			if nodeAllowsProject(bSt.Projects, p.ID) {
+			sc, hasScope := bScopes[bSt.NodeID]
+			if !scopeAllowsProject(sc, hasScope, bSt.Projects, p.ID) {
+				continue
+			}
+			if len(bSt.Projects) == 0 || nodeAllowsProject(bSt.Projects, p.ID) {
 				ps.OnlineBNodes++
 			}
 		}
@@ -1387,7 +1481,7 @@ func (s *Server) handleAdminListProjects(w http.ResponseWriter, r *http.Request)
 func (s *Server) handleAdminUpsertProject(w http.ResponseWriter, r *http.Request) {
 	var p protocol.Project
 	if err := s.decodeAdminJSON(r, &p); err != nil {
-		protocol.WriteError(w, http.StatusBadRequest, "invalid json")
+		s.writeAdminDecodeError(w, r, err)
 		return
 	}
 	p.ID = strings.TrimSpace(p.ID)
@@ -1397,7 +1491,7 @@ func (s *Server) handleAdminUpsertProject(w http.ResponseWriter, r *http.Request
 		protocol.WriteError(w, http.StatusBadRequest, "project id required")
 		return
 	}
-	if !validIDRe.MatchString(p.ID) {
+	if !protocol.IsValidID(p.ID) {
 		protocol.WriteError(w, http.StatusBadRequest, "invalid project id: only [A-Za-z0-9._-] (1-64 chars) allowed")
 		return
 	}
@@ -1504,13 +1598,16 @@ func (s *Server) handleAdminListNodes(w http.ResponseWriter, r *http.Request) {
 		}
 		diskAff := n.DiskAffinityEnabled()
 		var (
+			viewProjects     []string
 			viewWeights      map[string]int
 			viewDiskProjects map[string]string
 		)
 		if principal.IsAdmin() {
+			viewProjects = n.Projects
 			viewWeights = cloneIntMap(n.ProjectWeights)
 			viewDiskProjects = cloneStringMap(n.DiskProjects)
 		} else {
+			viewProjects = filterProjectSlice(n.Projects, principal.AllowsProject)
 			viewWeights = filterProjectWeights(n.ProjectWeights, principal.AllowsProject)
 			viewDiskProjects = filterDiskProjects(n.DiskProjects, principal.AllowsProject)
 		}
@@ -1519,7 +1616,7 @@ func (s *Server) handleAdminListNodes(w http.ResponseWriter, r *http.Request) {
 			Name:                  n.Name,
 			Role:                  n.Role,
 			OwnerAccountID:        n.OwnerAccountID,
-			Projects:              n.Projects,
+			Projects:              viewProjects,
 			ProjectSchedule:       n.ProjectSchedule,
 			ProjectWeights:        viewWeights,
 			DiskPolicy:            n.DiskPolicy,
@@ -1823,6 +1920,19 @@ func filterProjectWeights(m map[string]int, allow func(string) bool) map[string]
 	return out
 }
 
+func filterProjectSlice(projects []string, allow func(string) bool) []string {
+	if len(projects) == 0 {
+		return projects
+	}
+	out := make([]string, 0, len(projects))
+	for _, p := range projects {
+		if allow == nil || allow(p) {
+			out = append(out, p)
+		}
+	}
+	return out
+}
+
 func filterDiskProjects(m map[string]string, allow func(string) bool) map[string]string {
 	if len(m) == 0 {
 		return nil
@@ -1852,7 +1962,7 @@ func cleanProjectWeightsMap(raw map[string]int) (map[string]int, error) {
 		if proj == "" {
 			continue
 		}
-		if !validIDRe.MatchString(proj) || proj == "." || proj == ".." || strings.Contains(proj, "..") {
+		if !protocol.IsValidID(proj) {
 			return nil, fmt.Errorf("invalid project id in project_weights: %s", proj)
 		}
 		if w < 0 || w > 10000 {
@@ -1886,7 +1996,7 @@ func cleanDiskProjectsMap(raw map[string]string) (map[string]string, error) {
 		if err := deployer.ValidateAbsDir(dir); err != nil || !transfer.IsSafeStorageDir(dir) {
 			return nil, fmt.Errorf("invalid or forbidden disk_projects directory %q", dir)
 		}
-		if !validIDRe.MatchString(proj) {
+		if !protocol.IsValidID(proj) {
 			return nil, fmt.Errorf("invalid project id in disk_projects: %s", proj)
 		}
 		out[path.Clean(dir)] = proj
@@ -1925,7 +2035,7 @@ func cleanProjectIDList(raw []string) ([]string, error) {
 		if p == "" {
 			continue
 		}
-		if !validIDRe.MatchString(p) {
+		if !protocol.IsValidID(p) {
 			return nil, fmt.Errorf("invalid project id: %s", p)
 		}
 		if _, dup := seen[p]; !dup {
@@ -1940,7 +2050,7 @@ func (s *Server) handleAdminCreateNode(w http.ResponseWriter, r *http.Request) {
 	principal := principalFromRequest(r)
 	var req createNodeReq
 	if err := s.decodeAdminJSON(r, &req); err != nil {
-		protocol.WriteError(w, http.StatusBadRequest, "invalid json")
+		s.writeAdminDecodeError(w, r, err)
 		return
 	}
 	req.ID = strings.TrimSpace(req.ID)
@@ -1950,13 +2060,23 @@ func (s *Server) handleAdminCreateNode(w http.ResponseWriter, r *http.Request) {
 		protocol.WriteError(w, http.StatusBadRequest, "node id required")
 		return
 	}
-	if !validIDRe.MatchString(req.ID) {
+	if !protocol.IsValidID(req.ID) {
 		protocol.WriteError(w, http.StatusBadRequest, "invalid node id: only [A-Za-z0-9._-] (1-64 chars) allowed")
 		return
 	}
 	if req.Role != protocol.RoleAgentA && req.Role != protocol.RoleAgentB {
 		protocol.WriteError(w, http.StatusBadRequest, "role must be agent_a or agent_b")
 		return
+	}
+	if principal.SSOAuth && principal.SSORole != "super_admin" {
+		if req.Role == protocol.RoleAgentA {
+			protocol.WriteError(w, http.StatusForbidden, "创建或修改分发节点需要超级管理员权限")
+			return
+		}
+		if existing, err := s.store.GetNode(r.Context(), req.ID); err == nil && existing != nil {
+			protocol.WriteError(w, http.StatusForbidden, "覆写已有节点凭据需要超级管理员权限")
+			return
+		}
 	}
 	ownerAccID := strings.TrimSpace(req.OwnerAccountID)
 	if !principal.IsAdmin() {
@@ -2101,6 +2221,24 @@ func (s *Server) handleAdminCreateNode(w http.ResponseWriter, r *http.Request) {
 	rawToken := strings.TrimSpace(req.Token)
 	if rawToken == "" {
 		rawToken = auth.GenerateRandomToken(24)
+	} else {
+		if len(rawToken) < 16 {
+			protocol.WriteError(w, http.StatusBadRequest, "custom node token must be at least 16 characters")
+			return
+		}
+		for _, reserved := range []string{
+			s.cfg.AdminToken,
+			s.cfg.InternalToken,
+			s.cfg.OpsToken,
+			s.cfg.SSOProxySecret,
+			s.cfg.JWTSecret,
+			s.cfg.CenterSecret,
+		} {
+			if o := strings.TrimSpace(reserved); o != "" && auth.EqualConstantTime(rawToken, o) {
+				protocol.WriteError(w, http.StatusBadRequest, "node token cannot reuse a server secret")
+				return
+			}
+		}
 	}
 	diskAff := true
 	if req.DiskAffinity != nil {
@@ -2165,66 +2303,25 @@ type updateNodeReq struct {
 	PublicAddr            string    `json:"public_addr,omitempty"`
 }
 
+type httpAPIError struct {
+	code int
+	msg  string
+}
+
+func (e *httpAPIError) Error() string { return e.msg }
+
 func (s *Server) handleAdminUpdateNode(w http.ResponseWriter, r *http.Request) {
 	principal := principalFromRequest(r)
 	nodeID := strings.TrimSpace(r.PathValue("id"))
-	existing, err := s.store.GetNode(r.Context(), nodeID)
-	if err != nil {
-		if errors.Is(err, ErrNotFound) {
-			protocol.WriteError(w, http.StatusNotFound, "node not found")
-			return
-		}
-		protocol.WriteError(w, http.StatusInternalServerError, err.Error())
-		return
-	}
-	if !principal.CanAccessNode(*existing) {
-		protocol.WriteError(w, http.StatusForbidden, "account not authorized to modify this node")
-		return
-	}
 
 	var req updateNodeReq
 	if err := s.decodeAdminJSON(r, &req); err != nil {
-		protocol.WriteError(w, http.StatusBadRequest, "invalid json")
+		s.writeAdminDecodeError(w, r, err)
 		return
 	}
 
-	rec := *existing
-	if name := sanitizeSingleLine(req.Name, 128); name != "" {
-		rec.Name = name
-	}
-	if req.PublicAddr != "" && rec.Role == protocol.RoleAgentA {
-		addr := strings.TrimSpace(req.PublicAddr)
-		if err := validateHTTPSAddr(addr); err != nil {
-			protocol.WriteError(w, http.StatusBadRequest, err.Error())
-			return
-		}
-		rec.PublicAddr = addr
-	}
-	if req.ProjectSchedule != "" {
-		sched := normalizeProjectSchedule(req.ProjectSchedule)
-		if sched == "" {
-			protocol.WriteError(w, http.StatusBadRequest, "project_schedule must be fifo, fair, or random")
-			return
-		}
-		rec.ProjectSchedule = sched
-	}
-	if req.ProjectWeights != nil && rec.Role == protocol.RoleAgentB {
-		cleanPW, err := cleanProjectWeightsMap(*req.ProjectWeights)
-		if err != nil {
-			protocol.WriteError(w, http.StatusBadRequest, err.Error())
-			return
-		}
-		if !principal.IsAdmin() {
-			for projID := range cleanPW {
-				if !principal.AllowsProject(projID) {
-					protocol.WriteError(w, http.StatusForbidden, "project_weights project not authorized for this account")
-					return
-				}
-			}
-		}
-		rec.ProjectWeights = cleanPW
-	}
-	if req.OwnerAccountID != nil && principal.IsAdmin() && rec.Role == protocol.RoleAgentB {
+	// Pre-validate owner_account_id outside the SQLite write tx to avoid re-entering the single-conn pool.
+	if req.OwnerAccountID != nil && principal.IsAdmin() {
 		owner := strings.TrimSpace(*req.OwnerAccountID)
 		if owner != "" {
 			if _, err := s.store.GetAccount(r.Context(), owner); err != nil {
@@ -2232,191 +2329,234 @@ func (s *Server) handleAdminUpdateNode(w http.ResponseWriter, r *http.Request) {
 				return
 			}
 		}
-		rec.OwnerAccountID = owner
-	}
-	if req.DiskPolicy != "" {
-		dp := normalizeDiskPolicy(req.DiskPolicy)
-		if dp == "" {
-			protocol.WriteError(w, http.StatusBadRequest, "disk_policy must be affinity_hash, most_free, round_robin, first, or rolling_window")
-			return
-		}
-		rec.DiskPolicy = dp
-	}
-	if req.DiskAffinity != nil {
-		v := *req.DiskAffinity
-		rec.DiskAffinity = &v
-	}
-	if req.ActiveDiskWindow != nil {
-		v := *req.ActiveDiskWindow
-		if v < 1 || v > 256 {
-			protocol.WriteError(w, http.StatusBadRequest, "active_disk_window must be between 1 and 256")
-			return
-		}
-		rec.ActiveDiskWindow = v
-	}
-	if req.MaxDiskUsagePct != nil {
-		v := *req.MaxDiskUsagePct
-		if v < transfer.MinMaxDiskUsagePct || v > transfer.MaxMaxDiskUsagePct {
-			protocol.WriteError(w, http.StatusBadRequest, "max_disk_usage_pct must be between 1 and 99")
-			return
-		}
-		rec.MaxDiskUsagePct = v
-	}
-	diskConfigTouched := false
-	if req.StorageDirs != nil {
-		cleanStorage, err := cleanStorageDirList(*req.StorageDirs)
-		if err != nil {
-			protocol.WriteError(w, http.StatusBadRequest, err.Error())
-			return
-		}
-		rec.StorageDirs = cleanStorage
-		diskConfigTouched = true
-	}
-	if req.DiskProjects != nil && rec.Role == protocol.RoleAgentB {
-		cleanDP, err := cleanDiskProjectsMap(*req.DiskProjects)
-		if err != nil {
-			protocol.WriteError(w, http.StatusBadRequest, err.Error())
-			return
-		}
-		if !principal.IsAdmin() {
-			for _, projID := range cleanDP {
-				if !principal.AllowsProject(projID) {
-					protocol.WriteError(w, http.StatusForbidden, "disk_projects project not authorized for this account")
-					return
-				}
-			}
-		}
-		if len(rec.StorageDirs) > 0 {
-			allowedDirs := make(map[string]struct{}, len(rec.StorageDirs))
-			for _, sd := range rec.StorageDirs {
-				allowedDirs[path.Clean(sd)] = struct{}{}
-			}
-			for dir := range cleanDP {
-				if _, ok := allowedDirs[path.Clean(dir)]; !ok {
-					protocol.WriteError(w, http.StatusBadRequest, fmt.Sprintf("disk_projects path %q is not in storage_dirs", dir))
-					return
-				}
-			}
-		}
-		rec.DiskProjects = cleanDP
-	} else if req.StorageDirs != nil && rec.Role == protocol.RoleAgentB {
-		rec.DiskProjects = pruneDiskProjectsToStorageDirs(rec.DiskProjects, rec.StorageDirs)
-	}
-	if req.DisabledDisks != nil {
-		cleanDisks, err := cleanDiskPathList(*req.DisabledDisks)
-		if err != nil {
-			protocol.WriteError(w, http.StatusBadRequest, err.Error())
-			return
-		}
-		rec.DisabledDisks = cleanDisks
-		diskConfigTouched = true
-	}
-	if diskConfigTouched {
-		// Operator explicitly updated or re-confirmed disk configuration -> bump DiskGen so any
-		// prior unplug latch for re-enabled disks clears cleanly, and prune unplug locks for disks
-		// that are now re-enabled or removed from disabled_disks.
-		rec.DiskGen++
-		disSet := make(map[string]struct{}, len(rec.DisabledDisks))
-		for _, p := range rec.DisabledDisks {
-			disSet[p] = struct{}{}
-		}
-		keptLocks := make([]string, 0, len(rec.UnplugLockedDisks))
-		for _, p := range rec.UnplugLockedDisks {
-			if _, stillDis := disSet[p]; stillDis {
-				keptLocks = append(keptLocks, p)
-			}
-		}
-		rec.UnplugLockedDisks = keptLocks
-	}
-	if req.ConcurrencyMode != "" {
-		cm := normalizeConcurrencyMode(req.ConcurrencyMode)
-		if cm == "" {
-			protocol.WriteError(w, http.StatusBadRequest, "concurrency_mode must be auto or manual")
-			return
-		}
-		rec.ConcurrencyMode = cm
-	}
-	if req.MaxConcurrentOverride != nil {
-		v := *req.MaxConcurrentOverride
-		if v < 0 || v > 1024 {
-			protocol.WriteError(w, http.StatusBadRequest, "max_concurrent_override must be between 0 and 1024")
-			return
-		}
-		rec.MaxConcurrentOverride = v
-	}
-	if req.RateLimitMBps != nil {
-		v := *req.RateLimitMBps
-		if math.IsNaN(v) || math.IsInf(v, 0) || v < 0 {
-			protocol.WriteError(w, http.StatusBadRequest, "rate_limit_mbps must be >= 0")
-			return
-		}
-		rec.RateLimitMBps = v
-	}
-	if req.TargetBandwidthMbps != nil {
-		v := *req.TargetBandwidthMbps
-		if math.IsNaN(v) || math.IsInf(v, 0) || v < 0 || v > protocol.MaxTargetBandwidthMbps {
-			protocol.WriteError(w, http.StatusBadRequest, "target_bandwidth_mbps must be between 0 and 1000000")
-			return
-		}
-		rec.TargetBandwidthMbps = &v
-	}
-	netConfigTouched := false
-	if req.NetProfileMode != "" {
-		nm := protocol.NormalizeNetProfileMode(req.NetProfileMode)
-		if nm == "" {
-			protocol.WriteError(w, http.StatusBadRequest, "net_profile_mode must be auto or locked")
-			return
-		}
-		rec.NetProfileMode = nm
-		netConfigTouched = true
-	}
-	if req.NetProfile != "" {
-		np := protocol.NormalizeNetProfile(req.NetProfile)
-		if np == "" {
-			protocol.WriteError(w, http.StatusBadRequest, "net_profile must be unknown, standard, high_rtt_lossy, cgnat_fragile, or constrained")
-			return
-		}
-		rec.NetProfile = np
-		netConfigTouched = true
-	}
-	if rec.NetProfileMode == protocol.NetProfileModeLocked && (rec.NetProfile == "" || rec.NetProfile == protocol.NetProfileUnknown) {
-		protocol.WriteError(w, http.StatusBadRequest, "locked net_profile_mode requires a concrete net_profile (standard, high_rtt_lossy, cgnat_fragile, or constrained)")
-		return
-	}
-	if req.NetStreamProtocol != nil {
-		sp, ok := protocol.NormalizeStreamProtocolOverride(*req.NetStreamProtocol)
-		if !ok {
-			protocol.WriteError(w, http.StatusBadRequest, "net_stream_protocol must be empty/auto, h1, or h2_pooled")
-			return
-		}
-		rec.NetStreamProtocol = sp
-	}
-	if req.Paused != nil {
-		rec.Paused = *req.Paused
-	}
-	if req.Projects != nil {
-		cleanProjects, err := cleanProjectIDList(*req.Projects)
-		if err != nil {
-			protocol.WriteError(w, http.StatusBadRequest, err.Error())
-			return
-		}
-		if !principal.IsAdmin() && !principal.AllowsAllProjects(cleanProjects) {
-			protocol.WriteError(w, http.StatusForbidden, "receiver node projects must be within this account's allowed project list")
-			return
-		}
-		rec.Projects = cleanProjects
-		if len(cleanProjects) > 0 && len(rec.ProjectWeights) > 0 {
-			rec.ProjectWeights = filterProjectWeights(rec.ProjectWeights, func(p string) bool {
-				return nodeAllowsProject(cleanProjects, p)
-			})
-		}
 	}
 
-	// Empty rawToken tells Store.UpsertNode to keep the existing token_hash untouched.
-	if err := s.store.UpsertNode(r.Context(), rec, ""); err != nil {
+	var netConfigTouched bool
+	updated, err := s.store.UpdateNodeTx(r.Context(), nodeID, func(rec *protocol.NodeRecord) (bool, bool, error) {
+		if !principal.CanAccessNode(*rec) {
+			return false, false, &httpAPIError{code: http.StatusForbidden, msg: "account not authorized to modify this node"}
+		}
+		if name := sanitizeSingleLine(req.Name, 128); name != "" {
+			rec.Name = name
+		}
+		if req.PublicAddr != "" && rec.Role == protocol.RoleAgentA {
+			if principal.SSOAuth && principal.SSORole != "super_admin" {
+				return false, false, &httpAPIError{code: http.StatusForbidden, msg: "修改分发节点公网地址需要超级管理员权限"}
+			}
+			addr := strings.TrimSpace(req.PublicAddr)
+			if err := validateHTTPSAddr(addr); err != nil {
+				return false, false, &httpAPIError{code: http.StatusBadRequest, msg: err.Error()}
+			}
+			rec.PublicAddr = addr
+		}
+		if req.ProjectSchedule != "" {
+			sched := normalizeProjectSchedule(req.ProjectSchedule)
+			if sched == "" {
+				return false, false, &httpAPIError{code: http.StatusBadRequest, msg: "project_schedule must be fifo, fair, or random"}
+			}
+			rec.ProjectSchedule = sched
+		}
+		if req.ProjectWeights != nil && rec.Role == protocol.RoleAgentB {
+			cleanPW, err := cleanProjectWeightsMap(*req.ProjectWeights)
+			if err != nil {
+				return false, false, &httpAPIError{code: http.StatusBadRequest, msg: err.Error()}
+			}
+			if !principal.IsAdmin() {
+				for projID := range cleanPW {
+					if !principal.AllowsProject(projID) {
+						return false, false, &httpAPIError{code: http.StatusForbidden, msg: "project_weights project not authorized for this account"}
+					}
+				}
+			}
+			rec.ProjectWeights = cleanPW
+		}
+		if req.OwnerAccountID != nil && principal.IsAdmin() && rec.Role == protocol.RoleAgentB {
+			rec.OwnerAccountID = strings.TrimSpace(*req.OwnerAccountID)
+		}
+		if req.DiskPolicy != "" {
+			dp := normalizeDiskPolicy(req.DiskPolicy)
+			if dp == "" {
+				return false, false, &httpAPIError{code: http.StatusBadRequest, msg: "disk_policy must be affinity_hash, most_free, round_robin, first, or rolling_window"}
+			}
+			rec.DiskPolicy = dp
+		}
+		if req.DiskAffinity != nil {
+			v := *req.DiskAffinity
+			rec.DiskAffinity = &v
+		}
+		if req.ActiveDiskWindow != nil {
+			v := *req.ActiveDiskWindow
+			if v < 1 || v > 256 {
+				return false, false, &httpAPIError{code: http.StatusBadRequest, msg: "active_disk_window must be between 1 and 256"}
+			}
+			rec.ActiveDiskWindow = v
+		}
+		if req.MaxDiskUsagePct != nil {
+			v := *req.MaxDiskUsagePct
+			if v < transfer.MinMaxDiskUsagePct || v > transfer.MaxMaxDiskUsagePct {
+				return false, false, &httpAPIError{code: http.StatusBadRequest, msg: "max_disk_usage_pct must be between 1 and 99"}
+			}
+			rec.MaxDiskUsagePct = v
+		}
+		diskConfigTouched := false
+		if req.StorageDirs != nil {
+			cleanStorage, err := cleanStorageDirList(*req.StorageDirs)
+			if err != nil {
+				return false, false, &httpAPIError{code: http.StatusBadRequest, msg: err.Error()}
+			}
+			rec.StorageDirs = cleanStorage
+			diskConfigTouched = true
+		}
+		if req.DiskProjects != nil && rec.Role == protocol.RoleAgentB {
+			cleanDP, err := cleanDiskProjectsMap(*req.DiskProjects)
+			if err != nil {
+				return false, false, &httpAPIError{code: http.StatusBadRequest, msg: err.Error()}
+			}
+			if !principal.IsAdmin() {
+				for _, projID := range cleanDP {
+					if !principal.AllowsProject(projID) {
+						return false, false, &httpAPIError{code: http.StatusForbidden, msg: "disk_projects project not authorized for this account"}
+					}
+				}
+			}
+			if len(rec.StorageDirs) > 0 {
+				allowedDirs := make(map[string]struct{}, len(rec.StorageDirs))
+				for _, sd := range rec.StorageDirs {
+					allowedDirs[path.Clean(sd)] = struct{}{}
+				}
+				for dir := range cleanDP {
+					if _, ok := allowedDirs[path.Clean(dir)]; !ok {
+						return false, false, &httpAPIError{code: http.StatusBadRequest, msg: fmt.Sprintf("disk_projects path %q is not in storage_dirs", dir)}
+					}
+				}
+			}
+			rec.DiskProjects = cleanDP
+		} else if req.StorageDirs != nil && rec.Role == protocol.RoleAgentB {
+			rec.DiskProjects = pruneDiskProjectsToStorageDirs(rec.DiskProjects, rec.StorageDirs)
+		}
+		if req.DisabledDisks != nil {
+			cleanDisks, err := cleanDiskPathList(*req.DisabledDisks)
+			if err != nil {
+				return false, false, &httpAPIError{code: http.StatusBadRequest, msg: err.Error()}
+			}
+			rec.DisabledDisks = cleanDisks
+			diskConfigTouched = true
+		}
+		if diskConfigTouched {
+			rec.DiskGen++
+			disSet := make(map[string]struct{}, len(rec.DisabledDisks))
+			for _, p := range rec.DisabledDisks {
+				disSet[p] = struct{}{}
+			}
+			keptLocks := make([]string, 0, len(rec.UnplugLockedDisks))
+			for _, p := range rec.UnplugLockedDisks {
+				if _, stillDis := disSet[p]; stillDis {
+					keptLocks = append(keptLocks, p)
+				}
+			}
+			rec.UnplugLockedDisks = keptLocks
+		}
+		if req.ConcurrencyMode != "" {
+			cm := normalizeConcurrencyMode(req.ConcurrencyMode)
+			if cm == "" {
+				return false, false, &httpAPIError{code: http.StatusBadRequest, msg: "concurrency_mode must be auto or manual"}
+			}
+			rec.ConcurrencyMode = cm
+		}
+		if req.MaxConcurrentOverride != nil {
+			v := *req.MaxConcurrentOverride
+			if v < 0 || v > 1024 {
+				return false, false, &httpAPIError{code: http.StatusBadRequest, msg: "max_concurrent_override must be between 0 and 1024"}
+			}
+			rec.MaxConcurrentOverride = v
+		}
+		if req.RateLimitMBps != nil {
+			v := *req.RateLimitMBps
+			if math.IsNaN(v) || math.IsInf(v, 0) || v < 0 {
+				return false, false, &httpAPIError{code: http.StatusBadRequest, msg: "rate_limit_mbps must be >= 0"}
+			}
+			rec.RateLimitMBps = v
+		}
+		if req.TargetBandwidthMbps != nil {
+			v := *req.TargetBandwidthMbps
+			if math.IsNaN(v) || math.IsInf(v, 0) || v < 0 || v > protocol.MaxTargetBandwidthMbps {
+				return false, false, &httpAPIError{code: http.StatusBadRequest, msg: "target_bandwidth_mbps must be between 0 and 1000000"}
+			}
+			rec.TargetBandwidthMbps = &v
+		}
+		prevNetMode := protocol.NormalizeNetProfileMode(rec.NetProfileMode)
+		if req.NetProfileMode != "" {
+			nm := protocol.NormalizeNetProfileMode(req.NetProfileMode)
+			if nm == "" {
+				return false, false, &httpAPIError{code: http.StatusBadRequest, msg: "net_profile_mode must be auto or locked"}
+			}
+			rec.NetProfileMode = nm
+			netConfigTouched = true
+		}
+		if req.NetProfile != "" {
+			np := protocol.NormalizeNetProfile(req.NetProfile)
+			if np == "" {
+				return false, false, &httpAPIError{code: http.StatusBadRequest, msg: "net_profile must be unknown, standard, high_rtt_lossy, cgnat_fragile, or constrained"}
+			}
+			rec.NetProfile = np
+			netConfigTouched = true
+		} else if prevNetMode == protocol.NetProfileModeLocked && rec.NetProfileMode == protocol.NetProfileModeAuto {
+			// Unlocking locked -> auto without specifying a profile resets to unknown so
+			// live telemetry re-classifies cleanly instead of staying trapped in a prior lock.
+			rec.NetProfile = protocol.NetProfileUnknown
+			netConfigTouched = true
+		}
+		if rec.NetProfileMode == protocol.NetProfileModeLocked && (rec.NetProfile == "" || rec.NetProfile == protocol.NetProfileUnknown) {
+			return false, false, &httpAPIError{code: http.StatusBadRequest, msg: "locked net_profile_mode requires a concrete net_profile (standard, high_rtt_lossy, cgnat_fragile, or constrained)"}
+		}
+		if req.NetStreamProtocol != nil {
+			sp, ok := protocol.NormalizeStreamProtocolOverride(*req.NetStreamProtocol)
+			if !ok {
+				return false, false, &httpAPIError{code: http.StatusBadRequest, msg: "net_stream_protocol must be empty/auto, h1, or h2_pooled"}
+			}
+			rec.NetStreamProtocol = sp
+		}
+		if req.Paused != nil {
+			rec.Paused = *req.Paused
+		}
+		if req.Projects != nil {
+			cleanProjects, err := cleanProjectIDList(*req.Projects)
+			if err != nil {
+				return false, false, &httpAPIError{code: http.StatusBadRequest, msg: err.Error()}
+			}
+			if !principal.IsAdmin() && !principal.AllowsAllProjects(cleanProjects) {
+				return false, false, &httpAPIError{code: http.StatusForbidden, msg: "receiver node projects must be within this account's allowed project list"}
+			}
+			rec.Projects = cleanProjects
+			if len(cleanProjects) > 0 {
+				if len(rec.ProjectWeights) > 0 {
+					rec.ProjectWeights = filterProjectWeights(rec.ProjectWeights, func(p string) bool {
+						return nodeAllowsProject(cleanProjects, p)
+					})
+				}
+				if len(rec.DiskProjects) > 0 {
+					rec.DiskProjects = filterDiskProjects(rec.DiskProjects, func(p string) bool {
+						return nodeAllowsProject(cleanProjects, p)
+					})
+				}
+			}
+		}
+		return diskConfigTouched, netConfigTouched, nil
+	})
+	if err != nil {
+		if errors.Is(err, ErrNotFound) {
+			protocol.WriteError(w, http.StatusNotFound, "node not found")
+			return
+		}
+		var apiErr *httpAPIError
+		if errors.As(err, &apiErr) {
+			protocol.WriteError(w, apiErr.code, apiErr.msg)
+			return
+		}
 		protocol.WriteError(w, http.StatusInternalServerError, err.Error())
 		return
 	}
+	rec := *updated
 	if req.Paused != nil {
 		s.hub.SetNodePaused(rec.ID, rec.Paused)
 	}
@@ -2429,6 +2569,7 @@ func (s *Server) handleAdminUpdateNode(w http.ResponseWriter, r *http.Request) {
 	s.invalidateInternalMetaCache()
 	respRec := rec
 	if !principal.IsAdmin() {
+		respRec.Projects = filterProjectSlice(rec.Projects, principal.AllowsProject)
 		respRec.ProjectWeights = filterProjectWeights(rec.ProjectWeights, principal.AllowsProject)
 		respRec.DiskProjects = filterDiskProjects(rec.DiskProjects, principal.AllowsProject)
 	}
@@ -2457,8 +2598,7 @@ func (s *Server) handleAdminTriggerNodeProbe(w http.ResponseWriter, r *http.Requ
 		protocol.WriteError(w, http.StatusBadRequest, "network line probe is only supported on receiver (agent_b) nodes")
 		return
 	}
-	_, bSnap := s.hub.Snapshot()
-	st, online := bSnap[existing.ID]
+	st, online := s.hub.GetLiveB(existing.ID)
 	if !online || !s.hub.IsOnline(st.LastSeen) {
 		protocol.WriteError(w, http.StatusConflict, "receiver node is offline")
 		return
@@ -2494,6 +2634,10 @@ func (s *Server) handleAdminDeleteNode(w http.ResponseWriter, r *http.Request) {
 	}
 	if !principal.CanAccessNode(*existing) {
 		protocol.WriteError(w, http.StatusForbidden, "account not authorized to delete this node")
+		return
+	}
+	if existing.Role == protocol.RoleAgentA && principal.SSOAuth && principal.SSORole != "super_admin" {
+		protocol.WriteError(w, http.StatusForbidden, "删除分发节点需要超级管理员权限")
 		return
 	}
 	if err := s.store.DeleteNode(r.Context(), nodeID); err != nil {

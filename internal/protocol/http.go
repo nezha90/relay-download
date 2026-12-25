@@ -5,7 +5,21 @@ import (
 	"errors"
 	"io"
 	"net/http"
+	"regexp"
+	"strings"
 )
+
+var validIDRe = regexp.MustCompile(`^[A-Za-z0-9._-]{1,64}$`)
+
+// IsValidID validates a node, project, account, or release identifier.
+// It enforces [A-Za-z0-9._-]{1,64} and rejects path traversal segments (".", "..", or any "..").
+func IsValidID(id string) bool {
+	id = strings.TrimSpace(id)
+	if id == "" || id == "." || id == ".." || strings.Contains(id, "..") {
+		return false
+	}
+	return validIDRe.MatchString(id)
+}
 
 func WriteJSON(w http.ResponseWriter, status int, v any) {
 	w.Header().Set("Content-Type", "application/json; charset=utf-8")

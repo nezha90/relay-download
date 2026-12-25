@@ -199,7 +199,14 @@ func (s *Server) requireConsole(next http.HandlerFunc) http.HandlerFunc {
 					return
 				}
 				if p.ReadOnly {
-					protocol.WriteError(w, http.StatusForbidden, "只读管理员无权执行写操作")
+					denyViewer := http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+						protocol.WriteError(w, http.StatusForbidden, "只读管理员无权执行写操作")
+					})
+					actor := p.SSOEmail
+					if actor == "" {
+						actor = p.AccountID
+					}
+					s.serveAndAuditAdmin(w, r, denyViewer, p, "sso", actor, "viewer_write_denied", r.RemoteAddr)
 					return
 				}
 			}
@@ -277,14 +284,14 @@ func (s *Server) handleAdminListAccounts(w http.ResponseWriter, r *http.Request)
 func (s *Server) handleAdminCreateAccount(w http.ResponseWriter, r *http.Request) {
 	var req createAccountReq
 	if err := s.decodeAdminJSON(r, &req); err != nil {
-		protocol.WriteError(w, http.StatusBadRequest, "invalid json")
+		s.writeAdminDecodeError(w, r, err)
 		return
 	}
 	req.ID = strings.TrimSpace(req.ID)
 	if req.ID == "" {
 		req.ID = "cust-" + strings.ReplaceAll(uuid.NewString(), "-", "")[:8]
 	}
-	if !validIDRe.MatchString(req.ID) {
+	if !protocol.IsValidID(req.ID) {
 		protocol.WriteError(w, http.StatusBadRequest, "invalid account id: only [A-Za-z0-9._-] (1-64 chars) allowed")
 		return
 	}
@@ -354,7 +361,7 @@ func (s *Server) handleAdminUpdateAccount(w http.ResponseWriter, r *http.Request
 	}
 	var req updateAccountReq
 	if err := s.decodeAdminJSON(r, &req); err != nil {
-		protocol.WriteError(w, http.StatusBadRequest, "invalid json")
+		s.writeAdminDecodeError(w, r, err)
 		return
 	}
 	rec := *existing
@@ -418,10 +425,46 @@ func (s *Server) handleAdminAssignProjectAccounts(w http.ResponseWriter, r *http
 		AccountIDs []string `json:"account_ids"`
 	}
 	if err := s.decodeAdminJSON(r, &req); err != nil {
-		protocol.WriteError(w, http.StatusBadRequest, "invalid json")
+		s.writeAdminDecodeError(w, r, err)
 		return
 	}
-	changed, err := s.store.SetProjectCustomerAccounts(r.Context(), projectID, req.AccountIDs)
+	cleanAccountIDs := make([]string, 0, len(req.AccountIDs))
+	seenAcc := make(map[string]struct{}, len(req.AccountIDs))
+	for _, raw := range req.AccountIDs {
+		aid := strings.TrimSpace(raw)
+		if aid == "" {
+			continue
+		}
+		if _, dup := seenAcc[aid]; dup {
+			continue
+		}
+		seenAcc[aid] = struct{}{}
+		cleanAccountIDs = append(cleanAccountIDs, aid)
+	}
+	if len(cleanAccountIDs) > 0 {
+		allAccounts, err := s.store.ListAccounts(r.Context())
+		if err != nil {
+			protocol.WriteError(w, http.StatusInternalServerError, err.Error())
+			return
+		}
+		validAcc := make(map[string]struct{}, len(allAccounts))
+		for _, a := range allAccounts {
+			if a.Role == protocol.AccountRoleCustomer {
+				validAcc[a.ID] = struct{}{}
+			}
+		}
+		var missing []string
+		for _, aid := range cleanAccountIDs {
+			if _, ok := validAcc[aid]; !ok {
+				missing = append(missing, aid)
+			}
+		}
+		if len(missing) > 0 {
+			protocol.WriteError(w, http.StatusBadRequest, "unknown customer account id: "+strings.Join(missing, ", "))
+			return
+		}
+	}
+	changed, err := s.store.SetProjectCustomerAccounts(r.Context(), projectID, cleanAccountIDs)
 	if err != nil {
 		protocol.WriteError(w, http.StatusInternalServerError, err.Error())
 		return
@@ -430,7 +473,7 @@ func (s *Server) handleAdminAssignProjectAccounts(w http.ResponseWriter, r *http
 	s.invalidateInternalMetaCache()
 	protocol.WriteJSON(w, http.StatusOK, map[string]any{
 		"project_id":       projectID,
-		"account_ids":      req.AccountIDs,
+		"account_ids":      cleanAccountIDs,
 		"changed_accounts": changed,
 	})
 }

@@ -116,7 +116,7 @@ func TestCenterDiskProjectsPersistenceDirectiveAndRBAC(t *testing.T) {
 		t.Fatalf("unexpected /disks disk_projects: %+v", disksResp.DiskProjects)
 	}
 
-	// 3. Verify heartbeat directive pushes disk_projects to agent-b.
+	// 3. Verify heartbeat directive pushes ONLY authorized disk_projects to agent-b (never leaking revoked/unauthorized proj-b).
 	hbPayload, _ := json.Marshal(protocol.AgentBHeartbeatReq{
 		NodeID:      "b-nas",
 		Name:        "NAS",
@@ -134,8 +134,8 @@ func TestCenterDiskProjectsPersistenceDirectiveAndRBAC(t *testing.T) {
 	if err := json.Unmarshal(hbRec.Body.Bytes(), &hbResp); err != nil {
 		t.Fatalf("decode hb resp: %v", err)
 	}
-	if hbResp.Directive == nil || hbResp.Directive.DiskProjects["/vol00/disk1/relay-delivery"] != "proj-a" || hbResp.Directive.DiskProjects["/vol00/disk2/relay-delivery"] != "proj-b" {
-		t.Fatalf("unexpected directive disk_projects: %+v", hbResp.Directive)
+	if hbResp.Directive == nil || hbResp.Directive.DiskProjects["/vol00/disk1/relay-delivery"] != "proj-a" || hbResp.Directive.DiskProjects["/vol00/disk2/relay-delivery"] != "" {
+		t.Fatalf("unexpected directive disk_projects (unauthorized proj-b must be filtered out): %+v", hbResp.Directive)
 	}
 
 	// 4. Reject invalid disk path (not in storage_dirs) and invalid project id.

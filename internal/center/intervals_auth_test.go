@@ -594,7 +594,7 @@ func TestTargetBandwidthMbpsDefaultZeroUpdateAndDirective(t *testing.T) {
 	}
 
 	// 1. Omitting target_bandwidth_mbps defaults to 1000 Mbps in DB, list view, and ReceiverDirective.
-	rec := doAdmin(http.MethodPost, "/api/v1/admin/nodes", `{"id":"b-def","name":"b-def","role":"agent_b","token":"tok-b-def"}`)
+	rec := doAdmin(http.MethodPost, "/api/v1/admin/nodes", `{"id":"b-def","name":"b-def","role":"agent_b","token":"tok-b-def-12345678"}`)
 	if rec.Code != http.StatusOK {
 		t.Fatalf("create b-def: %d %s", rec.Code, rec.Body.String())
 	}
@@ -611,7 +611,7 @@ func TestTargetBandwidthMbpsDefaultZeroUpdateAndDirective(t *testing.T) {
 		_ = json.Unmarshal(r.Body.Bytes(), &out)
 		return out
 	}
-	rDef := hb("b-def", "tok-b-def")
+	rDef := hb("b-def", "tok-b-def-12345678")
 	if rDef.Directive == nil || rDef.Directive.TargetBandwidthMbps == nil || *rDef.Directive.TargetBandwidthMbps != 1000 {
 		t.Fatalf("expected default target_bandwidth_mbps=1000 in directive, got %+v", rDef.Directive)
 	}
@@ -620,7 +620,7 @@ func TestTargetBandwidthMbpsDefaultZeroUpdateAndDirective(t *testing.T) {
 	if rec := doAdmin(http.MethodPut, "/api/v1/admin/nodes/b-def", `{"target_bandwidth_mbps":0}`); rec.Code != http.StatusOK {
 		t.Fatalf("update target_bandwidth_mbps=0: %d %s", rec.Code, rec.Body.String())
 	}
-	rZero := hb("b-def", "tok-b-def")
+	rZero := hb("b-def", "tok-b-def-12345678")
 	if rZero.Directive == nil || rZero.Directive.TargetBandwidthMbps == nil || *rZero.Directive.TargetBandwidthMbps != 0 {
 		t.Fatalf("expected explicit 0 target_bandwidth_mbps in directive, got %+v", rZero.Directive)
 	}
@@ -629,7 +629,7 @@ func TestTargetBandwidthMbpsDefaultZeroUpdateAndDirective(t *testing.T) {
 	if rec := doAdmin(http.MethodPut, "/api/v1/admin/nodes/b-def", `{"name":"b-def-renamed"}`); rec.Code != http.StatusOK {
 		t.Fatalf("partial update omitting target_bandwidth_mbps: %d %s", rec.Code, rec.Body.String())
 	}
-	rStillZero := hb("b-def", "tok-b-def")
+	rStillZero := hb("b-def", "tok-b-def-12345678")
 	if rStillZero.Directive == nil || rStillZero.Directive.TargetBandwidthMbps == nil || *rStillZero.Directive.TargetBandwidthMbps != 0 {
 		t.Fatalf("expected omitted PUT to preserve 0 target_bandwidth_mbps, got %+v", rStillZero.Directive)
 	}
@@ -690,7 +690,7 @@ func TestCenterNetProfileClassificationEgressRingAndOperatorLock(t *testing.T) {
 		return rec
 	}
 
-	if rec := doAdmin(http.MethodPost, "/api/v1/admin/nodes", `{"id":"b-cgnat","name":"b-cgnat","role":"agent_b","token":"tok-cgnat"}`); rec.Code != http.StatusOK {
+	if rec := doAdmin(http.MethodPost, "/api/v1/admin/nodes", `{"id":"b-cgnat","name":"b-cgnat","role":"agent_b","token":"tok-cgnat-12345678"}`); rec.Code != http.StatusOK {
 		t.Fatalf("create b-cgnat: %d %s", rec.Code, rec.Body.String())
 	}
 
@@ -701,7 +701,7 @@ func TestCenterNetProfileClassificationEgressRingAndOperatorLock(t *testing.T) {
 		req := httptest.NewRequest(http.MethodPost, "/api/v1/b/heartbeat", strings.NewReader(body))
 		req.RemoteAddr = "36.34.5.128:" + port
 		req.Header.Set(protocol.HeaderNodeID, "b-cgnat")
-		req.Header.Set(protocol.HeaderNodeToken, "tok-cgnat")
+		req.Header.Set(protocol.HeaderNodeToken, "tok-cgnat-12345678")
 		rec := httptest.NewRecorder()
 		h.ServeHTTP(rec, req)
 		if rec.Code != http.StatusOK {
@@ -735,7 +735,7 @@ func TestCenterNetProfileClassificationEgressRingAndOperatorLock(t *testing.T) {
 	req := httptest.NewRequest(http.MethodPost, "/api/v1/b/heartbeat", strings.NewReader(`{"node_id":"b-cgnat","net_telemetry":{"tls_attempts":20,"tls_timeouts":8,"tls_timeout_pct":40}}`))
 	req.RemoteAddr = "36.34.5.128:19000"
 	req.Header.Set(protocol.HeaderNodeID, "b-cgnat")
-	req.Header.Set(protocol.HeaderNodeToken, "tok-cgnat")
+	req.Header.Set(protocol.HeaderNodeToken, "tok-cgnat-12345678")
 	rec := httptest.NewRecorder()
 	h.ServeHTTP(rec, req)
 	var lockedResp protocol.HeartbeatResp
@@ -1133,5 +1133,107 @@ func TestActiveProbeEndpointsAuthCooldownPortSpanAndNonceMatching(t *testing.T) 
 	}
 	if matchResp.Directive.NetPolicy.Profile != protocol.NetProfileCGNATFragile || matchResp.Directive.NetPolicy.StreamProtocol != protocol.StreamProtoH1 || matchResp.Directive.NetPolicy.ConnHint != protocol.ConnHintSticky {
 		t.Fatalf("expected 3s active probe to immediately classify cgnat_fragile -> h1 sticky, got %+v", matchResp.Directive.NetPolicy)
+	}
+
+	// 6. Empty-nonce auto-probe completion MUST NOT wipe a pending operator probe nonce, and
+	//    /api/v1/b/probe/ping flood MUST be rate-limited (429) before hitting SQLite.
+	srv.hub.netMu.Lock()
+	if st := srv.hub.bNet["rx-probe"]; st != nil {
+		st.lastProbeAt = time.Time{} // bypass 60s cooldown for test
+	}
+	srv.hub.netMu.Unlock()
+	opNonce, _, ok := srv.hub.TriggerBProbe("rx-probe", time.Now().UTC())
+	if !ok || opNonce == "" {
+		t.Fatalf("TriggerBProbe failed")
+	}
+	hbAutoEmpty := httptest.NewRequest(http.MethodPost, "/api/v1/b/heartbeat", strings.NewReader(`{"node_id":"rx-probe","projects":["p1"],"net_telemetry":{"probe_completed":true,"probe_nonce":"","tls_attempts":12}}`))
+	hbAutoEmpty.RemoteAddr = "36.34.5.128:18070"
+	hbAutoEmpty.Header.Set(protocol.HeaderNodeID, "rx-probe")
+	hbAutoEmpty.Header.Set(protocol.HeaderNodeToken, bTok)
+	hbAutoEmptyW := httptest.NewRecorder()
+	h.ServeHTTP(hbAutoEmptyW, hbAutoEmpty)
+	var autoResp protocol.HeartbeatResp
+	_ = json.Unmarshal(hbAutoEmptyW.Body.Bytes(), &autoResp)
+	if autoResp.Directive == nil || autoResp.Directive.NetPolicy == nil || autoResp.Directive.NetPolicy.ProbeNonce != opNonce {
+		t.Fatalf("empty-nonce auto-probe must NOT clear pending operator probe nonce %q: got %+v", opNonce, autoResp.Directive)
+	}
+
+	rateLimited := false
+	for i := 0; i < 40; i++ {
+		pr := httptest.NewRequest(http.MethodGet, "/api/v1/b/probe/ping", nil)
+		pr.RemoteAddr = "36.34.5.128:19000"
+		pr.Header.Set(protocol.HeaderNodeID, "rx-probe")
+		pr.Header.Set(protocol.HeaderNodeToken, bTok)
+		pw := httptest.NewRecorder()
+		h.ServeHTTP(pw, pr)
+		if pw.Code == http.StatusTooManyRequests {
+			rateLimited = true
+			break
+		}
+	}
+	if !rateLimited {
+		t.Fatalf("expected /api/v1/b/probe/ping flood to trigger 429 rate limit")
+	}
+
+	// 7. Project MaxTotalConcurrent MUST NOT disable cgnat_fragile SoftMaxConc=10 protection.
+	upProj := httptest.NewRequest(http.MethodPost, "/api/v1/admin/projects", strings.NewReader(`{"id":"p1","name":"P1","max_total_concurrent":200}`))
+	upProj.Header.Set(protocol.HeaderAdminToken, "adm-tok")
+	upProjW := httptest.NewRecorder()
+	h.ServeHTTP(upProjW, upProj)
+	if upProjW.Code != http.StatusOK {
+		t.Fatalf("upsert project with max_total_concurrent: %d %s", upProjW.Code, upProjW.Body.String())
+	}
+	hbCap := httptest.NewRequest(http.MethodPost, "/api/v1/b/heartbeat", strings.NewReader(`{"node_id":"rx-probe","projects":["p1"]}`))
+	hbCap.RemoteAddr = "36.34.5.128:18080"
+	hbCap.Header.Set(protocol.HeaderNodeID, "rx-probe")
+	hbCap.Header.Set(protocol.HeaderNodeToken, bTok)
+	hbCapW := httptest.NewRecorder()
+	h.ServeHTTP(hbCapW, hbCap)
+	var capResp protocol.HeartbeatResp
+	_ = json.Unmarshal(hbCapW.Body.Bytes(), &capResp)
+	if capResp.Directive == nil || capResp.Directive.NetPolicy == nil {
+		t.Fatalf("missing directive/netpolicy")
+	}
+	if capResp.Directive.ManualMaxConcurrent {
+		t.Fatalf("project MaxTotalConcurrent must NOT set ManualMaxConcurrent=true")
+	}
+	if capResp.Directive.NetPolicy.SoftMaxConc != 10 {
+		t.Fatalf("project MaxTotalConcurrent=200 must preserve cgnat_fragile SoftMaxConc=10, got %+v", capResp.Directive.NetPolicy)
+	}
+
+	// 8. Non-net PUT (paused=true) MUST preserve AutoLockUnpluggedDisks and NetSnapshot, while
+	//    unlocking locked(cgnat_fragile) -> auto resets NetProfile to unknown cleanly.
+	_, _, _, _ = srv.store.AutoLockUnpluggedDisks(context.Background(), "rx-probe", 0, []string{"/mnt/sdd/relay-delivery"})
+	pauseReq := httptest.NewRequest(http.MethodPut, "/api/v1/admin/nodes/rx-probe", strings.NewReader(`{"paused":true}`))
+	pauseReq.Header.Set(protocol.HeaderAdminToken, "adm-tok")
+	pauseW := httptest.NewRecorder()
+	h.ServeHTTP(pauseW, pauseReq)
+	if pauseW.Code != http.StatusOK {
+		t.Fatalf("pause node: %d %s", pauseW.Code, pauseW.Body.String())
+	}
+	afterPause, err := srv.store.GetNode(context.Background(), "rx-probe")
+	if err != nil {
+		t.Fatalf("GetNode: %v", err)
+	}
+	if len(afterPause.UnplugLockedDisks) != 1 || afterPause.UnplugLockedDisks[0] != "/mnt/sdd/relay-delivery" {
+		t.Fatalf("unrelated pause update must preserve unplug_locked_disks, got %+v", afterPause.UnplugLockedDisks)
+	}
+	lockReq := httptest.NewRequest(http.MethodPut, "/api/v1/admin/nodes/rx-probe", strings.NewReader(`{"net_profile_mode":"locked","net_profile":"cgnat_fragile"}`))
+	lockReq.Header.Set(protocol.HeaderAdminToken, "adm-tok")
+	lockW := httptest.NewRecorder()
+	h.ServeHTTP(lockW, lockReq)
+	if lockW.Code != http.StatusOK {
+		t.Fatalf("lock profile: %d %s", lockW.Code, lockW.Body.String())
+	}
+	unlockReq := httptest.NewRequest(http.MethodPut, "/api/v1/admin/nodes/rx-probe", strings.NewReader(`{"net_profile_mode":"auto"}`))
+	unlockReq.Header.Set(protocol.HeaderAdminToken, "adm-tok")
+	unlockW := httptest.NewRecorder()
+	h.ServeHTTP(unlockW, unlockReq)
+	if unlockW.Code != http.StatusOK {
+		t.Fatalf("unlock profile: %d %s", unlockW.Code, unlockW.Body.String())
+	}
+	afterUnlock, _ := srv.store.GetNode(context.Background(), "rx-probe")
+	if afterUnlock.NetProfileMode != protocol.NetProfileModeAuto || afterUnlock.NetProfile != protocol.NetProfileUnknown {
+		t.Fatalf("unlocking locked->auto must reset NetProfile to unknown, got mode=%q profile=%q", afterUnlock.NetProfileMode, afterUnlock.NetProfile)
 	}
 }

@@ -198,15 +198,16 @@ func ClassifyNetProfile(prev NetProfileSnapshot, obs NetObservation, targetBwMbp
 
 	tel := obs.Telemetry
 	if tel != nil {
+		// Sliding-window handshake and stall counters are stateless per window so a brief
+		// startup blip never stays latched forever once keep-alive stabilizes to 0 dials/min.
+		out.TLSAttempts = tel.TLSAttempts
 		if tel.TLSAttempts > 0 {
-			out.TLSAttempts = tel.TLSAttempts
 			pct := tel.TLSTimeoutPct
 			if pct <= 0 && tel.TLSTimeouts > 0 {
 				pct = float64(tel.TLSTimeouts) * 100.0 / float64(tel.TLSAttempts)
 			}
 			out.TLSTimeoutPct = round1(clampFloat(pct, 0, 100))
-		} else if tel.ProbeCompleted {
-			out.TLSAttempts = 0
+		} else {
 			out.TLSTimeoutPct = 0
 		}
 		if tel.SingleFlowSamples > 0 && tel.SingleFlowP50Bps > 0 {
@@ -218,6 +219,8 @@ func ClassifyNetProfile(prev NetProfileSnapshot, obs NetObservation, targetBwMbp
 		}
 		if tel.StreamAttempts > 0 {
 			out.StallEvictRate = round1(clampFloat(float64(tel.StallEvictCount)*100.0/float64(tel.StreamAttempts), 0, 100))
+		} else {
+			out.StallEvictRate = 0
 		}
 		if ap := strings.ToLower(strings.TrimSpace(tel.ActiveProtocol)); ap == StreamProtoH1 || ap == StreamProtoH2Pooled {
 			out.ActiveProtocol = ap
@@ -247,34 +250,35 @@ func ClassifyNetProfile(prev NetProfileSnapshot, obs NetObservation, targetBwMbp
 	}
 
 	// 2. Guard against short outage / idle queue: never reclassify on empty telemetry.
-	hasLiveSignal := (tel != nil && (tel.ActiveSpeedBps > 0 || tel.SingleFlowSamples > 0 || tel.TLSAttempts >= 4 || tel.ProbeCompleted)) ||
+	probeFast := tel != nil && tel.ProbeCompleted
+	hasLiveSignal := (tel != nil && (tel.ActiveSpeedBps > 0 || tel.SingleFlowSamples > 0 || tel.TLSAttempts >= 4 || probeFast)) ||
 		(out.EgressPortSamples >= 8 && out.EgressPortSpan > 0 && out.EgressPortSpan <= 3072 && out.TLSAttempts >= 4)
 	if !hasLiveSignal {
-		out.RecommendedProtocol = recommendedProtocolFor(out.Profile)
+		out.RecommendedProtocol = RecommendedProtocolFor(out.Profile)
 		out.Diagnosis = BuildNetDiagnosis(out)
 		return out
 	}
 
 	// 3. Evaluate orthogonal candidate profile from current snapshot evidence.
-	rawCandidate, confidence := evaluateCandidateProfile(out, targetBwMbps)
+	rawCandidate, confidence := evaluateCandidateProfile(out, targetBwMbps, probeFast)
 	out.Confidence = confidence
 
 	// 4. Apply locked mode or hysteresis anti-flap transition.
 	if out.Mode == NetProfileModeLocked {
 		out.CandidateProfile = ""
 		out.CandidateStreak = 0
-		out.RecommendedProtocol = recommendedProtocolFor(out.Profile)
+		out.RecommendedProtocol = RecommendedProtocolFor(out.Profile)
 		out.Diagnosis = BuildNetDiagnosis(out)
 		return out
 	}
 
 	if rawCandidate == NetProfileUnknown {
-		out.RecommendedProtocol = recommendedProtocolFor(out.Profile)
+		out.RecommendedProtocol = RecommendedProtocolFor(out.Profile)
 		out.Diagnosis = BuildNetDiagnosis(out)
 		return out
 	}
 
-	probeFast := tel != nil && tel.ProbeCompleted
+	smallPortBlock := out.EgressPortSamples >= 4 && out.EgressPortSpan > 0 && out.EgressPortSpan <= 4096
 	if out.Profile == NetProfileUnknown || probeFast {
 		out.Profile = rawCandidate
 		out.CandidateProfile = ""
@@ -284,12 +288,13 @@ func ClassifyNetProfile(prev NetProfileSnapshot, obs NetObservation, targetBwMbp
 		out.CandidateProfile = ""
 		out.CandidateStreak = 0
 		out.LastWindowAt = now
-	} else if out.Profile == NetProfileCGNATFragile && !probeFast &&
-		(out.ActiveProtocol == StreamProtoH2Pooled || (out.EgressPortSamples >= 4 && out.EgressPortSpan > 0 && out.EgressPortSpan <= 4096)) {
-		// Control-theory anti-oscillation guard: once cgnat_fragile mitigation (h2_pooled / sticky)
-		// cures passive handshake/stall symptoms on the same CGNAT egress IP, do NOT exit back to
-		// standard (h1) solely because symptoms vanished under mitigation! Only an egress IP change
-		// (handled above) or an explicit active 3s probe (probeFast) exits cgnat_fragile.
+	} else if out.Profile == NetProfileCGNATFragile && rawCandidate == NetProfileStandard && !probeFast &&
+		(out.ActiveProtocol == StreamProtoH2Pooled || smallPortBlock) {
+		// Control-theory anti-oscillation guard: once cgnat_fragile mitigation (h1@10 sticky
+		// or h2_pooled) cures passive handshake/stall symptoms on the same CGNAT egress IP, do NOT
+		// bounce back to standard solely because symptoms vanished under mitigation. A confirmed
+		// slow-flow high_rtt_lossy line is still allowed to exit cgnat_fragile cleanly, and an
+		// egress IP change or wide-port active 3s probe exits immediately.
 		out.CandidateProfile = ""
 		out.CandidateStreak = 0
 	} else {
@@ -315,36 +320,41 @@ func ClassifyNetProfile(prev NetProfileSnapshot, obs NetObservation, targetBwMbp
 		}
 	}
 
-	out.RecommendedProtocol = recommendedProtocolFor(out.Profile)
+	out.RecommendedProtocol = RecommendedProtocolFor(out.Profile)
 	out.Diagnosis = BuildNetDiagnosis(out)
 	return out
 }
 
-func evaluateCandidateProfile(s NetProfileSnapshot, targetBwMbps float64) (string, string) {
+func evaluateCandidateProfile(s NetProfileSnapshot, targetBwMbps float64, probeCompleted bool) (string, string) {
 	smallPortBlock := s.EgressPortSamples >= 4 && s.EgressPortSpan > 0 && s.EgressPortSpan <= 4096
 	tightPortBlock := s.EgressPortSamples >= 8 && s.EgressPortSpan > 0 && s.EgressPortSpan <= 3072
 	fastSingleFlow := s.SingleFlowSamples >= 2 && s.SingleFlowP50MBps >= 4.0
 	slowSingleFlow := s.SingleFlowSamples >= 3 && s.SingleFlowP50MBps > 0 && s.SingleFlowP50MBps < 4.0
 
-	// Priority 1: CGNAT / fragile new-connection profile (distinguished from outages by port-block or fast existing flows).
-	if (smallPortBlock && s.TLSAttempts >= 6 && s.TLSTimeoutPct >= 8.0) ||
-		(tightPortBlock && s.TLSAttempts >= 4 && s.TLSTimeoutPct >= 4.0) ||
-		(fastSingleFlow && s.TLSAttempts >= 6 && s.TLSTimeoutPct >= 15.0) ||
-		(smallPortBlock && fastSingleFlow && s.SingleFlowSamples >= 4 && s.StallEvictRate >= 12.0) {
-		conf := "medium"
-		if smallPortBlock && (s.TLSAttempts >= 8 || s.StallEvictRate >= 15.0) {
-			conf = "high"
-		}
-		return NetProfileCGNATFragile, conf
-	}
-
-	// Priority 2: High-RTT lossy multi-flow WAN (e.g. China Mobile cross-border: clean handshakes, high RTT, slow per-flow).
-	if s.HandshakeRTTP50Ms >= 160 && slowSingleFlow && s.TLSTimeoutPct < 8.0 {
+	// Priority 1: High-RTT lossy multi-flow WAN (e.g. China Mobile cross-border: high RTT >= 160ms,
+	// slow per-flow < 4 MiB/s requiring 64-150+ concurrent streams). Even when behind carrier NAT
+	// with a small egress port span (observed live at 831..919 on b-nas5sf / nas2sf), capping
+	// concurrency to SoftMaxConc=10 would catastrophically collapse throughput (-82%), so confirmed
+	// slow-flow high-RTT lines must NEVER be misclassified as cgnat_fragile.
+	if s.HandshakeRTTP50Ms >= 160 && slowSingleFlow {
 		conf := "medium"
 		if s.SingleFlowSamples >= 6 {
 			conf = "high"
 		}
 		return NetProfileHighRTTLossy, conf
+	}
+
+	// Priority 2: CGNAT / fragile new-connection profile (fast per-flow or cold-start probe with
+	// severe TLS handshake loss or mid-stream stalls on a constrained port block).
+	if !slowSingleFlow && ((smallPortBlock && s.TLSAttempts >= 6 && s.TLSTimeoutPct >= 8.0) ||
+		(tightPortBlock && s.TLSAttempts >= 4 && s.TLSTimeoutPct >= 4.0) ||
+		(fastSingleFlow && s.TLSAttempts >= 6 && s.TLSTimeoutPct >= 15.0) ||
+		(smallPortBlock && fastSingleFlow && s.SingleFlowSamples >= 4 && s.StallEvictRate >= 12.0)) {
+		conf := "medium"
+		if smallPortBlock && (s.TLSAttempts >= 8 || s.StallEvictRate >= 15.0) {
+			conf = "high"
+		}
+		return NetProfileCGNATFragile, conf
 	}
 
 	// Priority 3: Constrained small-bandwidth / slow-disk receiver (clean handshakes, low RTT, low peak).
@@ -357,8 +367,12 @@ func evaluateCandidateProfile(s NetProfileSnapshot, targetBwMbps float64) (strin
 		return NetProfileConstrained, "medium"
 	}
 
-	// Priority 4: Standard clean direct/public-IP link.
-	if s.TLSAttempts >= 6 && s.TLSTimeoutPct < 5.0 && (fastSingleFlow || (s.HandshakeRTTP50Ms > 0 && s.HandshakeRTTP50Ms < 160)) {
+	// Priority 4: Standard clean direct/public-IP link (requires wide port span when port samples
+	// exist so an active 12-ping probe against domestic Center cannot falsely downgrade a mitigated
+	// CGNAT port-block node to standard). Idle public-IP nodes completing an active probe with clean
+	// handshakes also classify as standard instead of looping unknown every 10 minutes.
+	if !smallPortBlock && s.TLSAttempts >= 6 && s.TLSTimeoutPct < 5.0 &&
+		(fastSingleFlow || (s.HandshakeRTTP50Ms > 0 && s.HandshakeRTTP50Ms < 160) || probeCompleted) {
 		conf := "medium"
 		if s.SingleFlowSamples >= 4 && s.TLSAttempts >= 10 {
 			conf = "high"
@@ -374,7 +388,8 @@ func evaluateCandidateProfile(s NetProfileSnapshot, targetBwMbps float64) (strin
 	return NetProfileUnknown, "low"
 }
 
-func recommendedProtocolFor(profile string) string {
+// RecommendedProtocolFor returns the SSOT default data-plane protocol for a network profile.
+func RecommendedProtocolFor(profile string) string {
 	// Default to HTTP/1.1 across all profiles (including cgnat_fragile): empirically verified
 	// across controlled 4-way live A/B tests on Anhui Unicom 2048-port CGNAT (185ms RTT,
 	// 1.5% loss, 300-pkt reordering), low-concurrency sticky H1 (conc=10) outperformed both
@@ -400,7 +415,7 @@ func BuildNetPolicy(snap NetProfileSnapshot, maxConcOverride int, streamProtoOve
 	pol := &NetPolicy{
 		Profile:        prof,
 		Mode:           mode,
-		StreamProtocol: recommendedProtocolFor(prof),
+		StreamProtocol: RecommendedProtocolFor(prof),
 	}
 	if sp, ok := NormalizeStreamProtocolOverride(streamProtoOverride); ok && sp != "" {
 		pol.StreamProtocol = sp

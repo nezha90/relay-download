@@ -311,7 +311,7 @@ func (s *Server) handleAdminBatchUpgrade(w http.ResponseWriter, r *http.Request)
 	principal := principalFromRequest(r)
 	var req protocol.BatchUpgradeReq
 	if err := s.decodeAdminJSON(r, &req); err != nil {
-		protocol.WriteError(w, http.StatusBadRequest, "invalid json")
+		s.writeAdminDecodeError(w, r, err)
 		return
 	}
 	if req.ReleaseID == "" || len(req.NodeIDs) == 0 {
@@ -338,7 +338,7 @@ func (s *Server) handleAdminBatchUpgrade(w http.ResponseWriter, r *http.Request)
 				continue
 			}
 			node, nErr := s.store.GetNode(r.Context(), nid)
-			if nErr == nil && !principal.CanAccessNode(*node) {
+			if nErr != nil || !principal.CanAccessNode(*node) {
 				protocol.WriteError(w, http.StatusForbidden, "account not authorized to upgrade node "+nid)
 				return
 			}
@@ -425,7 +425,7 @@ func (s *Server) handleAdminCancelUpgrade(w http.ResponseWriter, r *http.Request
 func (s *Server) handleAdminDeployPrecheck(w http.ResponseWriter, r *http.Request) {
 	var req protocol.DeployPrecheckReq
 	if err := s.decodeAdminJSON(r, &req); err != nil {
-		protocol.WriteError(w, http.StatusBadRequest, "invalid json")
+		s.writeAdminDecodeError(w, r, err)
 		return
 	}
 	finder := func(osName, arch string) (*protocol.ReleaseRecord, error) {
@@ -452,7 +452,7 @@ func (s *Server) handleAdminDeployPrecheck(w http.ResponseWriter, r *http.Reques
 func (s *Server) handleAdminDeployAgentA(w http.ResponseWriter, r *http.Request) {
 	var req protocol.DeployAgentAReq
 	if err := s.decodeAdminJSON(r, &req); err != nil {
-		protocol.WriteError(w, http.StatusBadRequest, "invalid json")
+		s.writeAdminDecodeError(w, r, err)
 		return
 	}
 	req.Host = strings.TrimSpace(req.Host)
@@ -462,7 +462,7 @@ func (s *Server) handleAdminDeployAgentA(w http.ResponseWriter, r *http.Request)
 		protocol.WriteError(w, http.StatusBadRequest, err.Error())
 		return
 	}
-	if !validIDRe.MatchString(req.NodeID) {
+	if !protocol.IsValidID(req.NodeID) {
 		protocol.WriteError(w, http.StatusBadRequest, "invalid node_id: only [A-Za-z0-9._-] (1-64 chars) allowed")
 		return
 	}
@@ -476,7 +476,7 @@ func (s *Server) handleAdminDeployAgentA(w http.ResponseWriter, r *http.Request)
 		if pid == "" {
 			continue
 		}
-		if !validIDRe.MatchString(pid) {
+		if !protocol.IsValidID(pid) {
 			protocol.WriteError(w, http.StatusBadRequest, "invalid project id: "+pid)
 			return
 		}
@@ -699,7 +699,7 @@ func (s *Server) handleAdminAgentBInstallScript(w http.ResponseWriter, r *http.R
 	principal := principalFromRequest(r)
 	var req protocol.AgentBScriptReq
 	if err := s.decodeAdminJSON(r, &req); err != nil {
-		protocol.WriteError(w, http.StatusBadRequest, "invalid json")
+		s.writeAdminDecodeError(w, r, err)
 		return
 	}
 	req.NodeID = strings.TrimSpace(req.NodeID)
@@ -714,6 +714,10 @@ func (s *Server) handleAdminAgentBInstallScript(w http.ResponseWriter, r *http.R
 	node, err := s.store.GetNode(r.Context(), req.NodeID)
 	if err != nil {
 		if errors.Is(err, ErrNotFound) {
+			if !principal.IsAdmin() {
+				protocol.WriteError(w, http.StatusForbidden, "account not authorized to generate script for this node")
+				return
+			}
 			protocol.WriteError(w, http.StatusNotFound, "node not found")
 			return
 		}
@@ -728,7 +732,7 @@ func (s *Server) handleAdminAgentBInstallScript(w http.ResponseWriter, r *http.R
 		protocol.WriteError(w, http.StatusBadRequest, "node is not an agent_b node")
 		return
 	}
-	if !principal.IsAdmin() && len(principal.Projects) > 0 {
+	if !principal.IsAdmin() {
 		if op := strings.TrimSpace(req.OnlyProject); op != "" && !principal.AllowsProject(op) {
 			protocol.WriteError(w, http.StatusForbidden, "only_project not authorized for this account")
 			return
@@ -791,7 +795,7 @@ func (s *Server) handleAdminAgentBInstallScript(w http.ResponseWriter, r *http.R
 func (s *Server) handleAdminAgentAInstallScript(w http.ResponseWriter, r *http.Request) {
 	var req protocol.AgentAScriptReq
 	if err := s.decodeAdminJSON(r, &req); err != nil {
-		protocol.WriteError(w, http.StatusBadRequest, "invalid json")
+		s.writeAdminDecodeError(w, r, err)
 		return
 	}
 	req.NodeID = strings.TrimSpace(req.NodeID)

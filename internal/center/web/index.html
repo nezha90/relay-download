@@ -822,7 +822,7 @@
             </label>
             <label>强制安全水位上限 % (1~99%，默认 85%)
               <input name="max_disk_usage_pct" id="edit-b-watermark-input" type="number" value="85" min="1" max="99"
-                step="1" />
+                step="0.1" />
             </label>
           </div>
           <label class="toggle" style="margin:2px 0 4px">
@@ -882,7 +882,7 @@
               <input name="rate_limit_mbps" type="number" value="0" min="0" step="1" />
             </label>
             <label>参考带宽上限 Mbps (默认 1000，软参考不限速，0 = 关闭)
-              <input name="target_bandwidth_mbps" type="number" value="1000" min="0" max="1000000" step="100" />
+              <input name="target_bandwidth_mbps" type="number" value="1000" min="0" max="1000000" step="any" />
             </label>
           </div>
           <div id="edit-net-profile-banner" class="banner hidden" style="margin-top:8px;margin-bottom:0"></div>
@@ -954,7 +954,7 @@
           <div class="form-grid-2" style="margin-bottom:8px">
             <label>缓存盘强制安全水位上限 %（最低 1%，最高 99%，默认 85%）
               <input name="max_disk_usage_pct" id="edit-a-watermark-input" type="number" value="85" min="1" max="99"
-                step="1" />
+                step="0.1" />
             </label>
             <div class="muted" style="align-self:end;padding-bottom:6px">任意启用缓存盘达到水位即自动切盘，全部达到水位时本机上传返回 <code>507</code>
               退避保护。</div>

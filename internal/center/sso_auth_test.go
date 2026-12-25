@@ -422,4 +422,52 @@ func TestSSOProxyAuth_AdminViewerSpoofingCustomerAndInternalIsolation(t *testing
 	if auditLogs[0].Channel != "sso" || auditLogs[0].Actor != "boss@example.com" || auditLogs[0].Role != "super_admin" || auditLogs[0].Path != "/api/v1/admin/accounts" {
 		t.Fatalf("unexpected SSO audit log entry: %+v", auditLogs[0])
 	}
+
+	// 16. Regular SSO admin MUST NOT bypass super_admin RBAC via PUT /projects/{id}/accounts or POST /nodes (agent_a / existing node overwrite).
+	reqAdminProjAcc := httptest.NewRequest(http.MethodPut, "/api/v1/admin/projects/p3/accounts", strings.NewReader(`{"account_ids":["cust-audited"]}`))
+	reqAdminProjAcc.Host = "www.encaqad653.com"
+	reqAdminProjAcc.RemoteAddr = "117.55.199.205:54339"
+	reqAdminProjAcc.Header.Set("Content-Type", "application/json")
+	reqAdminProjAcc.Header.Set("Origin", "https://www.encaqad653.com")
+	reqAdminProjAcc.Header.Set(protocol.HeaderSSOProxySecret, "proxy-shared-secret-xyz")
+	reqAdminProjAcc.Header.Set(protocol.HeaderTitanAuthEmail, "regular-admin@example.com")
+	reqAdminProjAcc.Header.Set(protocol.HeaderTitanAuthRole, "admin")
+	recAdminProjAcc := httptest.NewRecorder()
+	h.ServeHTTP(recAdminProjAcc, reqAdminProjAcc)
+	if recAdminProjAcc.Code != http.StatusForbidden {
+		t.Fatalf("regular SSO admin PUT /projects/{id}/accounts expected 403, got %d body=%s", recAdminProjAcc.Code, recAdminProjAcc.Body.String())
+	}
+
+	reqAdminAgentA := httptest.NewRequest(http.MethodPost, "/api/v1/admin/nodes", strings.NewReader(`{"id":"a-hijack","name":"Hijack","role":"agent_a","public_addr":"https://evil.example:8443"}`))
+	reqAdminAgentA.Host = "www.encaqad653.com"
+	reqAdminAgentA.RemoteAddr = "117.55.199.205:54340"
+	reqAdminAgentA.Header.Set("Content-Type", "application/json")
+	reqAdminAgentA.Header.Set("Origin", "https://www.encaqad653.com")
+	reqAdminAgentA.Header.Set(protocol.HeaderSSOProxySecret, "proxy-shared-secret-xyz")
+	reqAdminAgentA.Header.Set(protocol.HeaderTitanAuthEmail, "regular-admin@example.com")
+	reqAdminAgentA.Header.Set(protocol.HeaderTitanAuthRole, "admin")
+	recAdminAgentA := httptest.NewRecorder()
+	h.ServeHTTP(recAdminAgentA, reqAdminAgentA)
+	if recAdminAgentA.Code != http.StatusForbidden {
+		t.Fatalf("regular SSO admin POST /nodes agent_a expected 403, got %d body=%s", recAdminAgentA.Code, recAdminAgentA.Body.String())
+	}
+
+	// 17. Denied SSO viewer mutation MUST be recorded in admin_audit_logs.
+	reqViewerDel := httptest.NewRequest(http.MethodPost, "/api/v1/admin/projects", strings.NewReader(`{"id":"p-denied","name":"Denied"}`))
+	reqViewerDel.Host = "www.encaqad653.com"
+	reqViewerDel.RemoteAddr = "117.55.199.205:54341"
+	reqViewerDel.Header.Set("Content-Type", "application/json")
+	reqViewerDel.Header.Set("Origin", "https://www.encaqad653.com")
+	reqViewerDel.Header.Set(protocol.HeaderSSOProxySecret, "proxy-shared-secret-xyz")
+	reqViewerDel.Header.Set(protocol.HeaderTitanAuthEmail, "viewer@example.com")
+	reqViewerDel.Header.Set(protocol.HeaderTitanAuthRole, "viewer")
+	recViewerDel := httptest.NewRecorder()
+	h.ServeHTTP(recViewerDel, reqViewerDel)
+	if recViewerDel.Code != http.StatusForbidden {
+		t.Fatalf("viewer POST /projects expected 403, got %d", recViewerDel.Code)
+	}
+	auditAfterViewer, _ := srv.Store().ListAdminAuditLogs(context.Background(), 5)
+	if len(auditAfterViewer) == 0 || auditAfterViewer[0].Actor != "viewer@example.com" || auditAfterViewer[0].Status != http.StatusForbidden {
+		t.Fatalf("denied SSO viewer mutation must be audited, got %+v", auditAfterViewer)
+	}
 }

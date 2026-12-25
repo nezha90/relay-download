@@ -2085,7 +2085,7 @@ function renderProjectDetailModal(projectId, winHours) {
     <div class="proj-stats-grid" style="margin-bottom:14px">
       <div class="proj-stat-box">
         <div class="k">实时 / 近 10 分钟速率</div>
-        <div class="v">${ps.recent_speed_bps > 0 ? `${esc(fmtSpeed(ps.recent_speed_bps))} <span class="muted">(${esc(fmtMbps(ps.recent_speed_bps))})</span>` : '<span class="muted">当前空闲</span>'}</div>
+        <div class="v">${((ps.live_speed_bps ?? ps.recent_speed_bps) || 0) > 0 ? `${esc(fmtSpeed((ps.live_speed_bps ?? ps.recent_speed_bps) || 0))} <span class="muted">(${esc(fmtMbps((ps.live_speed_bps ?? ps.recent_speed_bps) || 0))})</span>` : '<span class="muted">当前空闲</span>'}</div>
         <div class="muted">近 10 分流量 ${esc(fmtBytes(ps.recent_bytes || 0))}</div>
       </div>
       <div class="proj-stat-box">
@@ -3344,14 +3344,10 @@ function computePreviewFairShares(projIds, diskSummary, manualWeights) {
     for (const pid of active) rawW.set(pid, diskVal(pid));
   } else if (autoIDs.length === 0) {
     for (const pid of active) rawW.set(pid, Number(manualWeights[pid]));
-  } else if (manualSum < 100) {
-    const rem = 100 - manualSum;
+  } else {
+    const rem = Math.max(1, 100 - manualSum);
     for (const pid of manualIDs) rawW.set(pid, Number(manualWeights[pid]));
     for (const pid of autoIDs) rawW.set(pid, rem * (diskVal(pid) / autoDiskSum));
-  } else {
-    const avgPerDisk = manualSum / manualDiskSum;
-    for (const pid of manualIDs) rawW.set(pid, Number(manualWeights[pid]));
-    for (const pid of autoIDs) rawW.set(pid, avgPerDisk * diskVal(pid));
   }
 
   let totalW = 0;
@@ -4184,7 +4180,7 @@ function openEditNodeProjectsModal(nodeId) {
         probeBtn.textContent = '⏳ 探测进行中 (约 4 秒)...';
         setTimeout(async () => {
           try {
-            await loadNodes();
+            await refreshAll();
           } catch (_) {}
           if (form.elements.node_id && form.elements.node_id.value === targetId) {
             const fresh = cachedNodes.find(x => x.id === targetId);

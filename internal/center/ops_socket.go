@@ -292,6 +292,14 @@ func (s *Server) decodeAdminJSON(r *http.Request, dst any) error {
 	return protocol.DecodeJSON(r.Body, dst)
 }
 
+func (s *Server) writeAdminDecodeError(w http.ResponseWriter, r *http.Request, err error) {
+	if principalFromRequest(r).Channel == "ops_unix" && err != nil {
+		protocol.WriteError(w, http.StatusBadRequest, "invalid json: "+err.Error())
+		return
+	}
+	protocol.WriteError(w, http.StatusBadRequest, "invalid json")
+}
+
 func shouldAuditAdminRequest(r *http.Request, p consolePrincipal) bool {
 	if !isSafeHTTPMethod(r.Method) {
 		return true

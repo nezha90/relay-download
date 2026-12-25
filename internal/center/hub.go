@@ -102,7 +102,13 @@ type bNetState struct {
 	snap          *protocol.NetProfileSnapshot
 	lastPersisted time.Time
 	probeNonce    string
+	probeIssuedAt time.Time
 	lastProbeAt   time.Time
+}
+
+type probePingBucket struct {
+	tokens float64
+	last   time.Time
 }
 
 // Hub maintains purely in-memory live availability and B wakeup SSE subscribers.
@@ -119,19 +125,71 @@ type Hub struct {
 	startedAt time.Time
 	liveRing  [liveSpeedWindowSec]liveRingSlot
 
-	netMu sync.Mutex
-	bNet  map[string]*bNetState
+	netMu           sync.Mutex
+	bNet            map[string]*bNetState
+	probePingLimits map[string]*probePingBucket
 }
 
 func NewHub(offlineTimeout time.Duration) *Hub {
 	return &Hub{
-		offlineTimeout: offlineTimeout,
-		aNodes:         make(map[string]*LiveAState),
-		bNodes:         make(map[string]*LiveBState),
-		bSubs:          make(map[string]map[string]*bSub),
-		startedAt:      time.Now().UTC(),
-		bNet:           make(map[string]*bNetState),
+		offlineTimeout:  offlineTimeout,
+		aNodes:          make(map[string]*LiveAState),
+		bNodes:          make(map[string]*LiveBState),
+		bSubs:           make(map[string]map[string]*bSub),
+		startedAt:       time.Now().UTC(),
+		bNet:            make(map[string]*bNetState),
+		probePingLimits: make(map[string]*probePingBucket),
 	}
+}
+
+const (
+	probePingRateBurst      = 24.0
+	probePingRefillPerSec   = 0.5 // 1 token per 2s: allows 12-ping 3s probes every 60s while blocking floods
+	maxProbePingLimitKeys   = 4096
+	probeNonceTTL           = 90 * time.Second
+)
+
+// AllowProbePing enforces an O(1) in-memory token-bucket rate limit on GET /api/v1/b/probe/ping
+// BEFORE SQLite node authentication runs, preventing single-connection SQLite / TLS handshake DoS.
+func (h *Hub) AllowProbePing(key string, now time.Time) bool {
+	if key == "" {
+		return false
+	}
+	if now.IsZero() {
+		now = time.Now().UTC()
+	}
+	h.netMu.Lock()
+	defer h.netMu.Unlock()
+	if h.probePingLimits == nil {
+		h.probePingLimits = make(map[string]*probePingBucket)
+	}
+	if len(h.probePingLimits) >= maxProbePingLimitKeys {
+		for k, b := range h.probePingLimits {
+			if now.Sub(b.last) > 5*time.Minute {
+				delete(h.probePingLimits, k)
+			}
+		}
+		if len(h.probePingLimits) >= maxProbePingLimitKeys {
+			return false
+		}
+	}
+	b, ok := h.probePingLimits[key]
+	if !ok {
+		b = &probePingBucket{tokens: probePingRateBurst, last: now}
+		h.probePingLimits[key] = b
+	}
+	if now.After(b.last) {
+		b.tokens += now.Sub(b.last).Seconds() * probePingRefillPerSec
+		if b.tokens > probePingRateBurst {
+			b.tokens = probePingRateBurst
+		}
+		b.last = now
+	}
+	if b.tokens < 1.0 {
+		return false
+	}
+	b.tokens -= 1.0
+	return true
 }
 
 func parseRemoteIPPort(remoteAddr string) (string, int) {
@@ -267,20 +325,30 @@ func (h *Hub) ProcessBNetTelemetry(node *StoredNode, remoteAddr string, tel *pro
 	st.snap = &copySnap
 
 	if tel != nil && tel.ProbeCompleted && st.probeNonce != "" {
-		// Clear pending operator probe nonce only when the completed probe matches (or legacy empty nonce),
-		// so a stale completion can never wipe a newer operator re-detect request.
-		if tel.ProbeNonce == "" || tel.ProbeNonce == st.probeNonce {
+		// Clear pending operator probe nonce ONLY when the completed probe explicitly echoes
+		// that exact nonce (never let an empty-nonce cold-start auto-probe wipe an operator request).
+		if tel.ProbeNonce != "" && tel.ProbeNonce == st.probeNonce {
 			st.probeNonce = ""
+			st.probeIssuedAt = time.Time{}
 		}
 	}
 
 	changed := ipChanged || prev.Profile != next.Profile || prev.LearnedSweetSpot != next.LearnedSweetSpot ||
 		(tel != nil && tel.ProbeCompleted)
 	shouldPersist := changed || st.lastPersisted.IsZero() || now.Sub(st.lastPersisted) >= 60*time.Second
-	if shouldPersist {
+	return next, shouldPersist
+}
+
+// MarkBNetPersisted records a successful SQLite flush of nodeID's NetProfileSnapshot.
+func (h *Hub) MarkBNetPersisted(nodeID string, now time.Time) {
+	if now.IsZero() {
+		now = time.Now().UTC()
+	}
+	h.netMu.Lock()
+	if st, ok := h.bNet[nodeID]; ok {
 		st.lastPersisted = now
 	}
-	return next, shouldPersist
+	h.netMu.Unlock()
 }
 
 const probeTriggerCooldown = 60 * time.Second
@@ -312,15 +380,21 @@ func (h *Hub) TriggerBProbe(nodeID string, now time.Time) (nonce string, retryAf
 		nonce = nonce + "-1"
 	}
 	st.probeNonce = nonce
+	st.probeIssuedAt = now
 	st.lastProbeAt = now
 	return nonce, 0, true
 }
 
-// ActiveBProbeNonce returns any pending operator-requested probe nonce for nodeID.
+// ActiveBProbeNonce returns any non-expired pending operator-requested probe nonce for nodeID.
 func (h *Hub) ActiveBProbeNonce(nodeID string) string {
 	h.netMu.Lock()
 	defer h.netMu.Unlock()
-	if st, ok := h.bNet[nodeID]; ok {
+	if st, ok := h.bNet[nodeID]; ok && st.probeNonce != "" {
+		if !st.probeIssuedAt.IsZero() && time.Since(st.probeIssuedAt) > probeNonceTTL {
+			st.probeNonce = ""
+			st.probeIssuedAt = time.Time{}
+			return ""
+		}
 		return st.probeNonce
 	}
 	return ""
@@ -345,18 +419,26 @@ func (h *Hub) ApplyBNetConfig(nodeID, mode, profile string) {
 	if !ok || st.snap == nil {
 		return
 	}
-	st.snap.Mode = protocol.NormalizeNetProfileMode(mode)
-	if st.snap.Mode == protocol.NetProfileModeLocked {
+	normMode := protocol.NormalizeNetProfileMode(mode)
+	if normMode == "" {
+		normMode = protocol.NetProfileModeAuto
+	}
+	st.snap.Mode = normMode
+	if normMode == protocol.NetProfileModeLocked {
 		if lp := protocol.NormalizeNetProfile(profile); lp != "" {
 			st.snap.Profile = lp
 		}
-	} else if profile != "" {
+	} else {
 		if np := protocol.NormalizeNetProfile(profile); np != "" {
 			st.snap.Profile = np
+		} else {
+			st.snap.Profile = protocol.NetProfileUnknown
 		}
 	}
 	st.snap.CandidateProfile = ""
 	st.snap.CandidateStreak = 0
+	st.snap.LastWindowAt = time.Time{}
+	st.snap.RecommendedProtocol = protocol.RecommendedProtocolFor(st.snap.Profile)
 	st.snap.Diagnosis = protocol.BuildNetDiagnosis(*st.snap)
 }
 
@@ -560,14 +642,29 @@ func (h *Hub) UpdateB(hb protocol.AgentBHeartbeatReq) {
 
 func (h *Hub) SubscribeB(bNodeID string, projects []string, cancel context.CancelFunc) (<-chan string, func()) {
 	sub := &bSub{ch: make(chan string, 16), cancel: cancel}
+	var replacedCancels []context.CancelFunc
+	seenReplaced := make(map[*bSub]struct{})
+
 	h.mu.Lock()
 	for _, p := range projects {
 		if _, ok := h.bSubs[p]; !ok {
 			h.bSubs[p] = make(map[string]*bSub)
 		}
+		if prev, exists := h.bSubs[p][bNodeID]; exists && prev != nil && prev != sub {
+			if _, dup := seenReplaced[prev]; !dup {
+				seenReplaced[prev] = struct{}{}
+				if prev.cancel != nil {
+					replacedCancels = append(replacedCancels, prev.cancel)
+				}
+			}
+		}
 		h.bSubs[p][bNodeID] = sub
 	}
 	h.mu.Unlock()
+
+	for _, c := range replacedCancels {
+		c()
+	}
 
 	unsub := func() {
 		h.mu.Lock()
@@ -779,6 +876,21 @@ func (h *Hub) GetLiveA(nodeID string) (*LiveAState, bool) {
 	return &cp, true
 }
 
+func (h *Hub) GetLiveB(nodeID string) (*LiveBState, bool) {
+	h.mu.RLock()
+	defer h.mu.RUnlock()
+	st, ok := h.bNodes[nodeID]
+	if !ok {
+		return nil, false
+	}
+	cp := *st
+	cp.Projects = append([]string(nil), st.Projects...)
+	cp.StorageDirs = append([]string(nil), st.StorageDirs...)
+	cp.Disks = append([]protocol.DiskStatus(nil), st.Disks...)
+	cp.HostDisks = append([]protocol.HostDisk(nil), st.HostDisks...)
+	return &cp, true
+}
+
 func (h *Hub) Snapshot() (map[string]*LiveAState, map[string]*LiveBState) {
 	h.mu.RLock()
 	defer h.mu.RUnlock()
@@ -806,9 +918,37 @@ func (h *Hub) Snapshot() (map[string]*LiveAState, map[string]*LiveBState) {
 	return aOut, bOut
 }
 
+// EffectiveNodeScope carries the resolved SSOT authorization scope of a receiver node
+// (incorporating owning customer account enablement and project allowlists).
+type EffectiveNodeScope struct {
+	Projects   []string
+	Restricted bool
+	Active     bool
+}
+
+func scopeAllowsProject(sc EffectiveNodeScope, hasScope bool, fallbackProjects []string, projectID string) bool {
+	if hasScope {
+		if !sc.Active {
+			return false
+		}
+		if !sc.Restricted {
+			return true
+		}
+		if len(sc.Projects) == 0 {
+			return false
+		}
+		return nodeAllowsProject(sc.Projects, projectID)
+	}
+	return nodeAllowsProject(fallbackProjects, projectID)
+}
+
 // ActiveReceiversByProject builds the deterministic sorted list of online receiver node IDs
 // eligible for each project so all dispatch nodes compute the exact same HRW asset-group owner.
-func (h *Hub) ActiveReceiversByProject(projectIDs []string, dbNodes []protocol.NodeRecord) map[string][]string {
+func (h *Hub) ActiveReceiversByProject(projectIDs []string, dbNodes []protocol.NodeRecord, scopes ...map[string]EffectiveNodeScope) map[string][]string {
+	var scopeMap map[string]EffectiveNodeScope
+	if len(scopes) > 0 {
+		scopeMap = scopes[0]
+	}
 	nodePolicy := make(map[string][]string, len(dbNodes))
 	nodePaused := make(map[string]bool, len(dbNodes))
 	for _, n := range dbNodes {
@@ -831,11 +971,17 @@ func (h *Hub) ActiveReceiversByProject(projectIDs []string, dbNodes []protocol.N
 	for _, pid := range projectIDs {
 		var ids []string
 		for _, bSt := range onlineB {
+			sc, hasScope := scopeMap[bSt.NodeID]
 			dbProjs, known := nodePolicy[bSt.NodeID]
-			if known && !nodeAllowsProject(dbProjs, pid) {
+			if hasScope {
+				if !scopeAllowsProject(sc, true, dbProjs, pid) {
+					continue
+				}
+			} else if known && !nodeAllowsProject(dbProjs, pid) {
 				continue
 			}
-			if !nodeAllowsProject(bSt.Projects, pid) {
+			// Only treat empty bSt.Projects as wildcard when the node itself is unrestricted.
+			if len(bSt.Projects) > 0 && !nodeAllowsProject(bSt.Projects, pid) {
 				continue
 			}
 			ids = append(ids, bSt.NodeID)
@@ -850,7 +996,11 @@ func (h *Hub) ActiveReceiversByProject(projectIDs []string, dbNodes []protocol.N
 
 // ComputeClusterQuotas calculates smart per-receiver concurrency, stream, and rate ceilings
 // based on node overrides, project-wide cluster limits, and online dispatch-node stream capacity.
-func (h *Hub) ComputeClusterQuotas(node *StoredNode, projects []protocol.Project, dbNodes []protocol.NodeRecord) (maxConc int, suggestedStreamCap int, rateLimitMBps float64) {
+func (h *Hub) ComputeClusterQuotas(node *StoredNode, projects []protocol.Project, dbNodes []protocol.NodeRecord, scopes ...map[string]EffectiveNodeScope) (maxConc int, suggestedStreamCap int, rateLimitMBps float64) {
+	var scopeMap map[string]EffectiveNodeScope
+	if len(scopes) > 0 {
+		scopeMap = scopes[0]
+	}
 	maxConc = node.MaxConcurrentOverride
 	rateLimitMBps = node.RateLimitMBps
 
@@ -873,7 +1023,7 @@ func (h *Hub) ComputeClusterQuotas(node *StoredNode, projects []protocol.Project
 	onlineB := make([]*LiveBState, 0, len(h.bNodes))
 	for _, bSt := range h.bNodes {
 		if h.IsOnline(bSt.LastSeen) && !bSt.Paused && !bSt.AwaitingDisk && !nodePaused[bSt.NodeID] {
-			onlineB = append(onlineB, bSt)
+			onlineB = append(onlineB, stCopyOrDirect(bSt))
 		}
 	}
 	h.mu.RUnlock()
@@ -892,9 +1042,10 @@ func (h *Hub) ComputeClusterQuotas(node *StoredNode, projects []protocol.Project
 		}
 	}
 
+	selfScope, hasSelfScope := scopeMap[node.ID]
 	// Project-level global concurrency & bandwidth quotas evenly divided across online peers.
 	for _, proj := range projects {
-		if !nodeAllowsProject(node.Projects, proj.ID) {
+		if !scopeAllowsProject(selfScope, hasSelfScope, node.Projects, proj.ID) {
 			continue
 		}
 		if proj.MaxTotalConcurrent <= 0 && proj.MaxTotalRateMBps <= 0 {
@@ -903,10 +1054,16 @@ func (h *Hub) ComputeClusterQuotas(node *StoredNode, projects []protocol.Project
 		peers := 0
 		selfCounted := false
 		for _, bSt := range onlineB {
-			if dbP, ok := nodePolicy[bSt.NodeID]; ok && !nodeAllowsProject(dbP, proj.ID) {
+			sc, hasScope := scopeMap[bSt.NodeID]
+			dbP, known := nodePolicy[bSt.NodeID]
+			if hasScope {
+				if !scopeAllowsProject(sc, true, dbP, proj.ID) {
+					continue
+				}
+			} else if known && !nodeAllowsProject(dbP, proj.ID) {
 				continue
 			}
-			if !nodeAllowsProject(bSt.Projects, proj.ID) {
+			if len(bSt.Projects) > 0 && !nodeAllowsProject(bSt.Projects, proj.ID) {
 				continue
 			}
 			peers++
@@ -937,4 +1094,8 @@ func (h *Hub) ComputeClusterQuotas(node *StoredNode, projects []protocol.Project
 		}
 	}
 	return maxConc, suggestedStreamCap, rateLimitMBps
+}
+
+func stCopyOrDirect(bSt *LiveBState) *LiveBState {
+	return bSt
 }
