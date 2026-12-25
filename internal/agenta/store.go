@@ -930,15 +930,17 @@ func (s *Store) BatchAckAndRemove(
 
 	deletedRecs := make([]FileRecord, 0, len(verified))
 	if len(verified) > 0 {
+		// Record deleted tombstones BEFORE removing from s.records so concurrent duplicate ACKs
+		// never hit a brief window returning not_found instead of already_deleted.
+		for _, v := range verified {
+			s.markDeleted(v.rec.FileID, v.leaseID, v.leaseToken, bNodeID)
+			deletedRecs = append(deletedRecs, v.rec)
+		}
 		s.idxMu.Lock()
 		for _, v := range verified {
 			delete(s.records, v.rec.FileID)
 		}
 		s.idxMu.Unlock()
-		for _, v := range verified {
-			s.markDeleted(v.rec.FileID, v.leaseID, v.leaseToken, bNodeID)
-			deletedRecs = append(deletedRecs, v.rec)
-		}
 	}
 	return results, deletedRecs, nil
 }
@@ -1008,10 +1010,10 @@ func (s *Store) AckAndRemove(fileID, leaseID, leaseToken, bNodeID, sha256Hex str
 		}
 		return nil, false, err
 	}
+	s.markDeleted(fileID, leaseID, leaseToken, bNodeID)
 	s.idxMu.Lock()
 	delete(s.records, fileID)
 	s.idxMu.Unlock()
-	s.markDeleted(fileID, leaseID, leaseToken, bNodeID)
 	return &deletedRec, false, nil
 }
 

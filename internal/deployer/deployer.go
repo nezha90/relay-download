@@ -822,7 +822,8 @@ func (d *Deployer) InstallAgentA(ctx context.Context, p InstallAgentAParams) err
 		return fmt.Errorf("marshal agent-a.yaml: %w", err)
 	}
 	cfgRemote := filepath.Join(req.InstallDir, "agent-a.yaml")
-	if err := uploadFile(ctx, client, bytes.NewReader(cfgYAML), cfgRemote, "0600"); err != nil {
+	cfgStaging := cfgRemote + ".new"
+	if err := uploadFile(ctx, client, bytes.NewReader(cfgYAML), cfgStaging, "0600"); err != nil {
 		return err
 	}
 
@@ -840,8 +841,8 @@ func (d *Deployer) InstallAgentA(ctx context.Context, p InstallAgentAParams) err
 			return err
 		}
 	}
-	startCmd := fmt.Sprintf("(systemctl stop relay-agent-a 2>/dev/null || true) && mv -f %s %s && systemctl daemon-reload && systemctl enable relay-agent-a && systemctl restart relay-agent-a && sleep 1 && systemctl is-active relay-agent-a",
-		ShellQuote(binStaging), ShellQuote(binRemote))
+	startCmd := fmt.Sprintf("(systemctl stop relay-agent-a 2>/dev/null || true) && mv -f %s %s && mv -f %s %s && systemctl daemon-reload && systemctl enable relay-agent-a && systemctl restart relay-agent-a && sleep 1 && systemctl is-active relay-agent-a",
+		ShellQuote(binStaging), ShellQuote(binRemote), ShellQuote(cfgStaging), ShellQuote(cfgRemote))
 	svcStatus, err := runRemoteCmd(ctx, client, startCmd)
 	if err != nil {
 		journal, _ := runRemoteCmd(ctx, client, "journalctl -u relay-agent-a -n 20 --no-pager 2>/dev/null || true")

@@ -165,8 +165,8 @@ func newCDNHTTPClient(readIdleTimeout time.Duration) *http.Client {
 	idleTimeout := 90 * time.Second
 	if readIdleTimeout > 0 && readIdleTimeout/2 < idleTimeout {
 		idleTimeout = readIdleTimeout / 2
-		if idleTimeout < 5*time.Second {
-			idleTimeout = 5 * time.Second
+		if idleTimeout < time.Second {
+			idleTimeout = time.Second
 		}
 	}
 	tr := &http.Transport{
@@ -203,7 +203,7 @@ func newLocalHTTPClient() *http.Client {
 		MaxIdleConns:          64,
 		MaxIdleConnsPerHost:   64,
 		IdleConnTimeout:       90 * time.Second,
-		ResponseHeaderTimeout: 30 * time.Second,
+		ResponseHeaderTimeout: 120 * time.Second, // allow slow HDD f.Sync() after multi-GB PUT before 200 OK
 		WriteBufferSize:       1 << 20,
 	}
 	return &http.Client{Transport: tr}

@@ -494,7 +494,8 @@ func (t *DiskHealthTracker) ProbeRoot(root string, enabled bool, maxUsedPct floa
 	// If diskGen advanced (operator explicitly re-confirmed/re-enabled this disk), refresh
 	// latch & knownMount state so a stale pre-ApplyConfig prevIdent never re-latches it.
 	curGen = t.diskGen
-	if curGen != startGen {
+	genAdvanced := curGen != startGen
+	if genAdvanced {
 		lGen, isLatched = t.latchedGen[clean]
 		lReason = t.latchedReason[clean]
 		prevIdent, hadIdent = t.knownMount[clean]
@@ -511,7 +512,8 @@ func (t *DiskHealthTracker) ProbeRoot(root string, enabled bool, maxUsedPct floa
 		res.Mounted = false
 		res.Detached = true
 		res.Writable = false
-		if enabled || isLatched {
+		// Do not let a stale pre-ApplyConfig OS probe error poison the newly confirmed generation.
+		if !genAdvanced && (enabled || isLatched) {
 			// Latch unplug immediately whenever an enabled disk detaches (or stays latched).
 			t.latchedGen[clean] = curGen
 			t.latchedReason[clean] = mountErr

@@ -143,10 +143,10 @@ func NewHub(offlineTimeout time.Duration) *Hub {
 }
 
 const (
-	probePingRateBurst      = 24.0
-	probePingRefillPerSec   = 0.5 // 1 token per 2s: allows 12-ping 3s probes every 60s while blocking floods
-	maxProbePingLimitKeys   = 4096
-	probeNonceTTL           = 90 * time.Second
+	probePingRateBurst    = 64.0
+	probePingRefillPerSec = 2.0 // per remote IP: allows multiple receivers behind one NAT IP while blocking pre-auth SQLite floods
+	maxProbePingLimitKeys = 4096
+	probeNonceTTL         = 90 * time.Second
 )
 
 // AllowProbePing enforces an O(1) in-memory token-bucket rate limit on GET /api/v1/b/probe/ping
@@ -163,18 +163,20 @@ func (h *Hub) AllowProbePing(key string, now time.Time) bool {
 	if h.probePingLimits == nil {
 		h.probePingLimits = make(map[string]*probePingBucket)
 	}
-	if len(h.probePingLimits) >= maxProbePingLimitKeys {
-		for k, b := range h.probePingLimits {
-			if now.Sub(b.last) > 5*time.Minute {
-				delete(h.probePingLimits, k)
-			}
-		}
-		if len(h.probePingLimits) >= maxProbePingLimitKeys {
-			return false
-		}
-	}
+	// Check existing key BEFORE enforcing maxProbePingLimitKeys so an attacker flooding distinct
+	// keys cannot lock out already-tracked legitimate IPs.
 	b, ok := h.probePingLimits[key]
 	if !ok {
+		if len(h.probePingLimits) >= maxProbePingLimitKeys {
+			for k, ent := range h.probePingLimits {
+				if now.Sub(ent.last) > 5*time.Minute {
+					delete(h.probePingLimits, k)
+				}
+			}
+			if len(h.probePingLimits) >= maxProbePingLimitKeys {
+				return false
+			}
+		}
 		b = &probePingBucket{tokens: probePingRateBurst, last: now}
 		h.probePingLimits[key] = b
 	}
@@ -727,36 +729,45 @@ func (h *Hub) RemoveNode(nodeID string) {
 func (h *Hub) MarkAgentAOffline(nodeID string) {
 	h.mu.Lock()
 	if st, ok := h.aNodes[nodeID]; ok {
-		st.LastSeen = time.Time{}
-		st.Availability = make(map[string]protocol.ProjectAvailability)
-		st.ActiveStreams = 0
+		cp := *st
+		cp.LastSeen = time.Time{}
+		cp.Availability = make(map[string]protocol.ProjectAvailability)
+		cp.ActiveStreams = 0
+		h.aNodes[nodeID] = &cp
 	}
 	h.mu.Unlock()
 }
 
-// UpdateNodeProjects updates in-memory project restrictions for a node and disconnects its SSE
-// streams so updated single-project / multi-project subscriptions take effect immediately.
+// UpdateNodeProjects updates in-memory project restrictions for a node (copy-on-write so
+// concurrent lock-free readers holding *LiveAState/*LiveBState never race) and disconnects
+// its SSE streams so updated project subscriptions take effect immediately.
 func (h *Hub) UpdateNodeProjects(nodeID string, projects []string) {
 	h.mu.Lock()
 	if st, ok := h.aNodes[nodeID]; ok {
-		st.Projects = append([]string(nil), projects...)
+		cp := *st
+		cp.Projects = append([]string(nil), projects...)
+		h.aNodes[nodeID] = &cp
 	}
 	if st, ok := h.bNodes[nodeID]; ok {
-		st.Projects = append([]string(nil), projects...)
+		cp := *st
+		cp.Projects = append([]string(nil), projects...)
+		h.bNodes[nodeID] = &cp
 	}
 	h.mu.Unlock()
 	h.DisconnectSSE(nodeID)
 }
 
-// SetNodePaused updates in-memory pause state immediately so discovery, wakeups, and HRW routing
-// reflect pause/resume in real time without waiting for the next heartbeat cycle.
+// SetNodePaused updates in-memory pause state immediately (copy-on-write) so discovery,
+// wakeups, and HRW routing reflect pause/resume in real time without waiting for the next heartbeat.
 func (h *Hub) SetNodePaused(nodeID string, paused bool) {
 	var wakeupProjects []protocol.ProjectAvailability
 	h.mu.Lock()
 	if st, ok := h.aNodes[nodeID]; ok {
-		st.Paused = paused
-		if !paused && h.IsOnline(st.LastSeen) {
-			for _, av := range st.Availability {
+		cp := *st
+		cp.Paused = paused
+		h.aNodes[nodeID] = &cp
+		if !paused && h.IsOnline(cp.LastSeen) {
+			for _, av := range cp.Availability {
 				if av.ReadyCount > 0 {
 					wakeupProjects = append(wakeupProjects, av)
 				}
@@ -764,7 +775,9 @@ func (h *Hub) SetNodePaused(nodeID string, paused bool) {
 		}
 	}
 	if st, ok := h.bNodes[nodeID]; ok {
-		st.Paused = paused
+		cp := *st
+		cp.Paused = paused
+		h.bNodes[nodeID] = &cp
 	}
 	h.mu.Unlock()
 
@@ -1023,7 +1036,7 @@ func (h *Hub) ComputeClusterQuotas(node *StoredNode, projects []protocol.Project
 	onlineB := make([]*LiveBState, 0, len(h.bNodes))
 	for _, bSt := range h.bNodes {
 		if h.IsOnline(bSt.LastSeen) && !bSt.Paused && !bSt.AwaitingDisk && !nodePaused[bSt.NodeID] {
-			onlineB = append(onlineB, stCopyOrDirect(bSt))
+			onlineB = append(onlineB, bSt)
 		}
 	}
 	h.mu.RUnlock()
@@ -1094,8 +1107,4 @@ func (h *Hub) ComputeClusterQuotas(node *StoredNode, projects []protocol.Project
 		}
 	}
 	return maxConc, suggestedStreamCap, rateLimitMBps
-}
-
-func stCopyOrDirect(bSt *LiveBState) *LiveBState {
-	return bSt
 }

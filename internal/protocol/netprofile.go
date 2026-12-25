@@ -279,7 +279,19 @@ func ClassifyNetProfile(prev NetProfileSnapshot, obs NetObservation, targetBwMbp
 	}
 
 	smallPortBlock := out.EgressPortSamples >= 4 && out.EgressPortSpan > 0 && out.EgressPortSpan <= 4096
-	if out.Profile == NetProfileUnknown || probeFast {
+	// Control-theory anti-oscillation guard: once cgnat_fragile mitigation (h1@10 sticky
+	// or h2_pooled) cures passive handshake/stall symptoms on the same CGNAT egress IP, do NOT
+	// downgrade to standard OR constrained while the CGNAT port block still holds (neither
+	// passively nor on a 3s probe against domestic Center). A confirmed slow-flow high_rtt_lossy
+	// line is still allowed to exit cgnat_fragile cleanly, and moving to a public/wide-port IP
+	// exits immediately on active probe.
+	cgnatMitigatedHold := out.Profile == NetProfileCGNATFragile &&
+		rawCandidate != NetProfileHighRTTLossy &&
+		(smallPortBlock || (!probeFast && out.ActiveProtocol == StreamProtoH2Pooled))
+	if cgnatMitigatedHold {
+		out.CandidateProfile = ""
+		out.CandidateStreak = 0
+	} else if out.Profile == NetProfileUnknown || probeFast {
 		out.Profile = rawCandidate
 		out.CandidateProfile = ""
 		out.CandidateStreak = 0
@@ -288,15 +300,6 @@ func ClassifyNetProfile(prev NetProfileSnapshot, obs NetObservation, targetBwMbp
 		out.CandidateProfile = ""
 		out.CandidateStreak = 0
 		out.LastWindowAt = now
-	} else if out.Profile == NetProfileCGNATFragile && rawCandidate == NetProfileStandard && !probeFast &&
-		(out.ActiveProtocol == StreamProtoH2Pooled || smallPortBlock) {
-		// Control-theory anti-oscillation guard: once cgnat_fragile mitigation (h1@10 sticky
-		// or h2_pooled) cures passive handshake/stall symptoms on the same CGNAT egress IP, do NOT
-		// bounce back to standard solely because symptoms vanished under mitigation. A confirmed
-		// slow-flow high_rtt_lossy line is still allowed to exit cgnat_fragile cleanly, and an
-		// egress IP change or wide-port active 3s probe exits immediately.
-		out.CandidateProfile = ""
-		out.CandidateStreak = 0
 	} else {
 		// Advance hysteresis streak at most once per netProfileWindowInterval so 2s heartbeats
 		// cannot prematurely flip profiles during a brief spike.

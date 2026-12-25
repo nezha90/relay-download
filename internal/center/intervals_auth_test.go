@@ -8,6 +8,7 @@ import (
 	"net/http/httptest"
 	"path/filepath"
 	"strings"
+	"sync"
 	"testing"
 	"time"
 
@@ -1158,12 +1159,13 @@ func TestActiveProbeEndpointsAuthCooldownPortSpanAndNonceMatching(t *testing.T) 
 		t.Fatalf("empty-nonce auto-probe must NOT clear pending operator probe nonce %q: got %+v", opNonce, autoResp.Directive)
 	}
 
+	// Verify pre-auth IP-keyed rate limit blocks spoofed X-Relay-Node-ID floods from a single IP.
 	rateLimited := false
-	for i := 0; i < 40; i++ {
+	for i := 0; i < 80; i++ {
 		pr := httptest.NewRequest(http.MethodGet, "/api/v1/b/probe/ping", nil)
-		pr.RemoteAddr = "36.34.5.128:19000"
-		pr.Header.Set(protocol.HeaderNodeID, "rx-probe")
-		pr.Header.Set(protocol.HeaderNodeToken, bTok)
+		pr.RemoteAddr = "198.51.100.77:19000"
+		pr.Header.Set(protocol.HeaderNodeID, fmt.Sprintf("spoof-node-%d", i))
+		pr.Header.Set(protocol.HeaderNodeToken, "wrong-tok")
 		pw := httptest.NewRecorder()
 		h.ServeHTTP(pw, pr)
 		if pw.Code == http.StatusTooManyRequests {
@@ -1172,7 +1174,7 @@ func TestActiveProbeEndpointsAuthCooldownPortSpanAndNonceMatching(t *testing.T) 
 		}
 	}
 	if !rateLimited {
-		t.Fatalf("expected /api/v1/b/probe/ping flood to trigger 429 rate limit")
+		t.Fatalf("expected /api/v1/b/probe/ping flood with spoofed node IDs from one IP to trigger 429 rate limit")
 	}
 
 	// 7. Project MaxTotalConcurrent MUST NOT disable cgnat_fragile SoftMaxConc=10 protection.
@@ -1236,4 +1238,56 @@ func TestActiveProbeEndpointsAuthCooldownPortSpanAndNonceMatching(t *testing.T) 
 	if afterUnlock.NetProfileMode != protocol.NetProfileModeAuto || afterUnlock.NetProfile != protocol.NetProfileUnknown {
 		t.Fatalf("unlocking locked->auto must reset NetProfile to unknown, got mode=%q profile=%q", afterUnlock.NetProfileMode, afterUnlock.NetProfile)
 	}
+}
+
+func TestProbePingRateLimitExistingKeyAndIPKeying(t *testing.T) {
+	hub := NewHub(15 * time.Second)
+	now := time.Date(2026, 12, 25, 10, 0, 0, 0, time.UTC)
+
+	// 1. Seed a legitimate IP key, then fill the limiter map to maxProbePingLimitKeys with distinct keys.
+	if !hub.AllowProbePing("ip:198.51.100.1", now) {
+		t.Fatalf("initial probe ping for legitimate IP must succeed")
+	}
+	for i := 0; i < maxProbePingLimitKeys; i++ {
+		_ = hub.AllowProbePing(fmt.Sprintf("ip:10.0.%d.%d", i/256, i%256), now)
+	}
+	// Existing tracked IP MUST NOT be locked out even when map is full!
+	if !hub.AllowProbePing("ip:198.51.100.1", now) {
+		t.Fatalf("existing tracked IP must not be locked out when probePingLimits reaches capacity")
+	}
+	// Brand-new key while map is full and none expired MUST be rejected cleanly.
+	if hub.AllowProbePing("ip:203.0.113.99", now) {
+		t.Fatalf("brand-new key when map is full must be rejected")
+	}
+
+	// 2. Concurrent UpdateNodeProjects + SetNodePaused + ActiveReceiversByProject + ComputeClusterQuotas
+	//    MUST run completely free of data races under -race!
+	hub.UpdateB(protocol.AgentBHeartbeatReq{NodeID: "b-race", Projects: []string{"p1", "p2"}})
+	dbNodes := []protocol.NodeRecord{{ID: "b-race", Role: protocol.RoleAgentB, Projects: []string{"p1", "p2"}}}
+	projs := []protocol.Project{{ID: "p1", MaxTotalConcurrent: 50}, {ID: "p2", MaxTotalConcurrent: 50}}
+	node := &StoredNode{NodeRecord: dbNodes[0]}
+
+	var wg sync.WaitGroup
+	wg.Add(3)
+	go func() {
+		defer wg.Done()
+		for i := 0; i < 100; i++ {
+			hub.UpdateNodeProjects("b-race", []string{"p1"})
+			hub.SetNodePaused("b-race", i%2 == 0)
+			hub.UpdateNodeProjects("b-race", []string{"p1", "p2"})
+		}
+	}()
+	go func() {
+		defer wg.Done()
+		for i := 0; i < 100; i++ {
+			_ = hub.ActiveReceiversByProject([]string{"p1", "p2"}, dbNodes)
+		}
+	}()
+	go func() {
+		defer wg.Done()
+		for i := 0; i < 100; i++ {
+			_, _, _ = hub.ComputeClusterQuotas(node, projs, dbNodes)
+		}
+	}()
+	wg.Wait()
 }

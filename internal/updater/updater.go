@@ -10,6 +10,7 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"slices"
 	"strings"
 	"sync"
 	"time"
@@ -151,7 +152,10 @@ func (u *Updater) apply(ctx context.Context, d protocol.UpgradeDirective) error 
 	req.Header.Set(protocol.HeaderNodeID, u.opts.NodeID)
 	req.Header.Set(protocol.HeaderNodeToken, u.opts.CenterToken)
 
-	dlClient := *u.opts.HTTPClient
+	var dlClient http.Client
+	if u.opts.HTTPClient != nil {
+		dlClient = *u.opts.HTTPClient
+	}
 	dlClient.CheckRedirect = func(req *http.Request, via []*http.Request) error {
 		if len(via) >= 5 {
 			return errors.New("too many upgrade redirects")
@@ -208,7 +212,7 @@ func (u *Updater) apply(ctx context.Context, d protocol.UpgradeDirective) error 
 		_ = os.Remove(tmpPath)
 		return errors.New("new binary self-check output does not match component " + u.opts.Component)
 	}
-	if d.Version != "" && !strings.Contains(outStr, d.Version) {
+	if d.Version != "" && !slices.Contains(strings.Fields(outStr), d.Version) {
 		_ = os.Remove(tmpPath)
 		return fmt.Errorf("new binary self-check version mismatch: expected %q in %q", d.Version, strings.TrimSpace(outStr))
 	}

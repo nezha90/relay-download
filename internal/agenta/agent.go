@@ -499,11 +499,27 @@ func (a *Agent) applyDiskConfig(dirs, disabled []string, diskGen int64, maxDiskU
 		}
 	}
 
-	a.storageMu.Lock()
-	prevSet := make(map[string]struct{}, len(a.storageDirs))
-	for _, sd := range a.storageDirs {
-		prevSet[sd] = struct{}{}
+	// Identify genuinely newly-activated roots against ALL currently active cache dirs
+	// (including DataDir fallback) and clean aged crash leftovers BEFORE exposing them in
+	// a.storageDirs so cleanStaleOrphansInRoots can never race with live local registrations.
+	prevActive := a.activeCacheDirs()
+	prevSet := make(map[string]struct{}, len(prevActive))
+	for _, sd := range prevActive {
+		prevSet[filepath.Clean(sd)] = struct{}{}
 	}
+	var newlyActivated []string
+	for _, sd := range clean {
+		if _, existed := prevSet[sd]; !existed {
+			if _, isDis := disSet[sd]; !isDis {
+				newlyActivated = append(newlyActivated, sd)
+			}
+		}
+	}
+	if len(newlyActivated) > 0 {
+		a.cleanStaleOrphansInRoots(newlyActivated, 5*time.Minute)
+	}
+
+	a.storageMu.Lock()
 	changed := a.diskGen != diskGen || len(a.disabledDisks) != len(disSet)
 	if maxDiskUsagePct > 0 {
 		normPct := transfer.NormalizeMaxDiskUsagePct(maxDiskUsagePct)
@@ -520,7 +536,6 @@ func (a *Agent) applyDiskConfig(dirs, disabled []string, diskGen int64, maxDiskU
 			}
 		}
 	}
-	var newlyActivated []string
 	if len(clean) > 0 || (diskGen > a.diskGen && a.cfg.AwaitDiskSelection) {
 		if len(a.storageDirs) != len(clean) {
 			changed = true
@@ -532,13 +547,6 @@ func (a *Agent) applyDiskConfig(dirs, disabled []string, diskGen int64, maxDiskU
 				}
 			}
 		}
-		for _, sd := range clean {
-			if _, existed := prevSet[sd]; !existed {
-				if _, isDis := disSet[sd]; !isDis {
-					newlyActivated = append(newlyActivated, sd)
-				}
-			}
-		}
 		a.storageDirs = clean
 	}
 	a.disabledDisks = disSet
@@ -547,16 +555,13 @@ func (a *Agent) applyDiskConfig(dirs, disabled []string, diskGen int64, maxDiskU
 	}
 	effWM := a.maxDiskUsagePct
 	a.storageMu.Unlock()
-	if len(newlyActivated) > 0 {
-		a.cleanStaleOrphansInRoots(newlyActivated, 5*time.Minute)
-	}
 	if changed {
 		a.logger.Info("updated dispatch cache disk config from center", "storage_dirs", a.activeCacheDirs(), "disabled_disks", len(disSet), "disk_gen", diskGen, "max_disk_usage_pct", effWM)
 	}
 }
 
 // cleanStaleOrphansInRoots removes aged crash-leftover files in newly activated dynamic storage
-// roots without racing against in-flight uploads (only files older than minAge are eligible).
+// roots BEFORE those roots are exposed to live uploads/registrations.
 func (a *Agent) cleanStaleOrphansInRoots(roots []string, minAge time.Duration) {
 	cutoff := time.Now().Add(-minAge)
 	maxPct := a.effectiveMaxDiskUsagePct()
@@ -585,6 +590,9 @@ func (a *Agent) cleanStaleOrphansInRoots(roots []string, minAge time.Duration) {
 				}
 				id := strings.TrimSuffix(e.Name(), ".dat")
 				if _, ok := knownPaths[id]; ok {
+					continue
+				}
+				if _, err := a.store.Get(id); err == nil {
 					continue
 				}
 				if fi, err := e.Info(); err == nil && fi.ModTime().Before(cutoff) {
@@ -1098,40 +1106,66 @@ var forbiddenRegisterPrefixes = []string{
 	"/var/lib/systemd", "/var/spool", "/var/run",
 }
 
-// validateLocalRegisterPath ensures local_path is a clean absolute path outside sensitive OS
-// directories, outside Agent A's own data/cert files, and inside allowed_register_dirs if set.
-func (a *Agent) validateLocalRegisterPath(rawPath string) error {
-	if rawPath == "" || strings.ContainsRune(rawPath, 0) {
-		return errors.New("valid local_path is required")
+func resolveEvalOrClean(p string) string {
+	abs, err := filepath.Abs(strings.TrimSpace(p))
+	if err != nil {
+		return filepath.Clean(strings.TrimSpace(p))
 	}
-	if !filepath.IsAbs(rawPath) {
-		return errors.New("local_path must be an absolute path")
+	if resolved, err := filepath.EvalSymlinks(abs); err == nil {
+		return resolved
 	}
-	for _, seg := range strings.Split(filepath.ToSlash(rawPath), "/") {
-		if seg == ".." {
-			return errors.New("local_path must not contain '..'")
-		}
+	if parentResolved, err := filepath.EvalSymlinks(filepath.Dir(abs)); err == nil {
+		return filepath.Join(parentResolved, filepath.Base(abs))
 	}
-	clean := filepath.Clean(rawPath)
+	return abs
+}
+
+func pathMatchesOrInside(target, dir string) bool {
+	if target == "" || dir == "" {
+		return false
+	}
+	return target == dir || strings.HasPrefix(target, dir+string(filepath.Separator))
+}
+
+// checkRegisterPathPolicy enforces forbidden system prefixes, Agent A's own spool/cache/TLS files,
+// and AllowedRegisterDirs against candidatePath (when resolveTargets is true, compares against
+// symlink-resolved versions of configured dirs/secrets as well).
+func (a *Agent) checkRegisterPathPolicy(candidatePath string, resolveTargets bool) error {
 	for _, pfx := range forbiddenRegisterPrefixes {
-		if clean == pfx || strings.HasPrefix(clean, pfx+"/") {
+		if pathMatchesOrInside(candidatePath, pfx) {
 			return fmt.Errorf("local_path inside forbidden system directory %s", pfx)
 		}
+		if resolveTargets {
+			if rpfx, err := filepath.EvalSymlinks(pfx); err == nil && rpfx != pfx && pathMatchesOrInside(candidatePath, rpfx) {
+				return fmt.Errorf("local_path resolves into forbidden system directory %s", pfx)
+			}
+		}
 	}
-	// Never allow registering Agent A's own spool/DB directory or TLS credentials.
-	if a.cfg.DataDir != "" {
-		if absData, err := filepath.Abs(a.cfg.DataDir); err == nil {
-			if clean == absData || strings.HasPrefix(clean, absData+string(filepath.Separator)) {
-				return errors.New("local_path cannot reside inside agent-a data_dir")
+	// Never allow registering Agent A's own data_dir, active cache roots, or TLS credentials.
+	ownDirs := append([]string{a.cfg.DataDir}, a.activeCacheDirs()...)
+	for _, d := range ownDirs {
+		if strings.TrimSpace(d) == "" {
+			continue
+		}
+		absDir, err := filepath.Abs(d)
+		if err == nil && pathMatchesOrInside(candidatePath, absDir) {
+			return errors.New("local_path cannot reside inside agent-a spool/data directory")
+		}
+		if resolveTargets {
+			if rDir := resolveEvalOrClean(d); pathMatchesOrInside(candidatePath, rDir) {
+				return errors.New("local_path cannot resolve into agent-a spool/data directory")
 			}
 		}
 	}
 	for _, secretPath := range []string{a.cfg.TLSCert, a.cfg.TLSKey, a.cfg.CACert} {
-		if secretPath == "" {
+		if strings.TrimSpace(secretPath) == "" {
 			continue
 		}
-		if absSecret, err := filepath.Abs(secretPath); err == nil && clean == absSecret {
+		if absSecret, err := filepath.Abs(secretPath); err == nil && candidatePath == absSecret {
 			return errors.New("local_path cannot reference agent-a TLS material")
+		}
+		if resolveTargets && candidatePath == resolveEvalOrClean(secretPath) {
+			return errors.New("local_path cannot resolve to agent-a TLS material")
 		}
 	}
 	if len(a.cfg.AllowedRegisterDirs) > 0 {
@@ -1141,11 +1175,14 @@ func (a *Agent) validateLocalRegisterPath(rawPath string) error {
 			if dir == "" {
 				continue
 			}
-			absDir, err := filepath.Abs(dir)
+			checkDir, err := filepath.Abs(dir)
 			if err != nil {
 				continue
 			}
-			rel, err := filepath.Rel(absDir, clean)
+			if resolveTargets {
+				checkDir = resolveEvalOrClean(checkDir)
+			}
+			rel, err := filepath.Rel(checkDir, candidatePath)
 			if err == nil && rel != "." && rel != ".." && !strings.HasPrefix(rel, ".."+string(filepath.Separator)) {
 				allowed = true
 				break
@@ -1156,6 +1193,39 @@ func (a *Agent) validateLocalRegisterPath(rawPath string) error {
 		}
 	}
 	return nil
+}
+
+// validateLocalRegisterPath validates both the lexical local_path and its symlink-resolved parent
+// directory so intermediate directory symlinks (e.g. /data/incoming/sub -> /etc) can never bypass
+// forbiddenRegisterPrefixes, agent-a spool/TLS protection, or allowed_register_dirs.
+func (a *Agent) validateLocalRegisterPath(rawPath string) (string, error) {
+	if rawPath == "" || strings.ContainsRune(rawPath, 0) {
+		return "", errors.New("valid local_path is required")
+	}
+	if !filepath.IsAbs(rawPath) {
+		return "", errors.New("local_path must be an absolute path")
+	}
+	for _, seg := range strings.Split(filepath.ToSlash(rawPath), "/") {
+		if seg == ".." {
+			return "", errors.New("local_path must not contain '..'")
+		}
+	}
+	clean := filepath.Clean(rawPath)
+	if err := a.checkRegisterPathPolicy(clean, false); err != nil {
+		return "", err
+	}
+	realParent, err := filepath.EvalSymlinks(filepath.Dir(clean))
+	if err != nil {
+		if errors.Is(err, os.ErrNotExist) {
+			return clean, nil
+		}
+		return "", fmt.Errorf("resolve local_path parent: %w", err)
+	}
+	realPath := filepath.Join(realParent, filepath.Base(clean))
+	if err := a.checkRegisterPathPolicy(realPath, true); err != nil {
+		return "", err
+	}
+	return realPath, nil
 }
 
 func isValidProjectID(id string) bool {
@@ -1655,10 +1725,12 @@ func (a *Agent) handleLocalRegister(w http.ResponseWriter, r *http.Request) {
 		protocol.WriteError(w, http.StatusBadRequest, "valid project_id ([A-Za-z0-9._-]) and local_path are required")
 		return
 	}
-	if err := a.validateLocalRegisterPath(req.LocalPath); err != nil {
+	resolvedLocalPath, err := a.validateLocalRegisterPath(req.LocalPath)
+	if err != nil {
 		protocol.WriteError(w, http.StatusForbidden, err.Error())
 		return
 	}
+	req.LocalPath = resolvedLocalPath
 	if !a.cfg.AllowsProject(req.ProjectID) {
 		protocol.WriteError(w, http.StatusForbidden, "project not allowed on this node")
 		return
@@ -1834,11 +1906,12 @@ func (a *Agent) handleLocalRegister(w http.ResponseWriter, r *http.Request) {
 	})
 }
 
-// copyFileNoFollow opens srcPath with O_NOFOLLOW, verifies via fstat that it is a regular file,
-// streams it to a temp file in dstPath's directory computing its SHA256, fsyncs, and atomically
-// renames to dstPath WITHOUT deleting srcPath (callers remove srcPath only after durable DB commit).
+// copyFileNoFollow opens srcPath with O_NOFOLLOW|O_NONBLOCK, verifies via fstat that it is a
+// regular file, streams it to a temp file in dstPath's directory computing its SHA256, fsyncs,
+// and atomically renames to dstPath WITHOUT deleting srcPath (callers remove srcPath only after
+// durable DB commit). Source read errors never falsely latch cacheRoot as faulted.
 func (a *Agent) copyFileNoFollow(ctx context.Context, cacheRoot, srcPath, dstPath string) (int64, string, error) {
-	fd, err := unix.Open(srcPath, unix.O_RDONLY|unix.O_NOFOLLOW|unix.O_CLOEXEC, 0)
+	fd, err := unix.Open(srcPath, unix.O_RDONLY|unix.O_NOFOLLOW|unix.O_CLOEXEC|unix.O_NONBLOCK, 0)
 	if err != nil {
 		return 0, "", err
 	}
@@ -1857,11 +1930,15 @@ func (a *Agent) copyFileNoFollow(ctx context.Context, cacheRoot, srcPath, dstPat
 		a.reportDiskWriteErr(cacheRoot, err)
 		return 0, "", err
 	}
-	written, sha, copyErr := transfer.CopyStream(ctx, dst, src, nil, nil)
+	var dstWriteErr error
+	dstTrack := writeErrTracker{w: dst, onErr: func(e error) { dstWriteErr = e }}
+	written, sha, copyErr := transfer.CopyStream(ctx, &dstTrack, src, nil, nil)
 	syncErr := dst.Sync()
 	closeErr := dst.Close()
 	if copyErr != nil || syncErr != nil || closeErr != nil {
-		a.reportDiskWriteErr(cacheRoot, copyErr)
+		if dstWriteErr != nil {
+			a.reportDiskWriteErr(cacheRoot, dstWriteErr)
+		}
 		a.reportDiskWriteErr(cacheRoot, syncErr)
 		a.reportDiskWriteErr(cacheRoot, closeErr)
 		_ = os.Remove(tmpPath)
@@ -1873,6 +1950,19 @@ func (a *Agent) copyFileNoFollow(ctx context.Context, cacheRoot, srcPath, dstPat
 		return 0, "", err
 	}
 	return written, sha, nil
+}
+
+type writeErrTracker struct {
+	w     io.Writer
+	onErr func(error)
+}
+
+func (t *writeErrTracker) Write(p []byte) (int, error) {
+	n, err := t.w.Write(p)
+	if err != nil && t.onErr != nil {
+		t.onErr(err)
+	}
+	return n, err
 }
 
 func (a *Agent) handleLocalRegisterBatch(w http.ResponseWriter, r *http.Request) {
@@ -1926,10 +2016,12 @@ func (a *Agent) handleLocalRegisterBatch(w http.ResponseWriter, r *http.Request)
 			results[i].Error = "valid project_id ([A-Za-z0-9._-]) and local_path are required"
 			continue
 		}
-		if err := a.validateLocalRegisterPath(it.LocalPath); err != nil {
+		resolvedPath, err := a.validateLocalRegisterPath(it.LocalPath)
+		if err != nil {
 			results[i].Error = err.Error()
 			continue
 		}
+		it.LocalPath = resolvedPath
 		if !a.cfg.AllowsProject(it.ProjectID) {
 			results[i].Error = "project not allowed on this node"
 			continue
@@ -1957,7 +2049,11 @@ func (a *Agent) handleLocalRegisterBatch(w http.ResponseWriter, r *http.Request)
 			continue
 		}
 
-		cacheRoot, _, cAlarm, cErr := a.pickCacheDir(0)
+		cacheRoot, cAwaiting, cAlarm, cErr := a.pickCacheDir(0)
+		if cAwaiting {
+			results[i].Error = "dispatch node awaiting data disk selection in console"
+			continue
+		}
 		if cErr != nil || cAlarm {
 			a.triggerHeartbeat()
 			results[i].Error = "disk watermark exceeded on agent-a"

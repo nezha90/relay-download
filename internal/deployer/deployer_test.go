@@ -169,7 +169,6 @@ func (m *mockSSHServer) handleConn(nConn net.Conn, cfg *ssh.ServerConfig) {
 							if strings.Contains(cmd, path) && strings.Contains(cmd, dst) {
 								m.uploaded[dst] = b
 								delete(m.uploaded, path)
-								break
 							}
 						}
 					}

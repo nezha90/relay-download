@@ -1383,8 +1383,9 @@ ${custFormLine}  -F "filename=videos/sample.mp4" \\
   "${base}/local/v1/upload"`);
 
   setText('code-p-reg',
-`# 文件已在本机磁盘时零拷贝入队（mode: move=原子移入 | hardlink=保留源文件）
+`# 文件已在本机磁盘时零拷贝入队（mode: move=原子移入 | hardlink=保留源文件；需携带 local_token）
 curl -fsS -X POST \\
+  -H "X-Local-Token: <local_token>" \\
   -H "Content-Type: application/json" \\
   -d '{
     "project_id": "${proj}",${custJsonField}
@@ -1395,8 +1396,9 @@ curl -fsS -X POST \\
   "${base}/local/v1/register"`);
 
   setText('code-p-reg-batch',
-`# 批量零拷贝注册入队（单次最多 256 个文件，适合亿级海量文件）
+`# 批量零拷贝注册入队（单次最多 256 个文件，适合亿级海量文件；需携带 local_token）
 curl -fsS -X POST \\
+  -H "X-Local-Token: <local_token>" \\
   -H "Content-Type: application/json" \\
   -d '{
     "items": [
@@ -3325,14 +3327,12 @@ function computePreviewFairShares(projIds, diskSummary, manualWeights) {
   const manualIDs = [];
   const autoIDs = [];
   let manualSum = 0;
-  let manualDiskSum = 0;
   let autoDiskSum = 0;
   for (const pid of active) {
     const w = Number(manualWeights && manualWeights[pid]) || 0;
     if (w > 0) {
       manualIDs.push(pid);
       manualSum += w;
-      manualDiskSum += diskVal(pid);
     } else {
       autoIDs.push(pid);
       autoDiskSum += diskVal(pid);

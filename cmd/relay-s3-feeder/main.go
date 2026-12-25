@@ -534,7 +534,7 @@ func main() {
 				MaxIdleConns:          64,
 				MaxIdleConnsPerHost:   64,
 				IdleConnTimeout:       90 * time.Second,
-				ResponseHeaderTimeout: 30 * time.Second,
+				ResponseHeaderTimeout: 120 * time.Second, // allow slow HDD f.Sync() after multi-GB PUT before 200 OK
 				WriteBufferSize:       1 << 20,
 			},
 		},

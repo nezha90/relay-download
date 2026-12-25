@@ -106,8 +106,9 @@ func TestUpdaterBlocksCrossHostRedirectAndVerifiesExactVersion(t *testing.T) {
 		t.Fatalf("expected 0 requests to redirect target, got %d", evilHits.Load())
 	}
 
-	// 2. Binary whose -version matches component but mismatches target d.Version MUST be rejected!
-	wrongVerBin := []byte("#!/bin/sh\necho 'relay-agent-b v1.9.9 (darwin/arm64)'\n")
+	// 2. Binary whose -version matches component (and even prefix "v1.2.1" inside "v1.2.10")
+	//    but mismatches exact token d.Version MUST be rejected!
+	wrongVerBin := []byte("#!/bin/sh\necho 'relay-agent-b v1.2.10 (darwin/arm64)'\n")
 	sum := sha256.Sum256(wrongVerBin)
 	wrongVerSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		_, _ = w.Write(wrongVerBin)
@@ -123,7 +124,7 @@ func TestUpdaterBlocksCrossHostRedirectAndVerifiesExactVersion(t *testing.T) {
 		ExePath:     exePath,
 	})
 	err2 := u2.apply(context.Background(), protocol.UpgradeDirective{
-		Version:     "v2.0.0",
+		Version:     "v1.2.1",
 		DownloadURL: "/api/v1/releases/rel-2/download",
 		SHA256:      hex.EncodeToString(sum[:]),
 	})

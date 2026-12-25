@@ -214,7 +214,8 @@ func TestLocalRegisterAuthAndPathHardening(t *testing.T) {
 		}
 	}
 
-	// 3. AllowedRegisterDirs restricts registration strictly to configured directories.
+	// 3. AllowedRegisterDirs restricts registration strictly to configured directories,
+	//    AND directory symlinks inside AllowedRegisterDirs cannot escape to /etc or agent-a secrets!
 	allowedDir := filepath.Join(dir, "allowed")
 	if err := os.MkdirAll(allowedDir, 0o755); err != nil {
 		t.Fatal(err)
@@ -227,6 +228,36 @@ func TestLocalRegisterAuthAndPathHardening(t *testing.T) {
 	mux.ServeHTTP(recOutside, reqOutside)
 	if recOutside.Code != http.StatusForbidden {
 		t.Fatalf("expected 403 for path outside AllowedRegisterDirs, got %d body=%s", recOutside.Code, recOutside.Body.String())
+	}
+
+	// Directory symlink escape: allowed/escape-etc -> /etc, allowed/escape-data -> ag.cfg.DataDir
+	escEtc := filepath.Join(allowedDir, "escape-etc")
+	_ = os.Symlink("/etc", escEtc)
+	escData := filepath.Join(allowedDir, "escape-data")
+	_ = os.Symlink(ag.cfg.DataDir, escData)
+	for _, symPath := range []string{filepath.Join(escEtc, "hosts"), filepath.Join(escData, "agent-a.db")} {
+		sb, _ := json.Marshal(protocol.LocalRegisterReq{ProjectID: "p1", LocalPath: symPath, Filename: "x.bin", Mode: "hardlink"})
+		req := httptest.NewRequest(http.MethodPost, "http://127.0.0.1:18081/local/v1/register", bytes.NewReader(sb))
+		req.RemoteAddr = "127.0.0.1:54321"
+		req.Header.Set(protocol.HeaderLocalToken, "local-tok")
+		rec := httptest.NewRecorder()
+		mux.ServeHTTP(rec, req)
+		if rec.Code != http.StatusForbidden {
+			t.Fatalf("expected 403 for directory symlink traversal %q, got %d body=%s", symPath, rec.Code, rec.Body.String())
+		}
+	}
+
+	// 4. applyDiskConfig receiving already-active DataDir MUST NOT delete aged ready/*.dat files!
+	ag2, _ := newTestAgentAForHardening(t, false)
+	agedReady := filepath.Join(ag2.cfg.DataDir, "ready", "in-flight-register.dat")
+	if err := os.WriteFile(agedReady, []byte("staged-from-old-mtime-source"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	oldTime := time.Now().Add(-30 * time.Minute)
+	_ = os.Chtimes(agedReady, oldTime, oldTime)
+	ag2.applyDiskConfig([]string{ag2.cfg.DataDir}, nil, 1, 90)
+	if _, err := os.Stat(agedReady); err != nil {
+		t.Fatalf("applyDiskConfig must not treat already-active DataDir as newlyActivated and delete aged files: %v", err)
 	}
 }
 

@@ -881,12 +881,9 @@ func (c *AdaptiveController) EvaluateWithStreams(dt time.Duration, inFlight, str
 
 	// Currently in "probing" state: branch cleanly by direction (downward trim vs upward climb).
 	if c.probeDir < 0 {
-		// Keep post-trim cooldown strictly greater than upward reprobeEpochs (18 vs 6 normally;
-		// 24 vs 18 inside inSoftBand) so upward reprobe is never starved by downward trim.
-		postTrimCooldown := 18
-		if inSoftBand {
-			postTrimCooldown = 24
-		}
+		// Keep post-trim cooldown strictly greater than BOTH normal (6) and inSoftBand (18)
+		// upward reprobeEpochs so upward reprobe is never starved even across the 85% boundary.
+		const postTrimCooldown = 24
 		// Evaluate downward trim against BOTH raw epoch goodput and EWMA so EWMA inertia
 		// (55% prior-epoch carry-over) can never mask a -5%..-6% real speed loss and ratchet
 		// concurrency down repeatedly. When already saturating >=85% of soft ceiling (inSoftBand),

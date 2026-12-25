@@ -499,11 +499,10 @@ func (s *Server) isTrustedAdminRequest(r *http.Request) bool {
 
 func (s *Server) rateLimitProbePing(next http.HandlerFunc) http.HandlerFunc {
 	return func(w http.ResponseWriter, r *http.Request) {
-		key := strings.TrimSpace(r.Header.Get(protocol.HeaderNodeID))
-		if key == "" {
-			host, _ := parseRemoteIPPort(r.RemoteAddr)
-			key = "ip:" + host
-		}
+		// Key strictly on remote IP BEFORE authentication so spoofed X-Relay-Node-ID headers
+		// can neither bypass the limiter nor exhaust legitimate nodes' buckets.
+		host, _ := parseRemoteIPPort(r.RemoteAddr)
+		key := "ip:" + host
 		if !s.hub.AllowProbePing(key, time.Now().UTC()) {
 			w.Header().Set("Connection", "close")
 			w.Header().Set("Retry-After", "2")
@@ -1780,6 +1779,10 @@ func (s *Server) handleAdminGetNodeDisks(w http.ResponseWriter, r *http.Request)
 	node, err := s.store.GetNode(r.Context(), nodeID)
 	if err != nil {
 		if errors.Is(err, ErrNotFound) {
+			if !principal.IsAdmin() {
+				protocol.WriteError(w, http.StatusForbidden, "account not authorized to inspect this node")
+				return
+			}
 			protocol.WriteError(w, http.StatusNotFound, "node not found")
 			return
 		}
@@ -2073,7 +2076,12 @@ func (s *Server) handleAdminCreateNode(w http.ResponseWriter, r *http.Request) {
 			protocol.WriteError(w, http.StatusForbidden, "创建或修改分发节点需要超级管理员权限")
 			return
 		}
-		if existing, err := s.store.GetNode(r.Context(), req.ID); err == nil && existing != nil {
+		existing, err := s.store.GetNode(r.Context(), req.ID)
+		if err != nil && !errors.Is(err, ErrNotFound) {
+			protocol.WriteError(w, http.StatusInternalServerError, err.Error())
+			return
+		}
+		if err == nil && existing != nil {
 			protocol.WriteError(w, http.StatusForbidden, "覆写已有节点凭据需要超级管理员权限")
 			return
 		}
@@ -2086,7 +2094,12 @@ func (s *Server) handleAdminCreateNode(w http.ResponseWriter, r *http.Request) {
 		}
 		req.PublicAddr = ""
 		ownerAccID = principal.AccountID
-		if existing, err := s.store.GetNode(r.Context(), req.ID); err == nil && !principal.CanAccessNode(*existing) {
+		existing, err := s.store.GetNode(r.Context(), req.ID)
+		if err != nil && !errors.Is(err, ErrNotFound) {
+			protocol.WriteError(w, http.StatusInternalServerError, err.Error())
+			return
+		}
+		if err == nil && !principal.CanAccessNode(*existing) {
 			protocol.WriteError(w, http.StatusForbidden, "cannot overwrite an inaccessible node")
 			return
 		}
@@ -2491,15 +2504,19 @@ func (s *Server) handleAdminUpdateNode(w http.ResponseWriter, r *http.Request) {
 				return false, false, &httpAPIError{code: http.StatusBadRequest, msg: "net_profile_mode must be auto or locked"}
 			}
 			rec.NetProfileMode = nm
-			netConfigTouched = true
+			if nm != prevNetMode {
+				netConfigTouched = true
+			}
 		}
 		if req.NetProfile != "" {
 			np := protocol.NormalizeNetProfile(req.NetProfile)
 			if np == "" {
 				return false, false, &httpAPIError{code: http.StatusBadRequest, msg: "net_profile must be unknown, standard, high_rtt_lossy, cgnat_fragile, or constrained"}
 			}
+			if np != rec.NetProfile {
+				netConfigTouched = true
+			}
 			rec.NetProfile = np
-			netConfigTouched = true
 		} else if prevNetMode == protocol.NetProfileModeLocked && rec.NetProfileMode == protocol.NetProfileModeAuto {
 			// Unlocking locked -> auto without specifying a profile resets to unknown so
 			// live telemetry re-classifies cleanly instead of staying trapped in a prior lock.
@@ -2545,6 +2562,10 @@ func (s *Server) handleAdminUpdateNode(w http.ResponseWriter, r *http.Request) {
 	})
 	if err != nil {
 		if errors.Is(err, ErrNotFound) {
+			if !principal.IsAdmin() {
+				protocol.WriteError(w, http.StatusForbidden, "account not authorized to update this node")
+				return
+			}
 			protocol.WriteError(w, http.StatusNotFound, "node not found")
 			return
 		}
@@ -2584,6 +2605,10 @@ func (s *Server) handleAdminTriggerNodeProbe(w http.ResponseWriter, r *http.Requ
 	existing, err := s.store.GetNode(r.Context(), nodeID)
 	if err != nil {
 		if errors.Is(err, ErrNotFound) {
+			if !principal.IsAdmin() {
+				protocol.WriteError(w, http.StatusForbidden, "account not authorized to probe this node")
+				return
+			}
 			protocol.WriteError(w, http.StatusNotFound, "node not found")
 			return
 		}
@@ -2626,6 +2651,10 @@ func (s *Server) handleAdminDeleteNode(w http.ResponseWriter, r *http.Request) {
 	existing, err := s.store.GetNode(r.Context(), nodeID)
 	if err != nil {
 		if errors.Is(err, ErrNotFound) {
+			if !principal.IsAdmin() {
+				protocol.WriteError(w, http.StatusForbidden, "account not authorized to delete this node")
+				return
+			}
 			protocol.WriteError(w, http.StatusNotFound, "node not found")
 			return
 		}

@@ -449,4 +449,42 @@ func TestClassifyNetProfile_NegativeInvariantsProductionGroundTruth(t *testing.T
 	if idlePublic.Profile != NetProfileStandard {
 		t.Fatalf("idle clean public-IP node after 3s probe must classify as standard, got %+v", idlePublic)
 	}
+
+	// 5. Mitigated <160ms CGNAT receiver (port_span=1029, peak < 400 Mbps, RTT=80ms, 0% TLS timeouts)
+	//    MUST NOT oscillate to constrained (neither passively over 4 windows nor on a 3s active probe)!
+	cgnatLowRTT := NetProfileSnapshot{
+		Profile:           NetProfileCGNATFragile,
+		Mode:              NetProfileModeAuto,
+		EgressIP:          "36.34.5.129",
+		EgressPortSpan:    1029,
+		EgressPortSamples: 32,
+		SingleFlowP50MBps: 8.0,
+		SingleFlowSamples: 20,
+		HandshakeRTTP50Ms: 80.0,
+		LearnedPeakMbps:   280.0,
+		ActiveProtocol:    StreamProtoH1,
+	}
+	lowCur := cgnatLowRTT
+	for i := 1; i <= 4; i++ {
+		lowCur = ClassifyNetProfile(lowCur, NetObservation{
+			Now:               t0.Add(time.Duration(i*70) * time.Second),
+			EgressIP:          "36.34.5.129",
+			EgressPortSpan:    1029,
+			EgressPortSamples: 32,
+			Telemetry: &NetTelemetry{
+				TLSAttempts:       12,
+				TLSTimeouts:       0,
+				SingleFlowP50Bps:  8 << 20,
+				SingleFlowSamples: 20,
+				HandshakeRTTP50Ms: 80.0,
+				PeakGoodputMbps:   280.0,
+				ActiveProtocol:    StreamProtoH1,
+				ProbeCompleted:    i == 4, // 4th pass also tests active 3s probe!
+				ProbeNonce:        "p-low-rtt",
+			},
+		}, 1000)
+		if lowCur.Profile != NetProfileCGNATFragile {
+			t.Fatalf("mitigated <160ms CGNAT node must not oscillate to %s at window %d: %+v", lowCur.Profile, i, lowCur)
+		}
+	}
 }
