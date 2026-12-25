@@ -4149,8 +4149,8 @@ function openEditNodeProjectsModal(nodeId) {
   }
   syncNetProfileLockUI();
   const netBanner = document.getElementById('edit-net-profile-banner');
-  if (netBanner) {
-    const snap = node.net_snapshot || null;
+  const renderNetProfileBanner = (snap) => {
+    if (!netBanner) return;
     if (snap && (snap.diagnosis || snap.egress_ip)) {
       const info = netProfileLabel(snap.profile);
       const metrics = [];
@@ -4167,6 +4167,40 @@ function openEditNodeProjectsModal(nodeId) {
     } else {
       netBanner.classList.add('hidden');
     }
+  };
+  renderNetProfileBanner(node.net_snapshot || null);
+  const probeBtn = document.getElementById('btn-probe-node-net');
+  if (probeBtn) {
+    probeBtn.disabled = !node.online;
+    probeBtn.textContent = node.online ? '🔍 重新检测线路 (3s)' : '🔍 节点离线，暂不可探测';
+    probeBtn.onclick = async () => {
+      if (!node.online) return;
+      const targetId = node.id;
+      probeBtn.disabled = true;
+      probeBtn.textContent = '⏳ 正在下发 3 秒轻探测...';
+      try {
+        await api(`/api/v1/admin/nodes/${encodeURIComponent(targetId)}/probe`, { method: 'POST' });
+        showToast('已下发 3 秒轻探测，约 4 秒后自动刷新线路画像', 'success');
+        probeBtn.textContent = '⏳ 探测进行中 (约 4 秒)...';
+        setTimeout(async () => {
+          try {
+            await loadNodes();
+          } catch (_) {}
+          if (form.elements.node_id && form.elements.node_id.value === targetId) {
+            const fresh = cachedNodes.find(x => x.id === targetId);
+            if (fresh) renderNetProfileBanner(fresh.net_snapshot || null);
+            probeBtn.disabled = !(fresh && fresh.online);
+            probeBtn.textContent = (fresh && fresh.online) ? '🔍 重新检测线路 (3s)' : '🔍 节点离线，暂不可探测';
+          }
+        }, 4500);
+      } catch (err) {
+        showToast(`触发线路检测失败: ${err.message}`, 'error');
+        if (form.elements.node_id && form.elements.node_id.value === targetId) {
+          probeBtn.disabled = false;
+          probeBtn.textContent = '🔍 重新检测线路 (3s)';
+        }
+      }
+    };
   }
   const liveBanner = document.getElementById('edit-adaptive-live-banner');
   if (liveBanner) {

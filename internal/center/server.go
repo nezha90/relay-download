@@ -390,6 +390,7 @@ func (s *Server) routes() http.Handler {
 	mux.HandleFunc("POST /api/v1/b/heartbeat", s.requireNode(protocol.RoleAgentB, s.handleBHeartbeat))
 	mux.HandleFunc("GET /api/v1/b/events", s.requireNode(protocol.RoleAgentB, s.handleBEventsSSE))
 	mux.HandleFunc("GET /api/v1/b/discover", s.requireNode(protocol.RoleAgentB, s.handleBDiscover))
+	mux.HandleFunc("GET /api/v1/b/probe/ping", s.requireNode(protocol.RoleAgentB, s.handleBProbePing))
 
 	// Shared node release download (Agent A or B pulls its own role's binary over TLS 1.3)
 	mux.HandleFunc("GET /api/v1/releases/{id}/download", s.requireNode("", s.handleNodeDownloadRelease))
@@ -425,6 +426,7 @@ func (s *Server) registerAdminRoutes(mux *http.ServeMux, wrapConsole, wrapAdmin,
 	mux.HandleFunc("GET /api/v1/admin/nodes/{id}/disks", wrapConsole(s.handleAdminGetNodeDisks))
 	mux.HandleFunc("POST /api/v1/admin/nodes", wrapConsole(s.handleAdminCreateNode))
 	mux.HandleFunc("PUT /api/v1/admin/nodes/{id}", wrapConsole(s.handleAdminUpdateNode))
+	mux.HandleFunc("POST /api/v1/admin/nodes/{id}/probe", wrapConsole(s.handleAdminTriggerNodeProbe))
 	mux.HandleFunc("DELETE /api/v1/admin/nodes/{id}", wrapConsole(s.handleAdminDeleteNode))
 	mux.HandleFunc("GET /api/v1/admin/stats/intervals", wrapConsole(s.handleAdminIntervalStats))
 	mux.HandleFunc("GET /api/v1/admin/stats/daily", wrapConsole(s.handleAdminDailyStats))
@@ -809,6 +811,10 @@ func (s *Server) handleBHeartbeat(w http.ResponseWriter, r *http.Request, node *
 	} else {
 		dirWeights = cloneIntMap(node.ProjectWeights)
 	}
+	netPolicy := protocol.BuildNetPolicy(netSnap, maxConc, node.NetStreamProtocol)
+	if nonce := s.hub.ActiveBProbeNonce(node.ID); nonce != "" {
+		netPolicy.ProbeNonce = nonce
+	}
 	targetBW := node.EffectiveTargetBandwidthMbps()
 	dir := &protocol.ReceiverDirective{
 		Paused:              effPaused,
@@ -829,7 +835,7 @@ func (s *Server) handleBHeartbeat(w http.ResponseWriter, r *http.Request, node *
 		SuggestedStreamCap:  suggestedStreamCap,
 		RateLimitMBps:       rateLimitMBps,
 		TargetBandwidthMbps: &targetBW,
-		NetPolicy:           protocol.BuildNetPolicy(netSnap, maxConc, node.NetStreamProtocol),
+		NetPolicy:           netPolicy,
 	}
 	if restricted {
 		dir.ProjectMode = "selected"
@@ -838,6 +844,21 @@ func (s *Server) handleBHeartbeat(w http.ResponseWriter, r *http.Request, node *
 	}
 	hbResp.Directive = dir
 	protocol.WriteJSON(w, http.StatusOK, hbResp)
+}
+
+// handleBProbePing serves lightweight 3-second active network probe pings from agent-b.
+// Forces Connection: close so each ping allocates a fresh ephemeral port on the receiver's
+// NAT/CGNAT gateway and feeds Center's 32-slot egress port-span ring with zero DB writes.
+func (s *Server) handleBProbePing(w http.ResponseWriter, r *http.Request, node *StoredNode) {
+	ip, port := parseRemoteIPPort(r.RemoteAddr)
+	s.hub.RecordBEgress(node.ID, r.RemoteAddr)
+	w.Header().Set("Connection", "close")
+	w.Header().Set("Cache-Control", "no-store")
+	protocol.WriteJSON(w, http.StatusOK, map[string]any{
+		"client_ip":   ip,
+		"client_port": port,
+		"ts_ms":       time.Now().UTC().UnixMilli(),
+	})
 }
 
 func (s *Server) handleBEventsSSE(w http.ResponseWriter, r *http.Request, node *StoredNode) {
@@ -2412,6 +2433,51 @@ func (s *Server) handleAdminUpdateNode(w http.ResponseWriter, r *http.Request) {
 		respRec.DiskProjects = filterDiskProjects(rec.DiskProjects, principal.AllowsProject)
 	}
 	protocol.WriteJSON(w, http.StatusOK, respRec)
+}
+
+// handleAdminTriggerNodeProbe schedules a one-shot 3-second active network line probe on a
+// receiver node (accessible to both admin and the owning customer, rate-limited to 1/60s).
+func (s *Server) handleAdminTriggerNodeProbe(w http.ResponseWriter, r *http.Request) {
+	principal := principalFromRequest(r)
+	nodeID := strings.TrimSpace(r.PathValue("id"))
+	existing, err := s.store.GetNode(r.Context(), nodeID)
+	if err != nil {
+		if errors.Is(err, ErrNotFound) {
+			protocol.WriteError(w, http.StatusNotFound, "node not found")
+			return
+		}
+		protocol.WriteError(w, http.StatusInternalServerError, err.Error())
+		return
+	}
+	if !principal.CanAccessNode(*existing) {
+		protocol.WriteError(w, http.StatusForbidden, "account not authorized to probe this node")
+		return
+	}
+	if existing.Role != protocol.RoleAgentB {
+		protocol.WriteError(w, http.StatusBadRequest, "network line probe is only supported on receiver (agent_b) nodes")
+		return
+	}
+	_, bSnap := s.hub.Snapshot()
+	st, online := bSnap[existing.ID]
+	if !online || !s.hub.IsOnline(st.LastSeen) {
+		protocol.WriteError(w, http.StatusConflict, "receiver node is offline")
+		return
+	}
+	nonce, retryAfter, ok := s.hub.TriggerBProbe(existing.ID, time.Now().UTC())
+	if !ok {
+		sec := int(math.Ceil(retryAfter.Seconds()))
+		if sec < 1 {
+			sec = 1
+		}
+		w.Header().Set("Retry-After", strconv.Itoa(sec))
+		protocol.WriteError(w, http.StatusTooManyRequests, fmt.Sprintf("probe cooldown active; retry in %ds", sec))
+		return
+	}
+	protocol.WriteJSON(w, http.StatusOK, map[string]any{
+		"node_id":     existing.ID,
+		"probe_nonce": nonce,
+		"status":      "queued",
+	})
 }
 
 func (s *Server) handleAdminDeleteNode(w http.ResponseWriter, r *http.Request) {

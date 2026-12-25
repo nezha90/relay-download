@@ -101,6 +101,8 @@ type bNetState struct {
 	portPos       int
 	snap          *protocol.NetProfileSnapshot
 	lastPersisted time.Time
+	probeNonce    string
+	lastProbeAt   time.Time
 }
 
 // Hub maintains purely in-memory live availability and B wakeup SSE subscribers.
@@ -264,6 +266,14 @@ func (h *Hub) ProcessBNetTelemetry(node *StoredNode, remoteAddr string, tel *pro
 	copySnap := next
 	st.snap = &copySnap
 
+	if tel != nil && tel.ProbeCompleted && st.probeNonce != "" {
+		// Clear pending operator probe nonce only when the completed probe matches (or legacy empty nonce),
+		// so a stale completion can never wipe a newer operator re-detect request.
+		if tel.ProbeNonce == "" || tel.ProbeNonce == st.probeNonce {
+			st.probeNonce = ""
+		}
+	}
+
 	changed := ipChanged || prev.Profile != next.Profile || prev.LearnedSweetSpot != next.LearnedSweetSpot ||
 		(tel != nil && tel.ProbeCompleted)
 	shouldPersist := changed || st.lastPersisted.IsZero() || now.Sub(st.lastPersisted) >= 60*time.Second
@@ -271,6 +281,49 @@ func (h *Hub) ProcessBNetTelemetry(node *StoredNode, remoteAddr string, tel *pro
 		st.lastPersisted = now
 	}
 	return next, shouldPersist
+}
+
+const probeTriggerCooldown = 60 * time.Second
+
+// TriggerBProbe schedules a one-shot 3-second active network probe on receiver nodeID,
+// enforcing a 60-second per-node cooldown to prevent probe storms.
+func (h *Hub) TriggerBProbe(nodeID string, now time.Time) (nonce string, retryAfter time.Duration, ok bool) {
+	if now.IsZero() {
+		now = time.Now().UTC()
+	}
+	h.netMu.Lock()
+	defer h.netMu.Unlock()
+	if h.bNet == nil {
+		h.bNet = make(map[string]*bNetState)
+	}
+	st, exists := h.bNet[nodeID]
+	if !exists {
+		st = &bNetState{}
+		h.bNet[nodeID] = st
+	}
+	if !st.lastProbeAt.IsZero() {
+		elapsed := now.Sub(st.lastProbeAt)
+		if elapsed < probeTriggerCooldown {
+			return "", probeTriggerCooldown - elapsed, false
+		}
+	}
+	nonce = "p-" + strconv.FormatInt(now.UnixNano(), 10)
+	if nonce == st.probeNonce {
+		nonce = nonce + "-1"
+	}
+	st.probeNonce = nonce
+	st.lastProbeAt = now
+	return nonce, 0, true
+}
+
+// ActiveBProbeNonce returns any pending operator-requested probe nonce for nodeID.
+func (h *Hub) ActiveBProbeNonce(nodeID string) string {
+	h.netMu.Lock()
+	defer h.netMu.Unlock()
+	if st, ok := h.bNet[nodeID]; ok {
+		return st.probeNonce
+	}
+	return ""
 }
 
 // GetBNetSnapshot returns the latest in-memory network profile snapshot for a receiver node.
@@ -566,6 +619,9 @@ func (h *Hub) RemoveNode(nodeID string) {
 	delete(h.aNodes, nodeID)
 	delete(h.bNodes, nodeID)
 	h.mu.Unlock()
+	h.netMu.Lock()
+	delete(h.bNet, nodeID)
+	h.netMu.Unlock()
 	h.DisconnectSSE(nodeID)
 }
 

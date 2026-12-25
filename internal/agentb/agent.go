@@ -169,8 +169,13 @@ type Agent struct {
 	UpgradeRestartHook func(targetVersion string)
 
 	runMu     sync.Mutex
+	runCtx    context.Context
 	runCancel context.CancelFunc
-	commitMu  sync.Mutex
+	probeMu         sync.Mutex
+	probeInFlight   bool
+	lastProbeNonce  string
+	lastAutoProbeAt time.Time
+	commitMu        sync.Mutex
 	wg        sync.WaitGroup
 	bgWG      sync.WaitGroup
 }
@@ -879,6 +884,7 @@ func (a *Agent) Start(ctx context.Context) error {
 
 	runCtx, runCancel := context.WithCancel(ctx)
 	a.runMu.Lock()
+	a.runCtx = runCtx
 	a.runCancel = runCancel
 	a.runMu.Unlock()
 
@@ -886,6 +892,9 @@ func (a *Agent) Start(ctx context.Context) error {
 		runCancel()
 		a.bgWG.Wait()
 		a.wg.Wait()
+		a.runMu.Lock()
+		a.runCtx = nil
+		a.runMu.Unlock()
 		// Best-effort final flush of already-landed ACKs on graceful shutdown.
 		flCtx, flCancel := context.WithTimeout(context.Background(), 3*time.Second)
 		a.flushPendingAcks(flCtx)
@@ -1615,6 +1624,7 @@ func (a *Agent) applyDirective(dir *protocol.ReceiverDirective, legacyAllowed []
 			a.adaptive.ApplyNetPolicy(dir.NetPolicy)
 		}
 		a.applyNetPolicy(dir.NetPolicy)
+		a.maybeStartActiveProbe(dir.NetPolicy)
 	}
 
 	if scopeChanged || policyChanged {
@@ -1656,9 +1666,10 @@ func (a *Agent) adaptiveLoop(ctx context.Context) {
 	prevLimit := a.adaptive.Snapshot().EffectiveConcurrent
 	prevState := a.adaptive.Snapshot().State
 	var (
-		sumInFlight int
-		samples     int
-		lastEval    = time.Now()
+		sumInFlight       int
+		sumStreamInFlight int
+		samples           int
+		lastEval          = time.Now()
 	)
 	for {
 		select {
@@ -1667,25 +1678,35 @@ func (a *Agent) adaptiveLoop(ctx context.Context) {
 		case now := <-ticker.C:
 			if a.paused.Load() || a.awaitingDisk() {
 				sumInFlight = 0
+				sumStreamInFlight = 0
 				samples = 0
 				lastEval = now
 				continue
 			}
 			sumInFlight += a.workGate.InFlight()
+			if a.streamGate != nil {
+				sumStreamInFlight += a.streamGate.InFlight()
+			}
 			samples++
 			if now.Sub(lastEval) < evalInterval {
 				continue
 			}
 			dt := now.Sub(lastEval)
 			windowInFlight := a.workGate.InFlight()
+			windowStreamInFlight := 0
+			if a.streamGate != nil {
+				windowStreamInFlight = a.streamGate.InFlight()
+			}
 			if samples > 0 {
 				windowInFlight = (sumInFlight + samples/2) / samples
+				windowStreamInFlight = (sumStreamInFlight + samples/2) / samples
 			}
 			sumInFlight = 0
+			sumStreamInFlight = 0
 			samples = 0
 			lastEval = now
 
-			snap := a.adaptive.Evaluate(dt, windowInFlight, a.pendingAckCount.Load())
+			snap := a.adaptive.EvaluateWithStreams(dt, windowInFlight, windowStreamInFlight, a.pendingAckCount.Load())
 			if snap.EffectiveConcurrent != prevLimit || snap.State != prevState {
 				if a.logger != nil {
 					a.logger.Info("adaptive concurrency adjusted",
@@ -4288,6 +4309,9 @@ func (a *Agent) sendHeartbeat(ctx context.Context) {
 	hbResp, ok := a.postHeartbeat(ctx, u, body)
 	if !ok {
 		return
+	}
+	if netTel != nil && netTel.ProbeCompleted && a.netTracker != nil {
+		a.netTracker.AckProbeCompleted(netTel.ProbeNonce)
 	}
 	a.setPaused(hbResp.Paused || (hbResp.Directive != nil && hbResp.Directive.Paused))
 	a.applyDirective(hbResp.Directive, hbResp.AllowedProjects)

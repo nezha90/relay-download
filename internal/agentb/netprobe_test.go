@@ -5,8 +5,10 @@ import (
 	"crypto/tls"
 	"errors"
 	"net/http"
+	"net/http/httptest"
 	"path/filepath"
 	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -270,4 +272,142 @@ func TestAgentApplyNetPolicyHotSwitchAndAntiFlapDwell(t *testing.T) {
 		t.Fatalf("un-pinning locked stream protocol must bypass dwell immediately, got %q", ag.activeStreamProtocol())
 	}
 	_ = tls.VersionTLS13
+}
+
+func TestActiveProbePingsDedupPreservesCrossBorderRTTAndAcksDurably(t *testing.T) {
+	dir := t.TempDir()
+	caCert := filepath.Join(dir, "ca.crt")
+	caKey := filepath.Join(dir, "ca.key")
+	if err := pki.InitCA(caCert, caKey, "probe-ca", 365); err != nil {
+		t.Fatalf("InitCA: %v", err)
+	}
+	srvCert := filepath.Join(dir, "srv.crt")
+	srvKey := filepath.Join(dir, "srv.key")
+	if err := pki.IssueCert(caCert, caKey, srvCert, srvKey, "center", []string{"127.0.0.1"}, nil, 365); err != nil {
+		t.Fatalf("IssueCert: %v", err)
+	}
+	tlsCfg, err := pki.ServerTLSConfig(srvCert, srvKey)
+	if err != nil {
+		t.Fatalf("ServerTLSConfig: %v", err)
+	}
+
+	var pingCount atomic.Int32
+	srv := httptest.NewUnstartedServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path == "/api/v1/b/probe/ping" {
+			pingCount.Add(1)
+			w.Header().Set("Connection", "close")
+			w.WriteHeader(http.StatusOK)
+			_, _ = w.Write([]byte(`{"client_ip":"127.0.0.1","client_port":12345}`))
+			return
+		}
+		w.WriteHeader(http.StatusNotFound)
+	}))
+	srv.TLS = tlsCfg
+	srv.StartTLS()
+	defer srv.Close()
+
+	// Speed up test pacing cleanly.
+	oldCount, oldInterval := probePingCount, probePingInterval
+	probePingCount = 6
+	probePingInterval = 5 * time.Millisecond
+	defer func() {
+		probePingCount = oldCount
+		probePingInterval = oldInterval
+	}()
+
+	cfg := &Config{
+		NodeID:         "b-probe",
+		CenterURL:      srv.URL,
+		CenterToken:    "tok",
+		CACert:         caCert,
+		StorageDirs:    []string{filepath.Join(dir, "disk1")},
+		StateDir:       filepath.Join(dir, "state"),
+		MaxConcurrent:  32,
+		StreamProtocol: "h1",
+	}
+	ag, err := New(cfg, nil)
+	if err != nil {
+		t.Fatalf("New: %v", err)
+	}
+	defer ag.store.Close()
+
+	// Pre-seed cross-border dispatch RTT (310ms): domestic Center probe MUST NOT pollute it!
+	ag.netTracker.RecordTLSHandshake(time.Now(), 310*time.Millisecond, nil, false)
+
+	runCtx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	ag.runMu.Lock()
+	ag.runCtx = runCtx
+	ag.runMu.Unlock()
+
+	// Concurrent triggers with same nonce must dedupe to exactly 1 probe run (6 pings total).
+	pol := &protocol.NetPolicy{Profile: protocol.NetProfileStandard, ProbeNonce: "p-100"}
+	ag.maybeStartActiveProbe(pol)
+	ag.maybeStartActiveProbe(pol)
+	ag.bgWG.Wait()
+
+	if got := pingCount.Load(); got != 6 {
+		t.Fatalf("expected exactly 6 deduped probe pings, got %d", got)
+	}
+
+	// ProbeCompleted must remain armed across multiple Snapshots until AckProbeCompleted!
+	snap1 := ag.netTracker.Snapshot(time.Now(), 0, 16, 0, "cruising", protocol.StreamProtoH1)
+	snap2 := ag.netTracker.Snapshot(time.Now(), 0, 16, 0, "cruising", protocol.StreamProtoH1)
+	if !snap1.ProbeCompleted || snap1.ProbeNonce != "p-100" || !snap2.ProbeCompleted {
+		t.Fatalf("ProbeCompleted must stay armed until heartbeat ACK: snap1=%+v snap2=%+v", snap1, snap2)
+	}
+	if snap1.HandshakeRTTP50Ms < 250 {
+		t.Fatalf("domestic Center probe polluted cross-border RTT: got %.1fms, want ~310ms", snap1.HandshakeRTTP50Ms)
+	}
+	if snap1.TLSAttempts < 7 {
+		t.Fatalf("expected 1 pre-seeded + 6 probe TLS attempts >= 7, got %d", snap1.TLSAttempts)
+	}
+
+	ag.netTracker.AckProbeCompleted("p-100")
+	snap3 := ag.netTracker.Snapshot(time.Now(), 0, 16, 0, "cruising", protocol.StreamProtoH1)
+	if snap3.ProbeCompleted || snap3.ProbeNonce != "" {
+		t.Fatalf("expected AckProbeCompleted to clear probe flag, got %+v", snap3)
+	}
+}
+
+func TestAdaptiveUpwardProbeSymmetryLargeFileErrorAndStreamUtil(t *testing.T) {
+	// 1. Reproduce live b-nas5sf / nas3sf EWMA-inertia upward probe trap:
+	//    conc=32 at 30 MiB/s probes up to 39 and gains +4% raw (31.2 MiB/s), where
+	//    0.45-weighted EWMA only moves +1.8% (< 2%!). Symmetrical raw-goodput check
+	//    MUST accept the gain and keep climbing instead of snapping back to 32 forever!
+	wg := NewDynamicGate(200)
+	sg := NewDynamicGate(200)
+	ac := NewAdaptiveController(protocol.ConcurrencyAuto, 200, 200, 64, wg, sg)
+	ac.Configure(protocol.ConcurrencyAuto, 0, 0, 1000, 0)
+	ac.ApplyWarmStartOnce(32)
+
+	ac.RecordBytes(300 << 20) // 30 MiB/s baseline -> probes 32 -> 38
+	s1 := ac.Evaluate(10*time.Second, 32, 0)
+	if s1.EffectiveConcurrent <= 32 {
+		t.Fatalf("expected upward probe from 32, got %+v", s1)
+	}
+	// +4% raw goodput (31.2 MiB/s): EWMA is 0.45*31.2 + 0.55*30 = 30.54 (+1.8% < 2.0%),
+	// yet raw goodput genuinely grew +4% >= 2.5% -> MUST keep climbing!
+	ac.RecordBytes(312 << 20)
+	s2 := ac.Evaluate(10*time.Second, s1.EffectiveConcurrent, 0)
+	if s2.EffectiveConcurrent <= s1.EffectiveConcurrent || s2.State != "probing" {
+		t.Fatalf("EWMA inertia must not reject genuine +4%% raw upward gain: s1=%+v s2=%+v", s1, s2)
+	}
+
+	// 2. Large-file completed==0 with 100 MiB/s throughput + 16 transient chunk retries
+	//    MUST NOT trigger false error-storm backoff (effCompleted = 1000MiB/4MiB = 250)!
+	ac.RecordBytes(1000 << 20)
+	for i := 0; i < 16; i++ {
+		ac.RecordError()
+	}
+	s3 := ac.EvaluateWithStreams(10*time.Second, 2, s2.EffectiveStreams, 0)
+	if s3.State == "backoff" {
+		t.Fatalf("100 MiB/s large-file transfer with completed=0 must not false-trigger error storm: %+v", s3)
+	}
+
+	// 3. Stream-level utilization (only 2 huge files in workGate, but full streamGate!)
+	//    must NOT be treated as under-utilized idle queue!
+	if s3.EffectiveConcurrent <= s2.EffectiveConcurrent {
+		t.Fatalf("full streamGate utilization with 2 huge files should still probe upward: s2=%+v s3=%+v", s2, s3)
+	}
 }

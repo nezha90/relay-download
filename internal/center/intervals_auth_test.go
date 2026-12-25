@@ -962,3 +962,176 @@ func TestNetStreamProtocolOverrideValidationAndHeartbeatPersistence(t *testing.T
 		t.Fatalf("expected persisted ActiveProtocol=h2_pooled, got %+v", rec.NetSnapshot)
 	}
 }
+
+func TestActiveProbeEndpointsAuthCooldownPortSpanAndNonceMatching(t *testing.T) {
+	dir := t.TempDir()
+	caCert := filepath.Join(dir, "ca.crt")
+	caKey := filepath.Join(dir, "ca.key")
+	if err := pki.InitCA(caCert, caKey, "Test CA", 365); err != nil {
+		t.Fatalf("InitCA: %v", err)
+	}
+	srvCert := filepath.Join(dir, "center.crt")
+	srvKey := filepath.Join(dir, "center.key")
+	if err := pki.IssueCert(caCert, caKey, srvCert, srvKey, "center", []string{"127.0.0.1"}, nil, 365); err != nil {
+		t.Fatalf("IssueCert: %v", err)
+	}
+	srv, err := New(&Config{
+		Listen:       "127.0.0.1:0",
+		TLSCert:      srvCert,
+		TLSKey:       srvKey,
+		CACert:       caCert,
+		DBPath:       filepath.Join(dir, "center.db"),
+		ReleasesDir:  filepath.Join(dir, "releases"),
+		JWTSecret:    "jwt-secret",
+		CenterSecret: "center-secret",
+		AdminToken:   "adm-tok",
+	}, nil)
+	if err != nil {
+		t.Fatalf("New: %v", err)
+	}
+	defer srv.Shutdown(context.Background())
+	h := srv.routes()
+
+	// Create two customer accounts and one B-node owned by cust-a plus one A-node.
+	mkAcc := func(id string) string {
+		r := httptest.NewRequest(http.MethodPost, "/api/v1/admin/accounts", strings.NewReader(`{"id":"`+id+`","name":"`+id+`","role":"customer","projects":["p1"]}`))
+		r.Header.Set(protocol.HeaderAdminToken, "adm-tok")
+		w := httptest.NewRecorder()
+		h.ServeHTTP(w, r)
+		if w.Code != http.StatusOK {
+			t.Fatalf("create account %s: %d %s", id, w.Code, w.Body.String())
+		}
+		var out struct{ Token string `json:"token"` }
+		_ = json.Unmarshal(w.Body.Bytes(), &out)
+		return out.Token
+	}
+	tokCustA := mkAcc("cust-a")
+	tokCustB := mkAcc("cust-b")
+
+	mkNode := func(body string) string {
+		r := httptest.NewRequest(http.MethodPost, "/api/v1/admin/nodes", strings.NewReader(body))
+		r.Header.Set(protocol.HeaderAdminToken, "adm-tok")
+		w := httptest.NewRecorder()
+		h.ServeHTTP(w, r)
+		if w.Code != http.StatusOK {
+			t.Fatalf("create node: %d %s", w.Code, w.Body.String())
+		}
+		var out struct{ Token string `json:"token"` }
+		_ = json.Unmarshal(w.Body.Bytes(), &out)
+		return out.Token
+	}
+	bTok := mkNode(`{"id":"rx-probe","name":"RX Probe","role":"agent_b","owner_account_id":"cust-a","projects":["p1"]}`)
+	aTok := mkNode(`{"id":"tx-probe","name":"TX Probe","role":"agent_a","public_addr":"https://127.0.0.1:8443","projects":["p1"]}`)
+
+	// 1. Offline B-node -> 409 Conflict; A-node -> 400 Bad Request; unknown -> 404 Not Found.
+	for _, tc := range []struct {
+		id   string
+		want int
+	}{
+		{"no-such-node", http.StatusNotFound},
+		{"tx-probe", http.StatusBadRequest},
+		{"rx-probe", http.StatusConflict},
+	} {
+		r := httptest.NewRequest(http.MethodPost, "/api/v1/admin/nodes/"+tc.id+"/probe", nil)
+		r.Header.Set(protocol.HeaderAdminToken, "adm-tok")
+		w := httptest.NewRecorder()
+		h.ServeHTTP(w, r)
+		if w.Code != tc.want {
+			t.Fatalf("probe %s: got %d want %d (%s)", tc.id, w.Code, tc.want, w.Body.String())
+		}
+	}
+
+	// Bring rx-probe online via heartbeat.
+	hb := httptest.NewRequest(http.MethodPost, "/api/v1/b/heartbeat", strings.NewReader(`{"node_id":"rx-probe","projects":["p1"]}`))
+	hb.RemoteAddr = "36.34.5.128:18000"
+	hb.Header.Set(protocol.HeaderNodeID, "rx-probe")
+	hb.Header.Set(protocol.HeaderNodeToken, bTok)
+	hbW := httptest.NewRecorder()
+	h.ServeHTTP(hbW, hb)
+	if hbW.Code != http.StatusOK {
+		t.Fatalf("heartbeat failed: %d", hbW.Code)
+	}
+
+	// 2. Cross-tenant Customer B MUST get 403 Forbidden.
+	forb := httptest.NewRequest(http.MethodPost, "/api/v1/admin/nodes/rx-probe/probe", nil)
+	forb.Header.Set(protocol.HeaderAdminToken, tokCustB)
+	forbW := httptest.NewRecorder()
+	h.ServeHTTP(forbW, forb)
+	if forbW.Code != http.StatusForbidden {
+		t.Fatalf("cross-tenant probe expected 403, got %d", forbW.Code)
+	}
+
+	// 3. Owning Customer A MUST get 200 OK with probe_nonce, and immediate 2nd trigger MUST get 429!
+	okReq := httptest.NewRequest(http.MethodPost, "/api/v1/admin/nodes/rx-probe/probe", nil)
+	okReq.Header.Set(protocol.HeaderAdminToken, tokCustA)
+	okW := httptest.NewRecorder()
+	h.ServeHTTP(okW, okReq)
+	if okW.Code != http.StatusOK {
+		t.Fatalf("owning customer probe expected 200, got %d %s", okW.Code, okW.Body.String())
+	}
+	var pResp struct {
+		ProbeNonce string `json:"probe_nonce"`
+	}
+	_ = json.Unmarshal(okW.Body.Bytes(), &pResp)
+	if pResp.ProbeNonce == "" {
+		t.Fatalf("expected non-empty probe_nonce")
+	}
+
+	dupReq := httptest.NewRequest(http.MethodPost, "/api/v1/admin/nodes/rx-probe/probe", nil)
+	dupReq.Header.Set(protocol.HeaderAdminToken, "adm-tok")
+	dupW := httptest.NewRecorder()
+	h.ServeHTTP(dupW, dupReq)
+	if dupW.Code != http.StatusTooManyRequests || dupW.Header().Get("Retry-After") == "" {
+		t.Fatalf("2nd probe inside 60s cooldown expected 429 + Retry-After, got %d (%s)", dupW.Code, dupW.Header().Get("Retry-After"))
+	}
+
+	// 4. GET /api/v1/b/probe/ping rejects agent_a (401), accepts agent_b with Connection: close,
+	//    and accumulates 12 distinct ports into egress port-span ring.
+	badPing := httptest.NewRequest(http.MethodGet, "/api/v1/b/probe/ping", nil)
+	badPing.Header.Set(protocol.HeaderNodeID, "tx-probe")
+	badPing.Header.Set(protocol.HeaderNodeToken, aTok)
+	badPingW := httptest.NewRecorder()
+	h.ServeHTTP(badPingW, badPing)
+	if badPingW.Code != http.StatusUnauthorized {
+		t.Fatalf("agent_a calling /b/probe/ping expected 401, got %d", badPingW.Code)
+	}
+	for i := 1; i <= 12; i++ {
+		pr := httptest.NewRequest(http.MethodGet, "/api/v1/b/probe/ping", nil)
+		pr.RemoteAddr = fmt.Sprintf("36.34.5.128:%d", 18000+i*100)
+		pr.Header.Set(protocol.HeaderNodeID, "rx-probe")
+		pr.Header.Set(protocol.HeaderNodeToken, bTok)
+		pw := httptest.NewRecorder()
+		h.ServeHTTP(pw, pr)
+		if pw.Code != http.StatusOK || pw.Header().Get("Connection") != "close" {
+			t.Fatalf("probe ping %d failed: code=%d conn=%q", i, pw.Code, pw.Header().Get("Connection"))
+		}
+	}
+
+	// 5. Stale ProbeNonce completion MUST NOT clear active nonce; matching ProbeNonce MUST clear it!
+	hbStale := httptest.NewRequest(http.MethodPost, "/api/v1/b/heartbeat", strings.NewReader(`{"node_id":"rx-probe","projects":["p1"],"net_telemetry":{"probe_completed":true,"probe_nonce":"stale-nonce","tls_attempts":12,"tls_timeouts":3,"tls_timeout_pct":25}}`))
+	hbStale.RemoteAddr = "36.34.5.128:18050"
+	hbStale.Header.Set(protocol.HeaderNodeID, "rx-probe")
+	hbStale.Header.Set(protocol.HeaderNodeToken, bTok)
+	hbStaleW := httptest.NewRecorder()
+	h.ServeHTTP(hbStaleW, hbStale)
+	var staleResp protocol.HeartbeatResp
+	_ = json.Unmarshal(hbStaleW.Body.Bytes(), &staleResp)
+	if staleResp.Directive == nil || staleResp.Directive.NetPolicy == nil || staleResp.Directive.NetPolicy.ProbeNonce != pResp.ProbeNonce {
+		t.Fatalf("stale probe nonce must not clear active probe nonce %q: got %+v", pResp.ProbeNonce, staleResp.Directive)
+	}
+
+	hbMatch := httptest.NewRequest(http.MethodPost, "/api/v1/b/heartbeat", strings.NewReader(`{"node_id":"rx-probe","projects":["p1"],"net_telemetry":{"probe_completed":true,"probe_nonce":"`+pResp.ProbeNonce+`","tls_attempts":12,"tls_timeouts":3,"tls_timeout_pct":25}}`))
+	hbMatch.RemoteAddr = "36.34.5.128:18060"
+	hbMatch.Header.Set(protocol.HeaderNodeID, "rx-probe")
+	hbMatch.Header.Set(protocol.HeaderNodeToken, bTok)
+	hbMatchW := httptest.NewRecorder()
+	h.ServeHTTP(hbMatchW, hbMatch)
+	var matchResp protocol.HeartbeatResp
+	_ = json.Unmarshal(hbMatchW.Body.Bytes(), &matchResp)
+	if matchResp.Directive == nil || matchResp.Directive.NetPolicy == nil || matchResp.Directive.NetPolicy.ProbeNonce != "" {
+		t.Fatalf("matching probe nonce must clear pending nonce, got %+v", matchResp.Directive)
+	}
+	if matchResp.Directive.NetPolicy.Profile != protocol.NetProfileCGNATFragile || matchResp.Directive.NetPolicy.StreamProtocol != protocol.StreamProtoH2Pooled {
+		t.Fatalf("expected 3s active probe to immediately classify cgnat_fragile -> h2_pooled, got %+v", matchResp.Directive.NetPolicy)
+	}
+}

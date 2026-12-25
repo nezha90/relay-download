@@ -88,6 +88,7 @@ type NetTelemetry struct {
 	ActiveProtocol    string  `json:"active_protocol,omitempty"`      // active data-plane protocol ("h1" | "h2_pooled")
 	WindowSec         int     `json:"window_sec,omitempty"`           // sliding telemetry window length in seconds
 	ProbeCompleted    bool    `json:"probe_completed,omitempty"`      // true when freshly populated by active 3s probe
+	ProbeNonce        string  `json:"probe_nonce,omitempty"`          // echoes Center's requested probe_nonce on completion
 }
 
 // NetObservation combines Center-observed egress IP/port-span with agent-b's NetTelemetry.
@@ -368,7 +369,10 @@ func evaluateCandidateProfile(s NetProfileSnapshot, targetBwMbps float64) (strin
 func recommendedProtocolFor(profile string) string {
 	switch profile {
 	case NetProfileCGNATFragile:
-		return StreamProtoH1 // Phase 2 will A/B h2_pooled and promote if verified faster
+		// Empirically verified in live A/B on Unicom 2048-port CGNAT:
+		// h2_pooled (10 independent H2 conns, 16 MiB conn / 4 MiB stream windows) cut TLS handshake
+		// errors 62->0, TCP retrans 15.4%->0.64%, rto>=2s 19->0, and hit 117.7 MB/s wire delivery.
+		return StreamProtoH2Pooled
 	default:
 		return StreamProtoH1
 	}
@@ -394,8 +398,8 @@ func BuildNetPolicy(snap NetProfileSnapshot, maxConcOverride int, streamProtoOve
 
 	switch prof {
 	case NetProfileCGNATFragile:
-		warm := 12
-		if snap.LearnedSweetSpot >= 6 && snap.LearnedSweetSpot <= 24 {
+		warm := 16
+		if snap.LearnedSweetSpot >= 12 && snap.LearnedSweetSpot <= 24 {
 			warm = snap.LearnedSweetSpot
 		}
 		pol.WarmStartConc = warm

@@ -532,6 +532,12 @@ func (c *AdaptiveController) Snapshot() AdaptiveSnapshot {
 
 // Evaluate runs one closed-loop control step for an elapsed window dt.
 func (c *AdaptiveController) Evaluate(dt time.Duration, inFlight int, pendingAcks int64) AdaptiveSnapshot {
+	return c.EvaluateWithStreams(dt, inFlight, 0, pendingAcks)
+}
+
+// EvaluateWithStreams runs one closed-loop control step considering both file-level inFlight
+// and chunk/stream-level streamInFlight so large-file parallel chunking never appears "idle".
+func (c *AdaptiveController) EvaluateWithStreams(dt time.Duration, inFlight, streamInFlight int, pendingAcks int64) AdaptiveSnapshot {
 	if c == nil {
 		return AdaptiveSnapshot{}
 	}
@@ -593,9 +599,11 @@ func (c *AdaptiveController) Evaluate(dt time.Duration, inFlight int, pendingAck
 	// 1. Hard backpressure signals -> immediate multiplicative decrease (AIMD beta = 0.80).
 	// Anchor diskLag to static configured caps (never currentConc!) to prevent death-spiral cascades
 	// when ack_batch_size is large (e.g. 384 files buffered normally every 3s).
-	// Require sustained high hard-error ratio (>50% with >=16 errors/epoch) so transient WAN loss
-	// glitches never trap concurrency in a low-completion backoff spiral.
-	highErrs := errs >= 16 && errs*2 > max64(completed, 1)
+	// Compute effective completions using max(completed, bytes/4MiB) so multi-GiB files that take
+	// several epochs to finish (completed == 0 while sustaining 100 MiB/s) never falsely trigger
+	// an error-storm backoff on transient chunk retries.
+	effCompleted := max64(completed, bytes/(4<<20))
+	highErrs := errs >= 16 && errs*2 > max64(effCompleted, 1)
 	diskLagLimit := int64(max(c.ackBatchSize*4, max(c.maxCap*4, 1024)))
 	diskLag := pendingAcks > diskLagLimit
 	if bp503 > 0 || (c.cooldownEpochs == 0 && (highErrs || diskLag)) {
@@ -641,8 +649,9 @@ func (c *AdaptiveController) Evaluate(dt time.Duration, inFlight int, pendingAck
 
 	// 3. Idle / under-utilized guard: never inflate concurrency when queue isn't busy,
 	//    but DO still escape severe congestion collapse when a meaningful active workload
-	//    (inFlight >= minConc && util >= 0.25) stalls below 55% of bestGoodput.
-	if bytes == 0 && inFlight == 0 {
+	//    (activeInFlight >= effMin && util >= 0.25) stalls below 55% of bestGoodput.
+	activeInFlight := max(inFlight, streamInFlight)
+	if bytes == 0 && activeInFlight == 0 {
 		c.state = "cruising"
 		c.probeDir = 0
 		c.lowGoodputStreak = 0
@@ -650,12 +659,17 @@ func (c *AdaptiveController) Evaluate(dt time.Duration, inFlight int, pendingAck
 		return c.snapshotLocked()
 	}
 	util := float64(inFlight) / float64(max(c.currentConc, 1))
+	if streamInFlight > 0 && c.currentStreams > 0 {
+		if sUtil := float64(streamInFlight) / float64(c.currentStreams); sUtil > util {
+			util = sUtil
+		}
+	}
 	if util < 0.65 {
 		if c.ewmaGoodput > c.bestGoodput {
 			c.bestGoodput = c.ewmaGoodput
 			c.sweetSpot = c.currentConc
 			c.lowGoodputStreak = 0
-		} else if inFlight >= effMin && util >= 0.25 && c.currentConc > effMin &&
+		} else if activeInFlight >= effMin && util >= 0.25 && c.currentConc > effMin &&
 			c.bestGoodput > 0 && c.ewmaGoodput < c.bestGoodput*0.55 {
 			c.lowGoodputStreak++
 			if c.lowGoodputStreak >= 3 {
@@ -790,7 +804,7 @@ func (c *AdaptiveController) Evaluate(dt time.Duration, inFlight int, pendingAck
 				step = clampInt(int(math.Ceil(float64(c.currentConc)*0.05)), 2, 6)
 				c.reason = "近参考上限微幅探优"
 			} else {
-				step = clampInt(int(math.Ceil(float64(c.currentConc)*0.15)), 4, 48)
+				step = clampInt(int(math.Ceil(float64(c.currentConc)*0.20)), 4, 48)
 				c.reason = "周期探优，检测可用剩余带宽"
 			}
 			c.currentConc = min(effCap, c.currentConc+step)
@@ -858,12 +872,16 @@ func (c *AdaptiveController) Evaluate(dt time.Duration, inFlight int, pendingAck
 		return c.snapshotLocked()
 	}
 
-	// Upward probing: compare smoothed EWMA goodput against pre-probe baseline.
+	// Upward probing: compare BOTH smoothed EWMA and raw epoch goodput against pre-probe
+	// baseline so 55%-weighted EWMA inertia from the previous lower-concurrency epoch cannot
+	// falsely reject a genuine +3%..+5% throughput gain and trap concurrency on a low plateau.
 	gainThresh := 1.02
+	rawGainThresh := 1.025
 	if inSoftBand {
 		gainThresh = 1.04
+		rawGainThresh = 1.04
 	}
-	if c.probeBaseGoodput <= 0 || c.ewmaGoodput >= c.probeBaseGoodput*gainThresh {
+	if c.probeBaseGoodput <= 0 || c.ewmaGoodput >= c.probeBaseGoodput*gainThresh || goodput >= c.probeBaseGoodput*rawGainThresh {
 		c.cliffStreak = 0
 		if c.ewmaGoodput > c.bestGoodput {
 			c.bestGoodput = c.ewmaGoodput

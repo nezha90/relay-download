@@ -4,9 +4,12 @@ import (
 	"context"
 	"crypto/tls"
 	"errors"
+	"io"
+	"net"
 	"net/http"
 	"net/http/httptrace"
 	"sort"
+	"strings"
 	"sync"
 	"sync/atomic"
 	"time"
@@ -18,6 +21,14 @@ const (
 	netTelWindowSec       = 60
 	netTelMinSingleFileSz = 8 << 20 // 8 MiB floor to avoid small-file RTT distortion
 	netTelSampleRingCap   = 64
+)
+
+var (
+	probePingCount       = 12
+	probePingInterval    = 100 * time.Millisecond
+	probeOverallTimeout  = 5 * time.Second
+	probeHandshakeWindow = 2500 * time.Millisecond
+	autoProbeMinInterval = 10 * time.Minute
 )
 
 type netTelBucket struct {
@@ -44,6 +55,10 @@ type netTelemetryTracker struct {
 	rttTimes [netTelSampleRingCap]int64
 	rttPos   int
 	rttCount int
+
+	probeDonePending bool
+	probeDoneNonce   string
+	probeDoneAt      time.Time
 }
 
 func newNetTelemetryTracker() *netTelemetryTracker {
@@ -84,6 +99,52 @@ func (t *netTelemetryTracker) RecordTLSHandshake(now time.Time, dur time.Duratio
 		if t.rttCount < netTelSampleRingCap {
 			t.rttCount++
 		}
+	}
+	t.mu.Unlock()
+}
+
+// RecordProbeTLSResult records an active Center-probe TLS handshake outcome into the
+// sliding TLS timeout bucket WITHOUT writing domestic Center RTT into rttRing (which
+// tracks cross-border dispatch-node RTT for high_rtt_lossy classification).
+func (t *netTelemetryTracker) RecordProbeTLSResult(now time.Time, err error, parentCanceled bool) {
+	if t == nil || parentCanceled {
+		return
+	}
+	if now.IsZero() {
+		now = time.Now()
+	}
+	t.mu.Lock()
+	b := t.bucketLocked(now.Unix())
+	b.tlsAttempts++
+	if err != nil {
+		b.tlsTimeouts++
+	}
+	t.mu.Unlock()
+}
+
+// MarkProbeCompleted arms the ProbeCompleted flag until the heartbeat succeeds (AckProbeCompleted)
+// or expires after 30s, so a transient heartbeat failure never loses probe completion delivery.
+func (t *netTelemetryTracker) MarkProbeCompleted(nonce string) {
+	if t == nil {
+		return
+	}
+	t.mu.Lock()
+	t.probeDonePending = true
+	t.probeDoneNonce = nonce
+	t.probeDoneAt = time.Now()
+	t.mu.Unlock()
+}
+
+// AckProbeCompleted clears the armed ProbeCompleted flag once Center acknowledges the heartbeat.
+func (t *netTelemetryTracker) AckProbeCompleted(nonce string) {
+	if t == nil {
+		return
+	}
+	t.mu.Lock()
+	if t.probeDonePending && t.probeDoneNonce == nonce {
+		t.probeDonePending = false
+		t.probeDoneNonce = ""
+		t.probeDoneAt = time.Time{}
 	}
 	t.mu.Unlock()
 }
@@ -170,6 +231,18 @@ func (t *netTelemetryTracker) Snapshot(now time.Time, activeSpeedBps int64, swee
 			rtts = append(rtts, t.rttRing[i])
 		}
 	}
+	probeDone := false
+	probeNonce := ""
+	if t.probeDonePending {
+		if !t.probeDoneAt.IsZero() && now.Sub(t.probeDoneAt) > 30*time.Second {
+			t.probeDonePending = false
+			t.probeDoneNonce = ""
+			t.probeDoneAt = time.Time{}
+		} else {
+			probeDone = true
+			probeNonce = t.probeDoneNonce
+		}
+	}
 	t.mu.Unlock()
 
 	var tlsPct float64
@@ -202,6 +275,8 @@ func (t *netTelemetryTracker) Snapshot(now time.Time, activeSpeedBps int64, swee
 		AdaptiveState:     adaptiveState,
 		ActiveProtocol:    activeProtocol,
 		WindowSec:         netTelWindowSec,
+		ProbeCompleted:    probeDone,
+		ProbeNonce:        probeNonce,
 	}
 }
 
@@ -302,4 +377,146 @@ func (a *Agent) withTLSTrace(req *http.Request, parentCtx context.Context, peerI
 		},
 	}
 	return req.WithContext(httptrace.WithClientTrace(req.Context(), trace))
+}
+
+// maybeStartActiveProbe triggers a bounded 3-second active light probe against Center's
+// GET /api/v1/b/probe/ping (12 paced Connection: close requests) whenever:
+//  1. Center pushed a new operator-requested ProbeNonce, OR
+//  2. The node is cold-starting / IP-changed in auto mode (Profile == "unknown"), rate-limited
+//     to at most once per autoProbeMinInterval (10m).
+func (a *Agent) maybeStartActiveProbe(pol *protocol.NetPolicy) {
+	if a == nil || pol == nil || a.netTracker == nil || a.clientTLS == nil || strings.TrimSpace(a.cfg.CenterURL) == "" {
+		return
+	}
+	nonce := strings.TrimSpace(pol.ProbeNonce)
+	wantExplicit := nonce != ""
+	wantAuto := !wantExplicit && pol.Mode != protocol.NetProfileModeLocked &&
+		(pol.Profile == "" || pol.Profile == protocol.NetProfileUnknown)
+	if !wantExplicit && !wantAuto {
+		return
+	}
+
+	a.runMu.Lock()
+	parentCtx := a.runCtx
+	a.runMu.Unlock()
+	if parentCtx == nil || parentCtx.Err() != nil {
+		return
+	}
+
+	now := time.Now()
+	a.probeMu.Lock()
+	if a.probeInFlight {
+		a.probeMu.Unlock()
+		return
+	}
+	if wantExplicit {
+		if nonce == a.lastProbeNonce {
+			a.probeMu.Unlock()
+			return
+		}
+		a.lastProbeNonce = nonce
+	} else {
+		if !a.lastAutoProbeAt.IsZero() && now.Sub(a.lastAutoProbeAt) < autoProbeMinInterval {
+			a.probeMu.Unlock()
+			return
+		}
+		a.lastAutoProbeAt = now
+	}
+	a.probeInFlight = true
+	a.probeMu.Unlock()
+
+	a.bgWG.Add(1)
+	go func() {
+		defer a.bgWG.Done()
+		defer func() {
+			a.probeMu.Lock()
+			a.probeInFlight = false
+			a.probeMu.Unlock()
+		}()
+		a.runActiveProbe(parentCtx, nonce)
+	}()
+}
+
+// runActiveProbe executes probePingCount (12) paced Connection: close HTTPS pings against
+// Center's /api/v1/b/probe/ping on a dedicated isolated client so Center immediately observes
+// 12 fresh ephemeral egress ports (for CGNAT PBA span detection) and agent-b measures fresh
+// TLS handshake reliability without disturbing in-flight downloads.
+func (a *Agent) runActiveProbe(parentCtx context.Context, nonce string) {
+	probeCtx, cancel := context.WithTimeout(parentCtx, probeOverallTimeout)
+	defer cancel()
+
+	probeTLS := a.clientTLS.Clone()
+	probeTLS.NextProtos = []string{"http/1.1"}
+	probeDialer := &net.Dialer{
+		Timeout: probeHandshakeWindow,
+	}
+	tr := &http.Transport{
+		DialContext:           probeDialer.DialContext,
+		TLSClientConfig:       probeTLS,
+		ForceAttemptHTTP2:     false,
+		TLSNextProto:          make(map[string]func(authority string, c *tls.Conn) http.RoundTripper),
+		DisableKeepAlives:     true,
+		TLSHandshakeTimeout:   probeHandshakeWindow,
+		ResponseHeaderTimeout: probeHandshakeWindow,
+	}
+	defer tr.CloseIdleConnections()
+	cli := &http.Client{Transport: tr}
+
+	pingURL := strings.TrimRight(a.cfg.CenterURL, "/") + "/api/v1/b/probe/ping"
+	count := probePingCount
+	if count < 1 {
+		count = 1
+	}
+
+	var wg sync.WaitGroup
+pingLoop:
+	for i := 0; i < count; i++ {
+		if i > 0 && probePingInterval > 0 {
+			timer := time.NewTimer(probePingInterval)
+			select {
+			case <-probeCtx.Done():
+				timer.Stop()
+				break pingLoop
+			case <-timer.C:
+			}
+		}
+		if probeCtx.Err() != nil {
+			break
+		}
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			req, err := http.NewRequestWithContext(probeCtx, http.MethodGet, pingURL, nil)
+			if err != nil {
+				return
+			}
+			req.Close = true
+			req.Header.Set(protocol.HeaderNodeID, a.cfg.NodeID)
+			req.Header.Set(protocol.HeaderNodeToken, a.cfg.CenterToken)
+			trace := &httptrace.ClientTrace{
+				TLSHandshakeDone: func(_ tls.ConnectionState, hsErr error) {
+					parentCanceled := parentCtx.Err() != nil
+					if hsErr != nil && errors.Is(hsErr, context.Canceled) && parentCanceled {
+						return
+					}
+					a.netTracker.RecordProbeTLSResult(time.Now(), hsErr, parentCanceled)
+				},
+			}
+			resp, err := cli.Do(req.WithContext(httptrace.WithClientTrace(req.Context(), trace)))
+			if err == nil && resp != nil {
+				_, _ = io.Copy(io.Discard, io.LimitReader(resp.Body, 4096))
+				_ = resp.Body.Close()
+			}
+		}()
+	}
+	wg.Wait()
+
+	if parentCtx.Err() != nil {
+		return
+	}
+	a.netTracker.MarkProbeCompleted(nonce)
+	a.triggerHeartbeat()
+	if a.logger != nil {
+		a.logger.Info("completed active 3s network line probe", "nonce", nonce, "pings", count)
+	}
 }
