@@ -30,17 +30,30 @@ import (
 var (
 	validHostRe    = regexp.MustCompile(`^[A-Za-z0-9._:-]{1,253}$`)
 	validUserRe    = regexp.MustCompile(`^[A-Za-z0-9._-]{1,64}$`)
-	validIDRe      = regexp.MustCompile(`^[A-Za-z0-9._-]{1,64}$`)
 	validVersionRe = regexp.MustCompile(`^[A-Za-z0-9._+-]{1,64}$`)
 	validHexRe     = regexp.MustCompile(`^[0-9a-fA-F]{64}$`)
 	validModeRe    = regexp.MustCompile(`^0?[0-7]{3,4}$`)
-	validPathRe    = regexp.MustCompile(`^/[A-Za-z0-9/._-]{1,255}$`)
 )
 
-var forbiddenDirs = map[string]bool{
-	"/": true, "/bin": true, "/boot": true, "/dev": true, "/etc": true,
-	"/home": true, "/lib": true, "/lib64": true, "/proc": true, "/root": true,
-	"/run": true, "/sbin": true, "/sys": true, "/tmp": true, "/usr": true, "/var": true,
+const relaySysctlConf = `net.core.rmem_max = 33554432
+net.core.wmem_max = 33554432
+net.ipv4.tcp_rmem = 4096 131072 33554432
+net.ipv4.tcp_wmem = 4096 131072 33554432
+net.core.default_qdisc = fq
+net.ipv4.tcp_congestion_control = bbr
+net.ipv4.tcp_mtu_probing = 0
+net.ipv4.tcp_slow_start_after_idle = 0
+net.ipv4.tcp_notsent_lowat = 524288
+net.ipv4.tcp_no_metrics_save = 1
+net.core.somaxconn = 65535
+net.ipv4.tcp_max_syn_backlog = 65535
+`
+
+// allowedSystemUploadPaths enumerates the ONLY fixed OS config paths that SSH deployment
+// is allowed to write outside ValidateAbsDir (transfer.IsSafeStorageDir).
+var allowedSystemUploadPaths = map[string]bool{
+	"/etc/systemd/system/relay-agent-a.service": true,
+	"/etc/sysctl.d/99-relay-download.conf":      true,
 }
 
 // Config holds Center-side settings required by the SSH deployer.
@@ -77,19 +90,15 @@ func ValidateHost(host string) error {
 
 func ValidateAbsDir(dir string) error {
 	dir = strings.TrimSpace(dir)
-	if !validPathRe.MatchString(dir) || strings.Contains(dir, "..") {
-		return fmt.Errorf("invalid absolute directory path %q", dir)
-	}
-	cleaned := filepath.Clean(dir)
-	if forbiddenDirs[cleaned] {
-		return fmt.Errorf("refusing unsafe system directory %q", cleaned)
+	if !transfer.IsSafeStorageDir(dir) {
+		return fmt.Errorf("invalid or forbidden absolute directory path %q", dir)
 	}
 	return nil
 }
 
 func ValidateID(id string) error {
-	if !validIDRe.MatchString(strings.TrimSpace(id)) {
-		return fmt.Errorf("invalid identifier %q: only [A-Za-z0-9._-] (1-64 chars) allowed", id)
+	if !protocol.IsValidID(id) {
+		return fmt.Errorf("invalid identifier %q: only [A-Za-z0-9._-] (1-64 chars, no '..') allowed", id)
 	}
 	return nil
 }
@@ -127,7 +136,7 @@ func normalizeArch(raw string) string {
 	}
 }
 
-func (d *Deployer) buildSSHConfig(user, password, privateKeyPEM string, fpOut *string) (*ssh.ClientConfig, error) {
+func (d *Deployer) buildSSHConfig(user, password, privateKeyPEM, expectedFP string, fpOut *string) (*ssh.ClientConfig, error) {
 	user = strings.TrimSpace(user)
 	if user == "" {
 		user = "root"
@@ -166,12 +175,20 @@ func (d *Deployer) buildSSHConfig(user, password, privateKeyPEM string, fpOut *s
 		return nil, errors.New("no SSH authentication available: configure ssh_key_path / ~/.ssh/id_ed25519 or provide ssh_password / ssh_private_key")
 	}
 
+	wantFP := strings.TrimSpace(expectedFP)
 	return &ssh.ClientConfig{
 		User: user,
 		Auth: authMethods,
 		HostKeyCallback: func(hostname string, remote net.Addr, key ssh.PublicKey) error {
-			if fpOut != nil && key != nil {
-				*fpOut = ssh.FingerprintSHA256(key)
+			if key == nil {
+				return errors.New("ssh server presented empty host key")
+			}
+			gotFP := ssh.FingerprintSHA256(key)
+			if fpOut != nil {
+				*fpOut = gotFP
+			}
+			if wantFP != "" && gotFP != wantFP {
+				return fmt.Errorf("SSH host key fingerprint mismatch (possible MITM): expected %s got %s", wantFP, gotFP)
 			}
 			return nil
 		},
@@ -194,12 +211,12 @@ func (d *Deployer) candidateKeyPaths() []string {
 	return paths
 }
 
-func (d *Deployer) dialSSH(ctx context.Context, host string, port int, user, password, keyPEM string) (*ssh.Client, string, error) {
+func (d *Deployer) dialSSH(ctx context.Context, host string, port int, user, password, keyPEM, expectedFP string) (*ssh.Client, string, error) {
 	if port <= 0 {
 		port = 22
 	}
 	var fp string
-	cfg, err := d.buildSSHConfig(user, password, keyPEM, &fp)
+	cfg, err := d.buildSSHConfig(user, password, keyPEM, expectedFP, &fp)
 	if err != nil {
 		return nil, "", err
 	}
@@ -209,11 +226,26 @@ func (d *Deployer) dialSSH(ctx context.Context, host string, port int, user, pas
 	if err != nil {
 		return nil, "", fmt.Errorf("tcp connect %s: %w", addr, err)
 	}
+	hsDeadline := time.Now().Add(15 * time.Second)
+	if dl, ok := ctx.Deadline(); ok && dl.Before(hsDeadline) {
+		hsDeadline = dl
+	}
+	_ = conn.SetDeadline(hsDeadline)
+	hsDone := make(chan struct{})
+	go func() {
+		select {
+		case <-ctx.Done():
+			_ = conn.Close()
+		case <-hsDone:
+		}
+	}()
 	c, chans, reqs, err := ssh.NewClientConn(conn, addr, cfg)
+	close(hsDone)
 	if err != nil {
 		_ = conn.Close()
 		return nil, "", fmt.Errorf("ssh handshake %s: %w", addr, err)
 	}
+	_ = conn.SetDeadline(time.Time{})
 	return ssh.NewClient(c, chans, reqs), fp, nil
 }
 
@@ -251,8 +283,11 @@ func runRemoteCmd(ctx context.Context, client *ssh.Client, cmd string) (string, 
 }
 
 func uploadFile(ctx context.Context, client *ssh.Client, r io.Reader, remotePath string, mode string) error {
-	if err := ValidateAbsDir(filepath.Dir(remotePath)); err != nil {
-		return err
+	cleanPath := filepath.Clean(strings.TrimSpace(remotePath))
+	if !allowedSystemUploadPaths[cleanPath] {
+		if err := ValidateAbsDir(filepath.Dir(cleanPath)); err != nil {
+			return err
+		}
 	}
 	if !validModeRe.MatchString(mode) {
 		return fmt.Errorf("invalid file mode %q", mode)
@@ -358,7 +393,7 @@ func (d *Deployer) Precheck(ctx context.Context, req protocol.DeployPrecheckReq,
 	pCtx, cancel := context.WithTimeout(ctx, 20*time.Second)
 	defer cancel()
 
-	client, fp, err := d.dialSSH(pCtx, req.Host, req.SSHPort, req.SSHUser, req.SSHPassword, req.SSHPrivateKey)
+	client, fp, err := d.dialSSH(pCtx, req.Host, req.SSHPort, req.SSHUser, req.SSHPassword, req.SSHPrivateKey, "")
 	if err != nil {
 		addCheck("ssh_connect", "SSH 连通性检测", "fail", err.Error())
 		return resp, nil
@@ -476,7 +511,11 @@ func (d *Deployer) Precheck(ctx context.Context, req protocol.DeployPrecheckReq,
 			addCheck("release_bin", "中心发布包就绪", "fail", fmt.Sprintf("中心未上传匹配的分发节点 (%s/%s) 二进制包，请先在「部署与版本」中上传", resp.HostInfo.OS, resp.HostInfo.Arch))
 		} else {
 			resp.MatchedRelease = rel
-			addCheck("release_bin", "中心发布包就绪", "pass", fmt.Sprintf("已匹配 %s (%s/%s, SHA256 %s…)", rel.Version, rel.OS, rel.Arch, rel.SHA256[:12]))
+			shortSHA := rel.SHA256
+			if len(shortSHA) > 12 {
+				shortSHA = shortSHA[:12]
+			}
+			addCheck("release_bin", "中心发布包就绪", "pass", fmt.Sprintf("已匹配 %s (%s/%s, SHA256 %s…)", rel.Version, rel.OS, rel.Arch, shortSHA))
 		}
 	}
 
@@ -495,7 +534,11 @@ func (d *Deployer) Precheck(ctx context.Context, req protocol.DeployPrecheckReq,
 }
 
 func buildPrecheckScript(pubPort, locPort int, installDir, dataDir string) string {
-	return fmt.Sprintf(`sh -c '
+	const scriptBody = `
+PUB_PORT="$1"
+LOC_PORT="$2"
+INSTALL_DIR="$3"
+DATA_DIR="$4"
 echo "UID=$(id -u)"
 echo "HOSTNAME=$(hostname 2>/dev/null || echo unknown)"
 echo "OS=$(uname -s 2>/dev/null || echo unknown)"
@@ -514,16 +557,16 @@ fi
 check_port() {
   P="$1"
   if command -v ss >/dev/null 2>&1; then
-    HIT=$(ss -ltnp 2>/dev/null | awk -v p=":$P" "$4 ~ p\"$\" {print \$4, \$6; exit}")
+    HIT=$(ss -ltnp 2>/dev/null | awk -v p=":$P" '$4 ~ p"$" {print $4, $6; exit}')
     if [ -n "$HIT" ]; then echo "busy:$HIT"; return; fi
   elif command -v netstat >/dev/null 2>&1; then
-    HIT=$(netstat -ltnp 2>/dev/null | awk -v p=":$P" "$4 ~ p\"$\" {print \$4, \$7; exit}")
+    HIT=$(netstat -ltnp 2>/dev/null | awk -v p=":$P" '$4 ~ p"$" {print $4, $7; exit}')
     if [ -n "$HIT" ]; then echo "busy:$HIT"; return; fi
   fi
   echo "free"
 }
-echo "PORT_PUB=$(check_port %d)"
-echo "PORT_LOC=$(check_port %d)"
+echo "PORT_PUB=$(check_port "$PUB_PORT")"
+echo "PORT_LOC=$(check_port "$LOC_PORT")"
 
 check_dir() {
   D="$1"
@@ -536,16 +579,16 @@ check_dir() {
     echo "missing"
   fi
 }
-echo "DIR_INSTALL=$(check_dir %s)"
-echo "DIR_DATA=$(check_dir %s)"
+echo "DIR_INSTALL=$(check_dir "$INSTALL_DIR")"
+echo "DIR_DATA=$(check_dir "$DATA_DIR")"
 
-DISK_TARGET=%s
+DISK_TARGET="$DATA_DIR"
 while [ ! -e "$DISK_TARGET" ] && [ "$DISK_TARGET" != "/" ]; do
   DISK_TARGET=$(dirname "$DISK_TARGET")
 done
 DF_LINE=$(df -Pk "$DISK_TARGET" 2>/dev/null | tail -n 1)
-echo "DISK_TOTAL_KB=$(echo "$DF_LINE" | awk "{print \$2}")"
-echo "DISK_AVAIL_KB=$(echo "$DF_LINE" | awk "{print \$4}")"
+echo "DISK_TOTAL_KB=$(echo "$DF_LINE" | awk '{print $2}')"
+echo "DISK_AVAIL_KB=$(echo "$DF_LINE" | awk '{print $4}')"
 
 if [ -f /etc/systemd/system/relay-agent-a.service ]; then
   ST=$(systemctl is-active relay-agent-a 2>/dev/null || echo inactive)
@@ -553,11 +596,13 @@ if [ -f /etc/systemd/system/relay-agent-a.service ]; then
 else
   echo "EXISTING_SVC=none"
 fi
-if [ -x %s/relay-agent-a ]; then
-  VER=$(%s/relay-agent-a -version 2>/dev/null | head -n 1 || true)
+if [ -x "$INSTALL_DIR/relay-agent-a" ]; then
+  VER=$("$INSTALL_DIR/relay-agent-a" -version 2>/dev/null | head -n 1 || true)
   echo "EXISTING_VER=$VER"
 fi
-'`, pubPort, locPort, ShellQuote(installDir), ShellQuote(dataDir), ShellQuote(dataDir), ShellQuote(installDir), ShellQuote(installDir))
+`
+	return fmt.Sprintf("sh -c %s _ %d %d %s %s",
+		ShellQuote(scriptBody), pubPort, locPort, ShellQuote(installDir), ShellQuote(dataDir))
 }
 
 func parseKV(out string) map[string]string {
@@ -582,6 +627,7 @@ type InstallAgentAParams struct {
 	Release     protocol.ReleaseRecord
 	CenterToken string
 	LocalToken  string
+	BeforeStart func() error // optional hook invoked AFTER binary/config verification and BEFORE restarting service
 	Log         func(step, msg string)
 }
 
@@ -644,6 +690,9 @@ func (d *Deployer) InstallAgentA(ctx context.Context, p InstallAgentAParams) err
 			return fmt.Errorf("project %q: %w", pid, err)
 		}
 	}
+	if strings.TrimSpace(req.ExpectedHostFingerprint) == "" {
+		return errors.New("expected_host_fingerprint is required (run Precheck first to pin the target SSH host key)")
+	}
 
 	// Step 1: Issue TLS cert for target host IP/DNS using Center CA.
 	logf("issue_cert", fmt.Sprintf("正在为节点 %s (%s) 签发专属 TLS 1.3 IP-SAN 证书...", req.NodeID, req.Host))
@@ -678,46 +727,49 @@ func (d *Deployer) InstallAgentA(ctx context.Context, p InstallAgentAParams) err
 		return err
 	}
 
-	// Step 2: Connect SSH
-	logf("ssh_connect", fmt.Sprintf("连接目标主机 %s@%s:%d ...", req.SSHUser, req.Host, req.SSHPort))
-	client, fp, err := d.dialSSH(ctx, req.Host, req.SSHPort, req.SSHUser, req.SSHPassword, req.SSHPrivateKey)
+	// Step 2: Connect SSH with pinned host key fingerprint (TOFU)
+	logf("ssh_connect", fmt.Sprintf("连接目标主机 %s@%s:%d (校验指纹 %s)...", req.SSHUser, req.Host, req.SSHPort, req.ExpectedHostFingerprint))
+	client, fp, err := d.dialSSH(ctx, req.Host, req.SSHPort, req.SSHUser, req.SSHPassword, req.SSHPrivateKey, req.ExpectedHostFingerprint)
 	if err != nil {
 		return err
 	}
 	defer client.Close()
-	logf("ssh_connect", fmt.Sprintf("SSH 连接已建立 (主机指纹: %s)", fp))
+	logf("ssh_connect", fmt.Sprintf("SSH 连接已建立且主机指纹校验通过 (%s)", fp))
 
-	// Step 3: Prepare directories & stop existing service if present
+	// Step 3: Prepare directories without stopping an existing healthy service yet
 	logf("prepare_dirs", fmt.Sprintf("创建目录 %s 与 %s ...", req.InstallDir, req.DataDir))
-	prepCmd := fmt.Sprintf("mkdir -p %s %s/certs %s && chmod 700 %s/certs && (systemctl stop relay-agent-a 2>/dev/null || true)",
+	prepCmd := fmt.Sprintf("mkdir -p %s %s/certs %s && chmod 700 %s/certs",
 		ShellQuote(req.InstallDir), ShellQuote(req.InstallDir), ShellQuote(req.DataDir), ShellQuote(req.InstallDir))
 	if _, err := runRemoteCmd(ctx, client, prepCmd); err != nil {
 		return fmt.Errorf("prepare remote directories: %w", err)
 	}
 
-	// Step 4: Upload binary & verify remote SHA256 + -version
+	// Step 4: Upload staging binary & verify remote SHA256 + -version BEFORE disrupting any existing service
 	binRemote := filepath.Join(req.InstallDir, "relay-agent-a")
+	binStaging := binRemote + ".new"
 	logf("upload_binary", fmt.Sprintf("上传 relay-agent-a (%s, %.2f MB)...", p.Release.Version, float64(p.Release.Size)/(1024*1024)))
 	binFile, err := os.Open(p.BinaryPath)
 	if err != nil {
 		return fmt.Errorf("open release binary: %w", err)
 	}
-	upErr := uploadFile(ctx, client, binFile, binRemote, "0755")
+	upErr := uploadFile(ctx, client, binFile, binStaging, "0755")
 	_ = binFile.Close()
 	if upErr != nil {
 		return upErr
 	}
 
-	verifyCmd := fmt.Sprintf("sha256sum %s | awk '{print $1}'", ShellQuote(binRemote))
+	verifyCmd := fmt.Sprintf("sha256sum %s | awk '{print $1}'", ShellQuote(binStaging))
 	remoteSHA, err := runRemoteCmd(ctx, client, verifyCmd)
 	if err != nil {
 		return fmt.Errorf("verify remote sha256: %w", err)
 	}
 	if !strings.EqualFold(strings.TrimSpace(remoteSHA), p.Release.SHA256) {
+		_, _ = runRemoteCmd(ctx, client, "rm -f "+ShellQuote(binStaging))
 		return fmt.Errorf("remote binary sha256 mismatch: expected %s got %s", p.Release.SHA256, remoteSHA)
 	}
-	verOut, err := runRemoteCmd(ctx, client, ShellQuote(binRemote)+" -version")
+	verOut, err := runRemoteCmd(ctx, client, ShellQuote(binStaging)+" -version")
 	if err != nil {
+		_, _ = runRemoteCmd(ctx, client, "rm -f "+ShellQuote(binStaging))
 		return fmt.Errorf("remote binary self-check (-version) failed: %w", err)
 	}
 	logf("upload_binary", fmt.Sprintf("二进制校验与自检通过: %s", verOut))
@@ -742,28 +794,28 @@ func (d *Deployer) InstallAgentA(ctx context.Context, p InstallAgentAParams) err
 		pubHost = "[" + req.Host + "]"
 	}
 	aCfg := agenta.Config{
-		NodeID:               req.NodeID,
-		NodeName:             req.NodeName,
-		PublicAddr:           fmt.Sprintf("https://%s:%d", pubHost, req.PublicPort),
-		CenterURL:            d.cfg.CenterPublicURL,
-		CenterToken:          p.CenterToken,
-		JWTSecret:            d.cfg.JWTSecret,
-		CenterSecret:         d.cfg.CenterSecret,
-		Projects:             req.Projects,
-		LocalListen:          fmt.Sprintf("127.0.0.1:%d", req.LocalPort),
-		LocalToken:           p.LocalToken,
-		PublicListen:         fmt.Sprintf("0.0.0.0:%d", req.PublicPort),
-		TLSCert:              crtRemote,
-		TLSKey:               keyRemote,
-		CACert:               caRemote,
-		DataDir:              req.DataDir,
-		MaxDiskUsagePct:      req.MaxDiskUsagePct,
-		MinFreeDiskBytes:     req.MinFreeDiskBytes,
+		NodeID:                 req.NodeID,
+		NodeName:               req.NodeName,
+		PublicAddr:             fmt.Sprintf("https://%s:%d", pubHost, req.PublicPort),
+		CenterURL:              d.cfg.CenterPublicURL,
+		CenterToken:            p.CenterToken,
+		JWTSecret:              d.cfg.JWTSecret,
+		CenterSecret:           d.cfg.CenterSecret,
+		Projects:               req.Projects,
+		LocalListen:            fmt.Sprintf("127.0.0.1:%d", req.LocalPort),
+		LocalToken:             p.LocalToken,
+		PublicListen:           fmt.Sprintf("0.0.0.0:%d", req.PublicPort),
+		TLSCert:                crtRemote,
+		TLSKey:                 keyRemote,
+		CACert:                 caRemote,
+		DataDir:                req.DataDir,
+		MaxDiskUsagePct:        req.MaxDiskUsagePct,
+		MinFreeDiskBytes:       req.MinFreeDiskBytes,
 		LeaseTTLSec:            req.LeaseTTLSec,
 		MaxConcurrentStreams:   req.MaxConcurrentStreams,
 		RateLimitMBps:          req.RateLimitMBps,
 		DeleteBatchIntervalSec: req.DeleteBatchIntervalSec,
-		HeartbeatIntervalSec:   5,
+		HeartbeatIntervalSec:   2,
 	}
 	cfgYAML, err := yaml.Marshal(&aCfg)
 	if err != nil {
@@ -774,13 +826,22 @@ func (d *Deployer) InstallAgentA(ctx context.Context, p InstallAgentAParams) err
 		return err
 	}
 
-	// Step 6: Install systemd unit & start service
-	logf("start_service", "写入 systemd 服务单元并启动 relay-agent-a ...")
+	// Step 6: Install systemd unit + kernel TCP sysctl tuning, commit Center registration, then cut over cleanly
+	logf("start_service", "写入 systemd 服务单元与内核 TCP 调优配置并启动 relay-agent-a ...")
 	unit := RenderSystemdUnit("Relay Download Public Agent A", binRemote, cfgRemote, req.InstallDir)
 	if err := uploadFile(ctx, client, strings.NewReader(unit), "/etc/systemd/system/relay-agent-a.service", "0644"); err != nil {
 		return err
 	}
-	startCmd := "systemctl daemon-reload && systemctl enable relay-agent-a && systemctl restart relay-agent-a && sleep 1 && systemctl is-active relay-agent-a"
+	if err := uploadFile(ctx, client, strings.NewReader(relaySysctlConf), "/etc/sysctl.d/99-relay-download.conf", "0644"); err == nil {
+		_, _ = runRemoteCmd(ctx, client, "sysctl -p /etc/sysctl.d/99-relay-download.conf >/dev/null 2>&1 || true")
+	}
+	if p.BeforeStart != nil {
+		if err := p.BeforeStart(); err != nil {
+			return err
+		}
+	}
+	startCmd := fmt.Sprintf("(systemctl stop relay-agent-a 2>/dev/null || true) && mv -f %s %s && systemctl daemon-reload && systemctl enable relay-agent-a && systemctl restart relay-agent-a && sleep 1 && systemctl is-active relay-agent-a",
+		ShellQuote(binStaging), ShellQuote(binRemote))
 	svcStatus, err := runRemoteCmd(ctx, client, startCmd)
 	if err != nil {
 		journal, _ := runRemoteCmd(ctx, client, "journalctl -u relay-agent-a -n 20 --no-pager 2>/dev/null || true")
@@ -844,7 +905,7 @@ func RenderAgentBInstallScript(centerPublicURL string, caCertPEM []byte, node pr
 	if !validHexRe.MatchString(rel.SHA256) {
 		return "", errors.New("invalid release sha256")
 	}
-	if !validIDRe.MatchString(rel.ID) {
+	if !protocol.IsValidID(rel.ID) {
 		return "", errors.New("invalid release id")
 	}
 	if rawToken != "" {
@@ -1064,18 +1125,7 @@ func RenderAgentBInstallScript(centerPublicURL string, caCertPEM []byte, node pr
 	sb.WriteString("echo '[4/4] 调优内核 TCP 缓冲并启动服务 ...'\n")
 	sb.WriteString("if [ -d /etc/sysctl.d ]; then\n")
 	sb.WriteString("  cat > /etc/sysctl.d/99-relay-download.conf <<'RELAY_SYSCTL_EOF'\n")
-	sb.WriteString("net.core.rmem_max = 33554432\n")
-	sb.WriteString("net.core.wmem_max = 33554432\n")
-	sb.WriteString("net.ipv4.tcp_rmem = 4096 131072 33554432\n")
-	sb.WriteString("net.ipv4.tcp_wmem = 4096 131072 33554432\n")
-	sb.WriteString("net.core.default_qdisc = fq\n")
-	sb.WriteString("net.ipv4.tcp_congestion_control = bbr\n")
-	sb.WriteString("net.ipv4.tcp_mtu_probing = 0\n")
-	sb.WriteString("net.ipv4.tcp_slow_start_after_idle = 0\n")
-	sb.WriteString("net.ipv4.tcp_notsent_lowat = 524288\n")
-	sb.WriteString("net.ipv4.tcp_no_metrics_save = 1\n")
-	sb.WriteString("net.core.somaxconn = 65535\n")
-	sb.WriteString("net.ipv4.tcp_max_syn_backlog = 65535\n")
+	sb.WriteString(relaySysctlConf)
 	sb.WriteString("RELAY_SYSCTL_EOF\n")
 	sb.WriteString("  sysctl -p /etc/sysctl.d/99-relay-download.conf >/dev/null 2>&1 || true\n")
 	sb.WriteString("fi\n")
@@ -1124,7 +1174,7 @@ func RenderAgentAInstallScript(
 	if !validHexRe.MatchString(rel.SHA256) {
 		return "", errors.New("invalid release sha256")
 	}
-	if !validIDRe.MatchString(rel.ID) {
+	if !protocol.IsValidID(rel.ID) {
 		return "", errors.New("invalid release id")
 	}
 	if rawToken != "" {
@@ -1278,18 +1328,7 @@ func RenderAgentAInstallScript(
 	sb.WriteString("echo '[5/5] 调优内核 TCP 缓冲并启动服务 ...'\n")
 	sb.WriteString("if [ -d /etc/sysctl.d ]; then\n")
 	sb.WriteString("  cat > /etc/sysctl.d/99-relay-download.conf <<'RELAY_SYSCTL_EOF'\n")
-	sb.WriteString("net.core.rmem_max = 33554432\n")
-	sb.WriteString("net.core.wmem_max = 33554432\n")
-	sb.WriteString("net.ipv4.tcp_rmem = 4096 131072 33554432\n")
-	sb.WriteString("net.ipv4.tcp_wmem = 4096 131072 33554432\n")
-	sb.WriteString("net.core.default_qdisc = fq\n")
-	sb.WriteString("net.ipv4.tcp_congestion_control = bbr\n")
-	sb.WriteString("net.ipv4.tcp_mtu_probing = 0\n")
-	sb.WriteString("net.ipv4.tcp_slow_start_after_idle = 0\n")
-	sb.WriteString("net.ipv4.tcp_notsent_lowat = 524288\n")
-	sb.WriteString("net.ipv4.tcp_no_metrics_save = 1\n")
-	sb.WriteString("net.core.somaxconn = 65535\n")
-	sb.WriteString("net.ipv4.tcp_max_syn_backlog = 65535\n")
+	sb.WriteString(relaySysctlConf)
 	sb.WriteString("RELAY_SYSCTL_EOF\n")
 	sb.WriteString("  sysctl -p /etc/sysctl.d/99-relay-download.conf >/dev/null 2>&1 || true\n")
 	sb.WriteString("fi\n")

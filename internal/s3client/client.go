@@ -8,6 +8,7 @@ import (
 	"encoding/xml"
 	"fmt"
 	"io"
+	"net"
 	"net/http"
 	"net/url"
 	"sort"
@@ -55,6 +56,10 @@ func NewReadOnly(endpoint, region, accessKey, secretKey string) (*ReadOnlyClient
 	if strings.TrimSpace(region) == "" {
 		region = "us-east-1"
 	}
+	dialer := &net.Dialer{
+		Timeout:   15 * time.Second,
+		KeepAlive: 30 * time.Second,
+	}
 	return &ReadOnlyClient{
 		endpoint:  u,
 		region:    region,
@@ -62,11 +67,14 @@ func NewReadOnly(endpoint, region, accessKey, secretKey string) (*ReadOnlyClient
 		secretKey: secretKey,
 		httpClient: &http.Client{
 			Transport: &http.Transport{
-				MaxIdleConns:        64,
-				MaxIdleConnsPerHost: 64,
-				IdleConnTimeout:     90 * time.Second,
-				ReadBufferSize:      1 << 20,
-				WriteBufferSize:     256 << 10,
+				DialContext:           dialer.DialContext,
+				MaxIdleConns:          64,
+				MaxIdleConnsPerHost:   64,
+				IdleConnTimeout:       90 * time.Second,
+				TLSHandshakeTimeout:   15 * time.Second,
+				ResponseHeaderTimeout: 30 * time.Second,
+				ReadBufferSize:        1 << 20,
+				WriteBufferSize:       256 << 10,
 			},
 		},
 	}, nil

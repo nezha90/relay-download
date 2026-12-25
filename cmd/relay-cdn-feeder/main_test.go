@@ -216,3 +216,60 @@ func TestCDNFeederRangeResumeAndIdempotentCheckpoint(t *testing.T) {
 	}
 	_ = json.Valid([]byte("{}"))
 }
+
+func TestCDNFeederSkipsWeakETagInIfMatchOnRangeResume(t *testing.T) {
+	payload := bytes.Repeat([]byte("WEAK-ETAG-PAYLOAD"), 4*1024)
+	var dropOnce atomic.Bool
+	var sawIfMatchOnRange atomic.Bool
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("ETag", `W/"weak-etag-123"`)
+		if rng := r.Header.Get("Range"); rng != "" {
+			if r.Header.Get("If-Match") != "" {
+				sawIfMatchOnRange.Store(true)
+				w.WriteHeader(http.StatusPreconditionFailed)
+				return
+			}
+			startStr := strings.TrimSuffix(strings.TrimPrefix(rng, "bytes="), "-")
+			start, _ := strconv.Atoi(startStr)
+			rem := payload[start:]
+			w.Header().Set("Content-Range", fmt.Sprintf("bytes %d-%d/%d", start, len(payload)-1, len(payload)))
+			w.Header().Set("Content-Length", strconv.Itoa(len(rem)))
+			w.WriteHeader(http.StatusPartialContent)
+			_, _ = w.Write(rem)
+			return
+		}
+		w.Header().Set("Content-Length", strconv.Itoa(len(payload)))
+		w.WriteHeader(http.StatusOK)
+		if dropOnce.CompareAndSwap(false, true) {
+			_, _ = w.Write(payload[:8192])
+			if fl, ok := w.(http.Flusher); ok {
+				fl.Flush()
+			}
+			if hj, ok := w.(http.Hijacker); ok {
+				if conn, _, err := hj.Hijack(); err == nil {
+					_ = conn.Close()
+				}
+			}
+			return
+		}
+		_, _ = w.Write(payload)
+	}))
+	defer srv.Close()
+
+	reader, err := openResumableCDN(context.Background(), srv.Client(), srv.URL+"/file.bin", int64(len(payload)), 3, nil, nil)
+	if err != nil {
+		t.Fatalf("openResumableCDN: %v", err)
+	}
+	defer reader.Close()
+
+	got, err := io.ReadAll(reader)
+	if err != nil {
+		t.Fatalf("ReadAll with weak ETag resume failed: %v", err)
+	}
+	if sawIfMatchOnRange.Load() {
+		t.Fatalf("RFC 9110 forbids sending weak ETag in If-Match on Range resume")
+	}
+	if !bytes.Equal(got, payload) {
+		t.Fatalf("resumed payload mismatch: got %d bytes want %d", len(got), len(payload))
+	}
+}

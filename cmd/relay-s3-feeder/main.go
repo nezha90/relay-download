@@ -8,6 +8,7 @@ import (
 	"fmt"
 	"io"
 	"log/slog"
+	"net"
 	"net/http"
 	"net/url"
 	"os"
@@ -142,8 +143,9 @@ type feeder struct {
 	concurrency    int
 	maxQueueFiles  int
 	maxQueueBytes  int64
-	minAge         time.Duration
-	limit          int64
+	minAge        time.Duration
+	limit         int64
+	fastResume    bool
 
 	pushedCount  atomic.Int64
 	skippedCount atomic.Int64
@@ -167,7 +169,10 @@ func (f *feeder) queryAgentAStatus(ctx context.Context) (*protocol.LiveFilesResp
 	if err != nil {
 		return nil, err
 	}
-	defer resp.Body.Close()
+	defer func() {
+		_, _ = io.Copy(io.Discard, io.LimitReader(resp.Body, 4096))
+		_ = resp.Body.Close()
+	}()
 	if resp.StatusCode != http.StatusOK {
 		return nil, fmt.Errorf("agent-a status HTTP %d", resp.StatusCode)
 	}
@@ -235,6 +240,8 @@ func (f *feeder) pushObject(ctx context.Context, obj s3client.ObjectInfo) error 
 	)
 
 	backoff := 500 * time.Millisecond
+	bpRetries := 0
+	const maxBackpressureRetries = 30
 	for attempt := 1; attempt <= 6; attempt++ {
 		if ctx.Err() != nil {
 			return ctx.Err()
@@ -271,17 +278,21 @@ func (f *feeder) pushObject(ctx context.Context, obj s3client.ObjectInfo) error 
 					f.pushedBytes.Add(obj.Size)
 					return nil
 				}
-				if putResp.StatusCode == http.StatusInsufficientStorage {
-					// Spool watermark reached: pause until drained and retry without counting down hard.
-					if err := f.waitForBackpressure(ctx); err != nil {
-						return err
-					}
-					if attempt > 1 {
+				if putResp.StatusCode == http.StatusInsufficientStorage || putResp.StatusCode == http.StatusServiceUnavailable {
+					// Spool watermark or temporary backpressure: wait for drain + backoff sleep
+					// (capped by maxBackpressureRetries so an oversized object never spins forever).
+					bpRetries++
+					if bpRetries <= maxBackpressureRetries {
+						if err := f.waitForBackpressure(ctx); err != nil {
+							return err
+						}
 						attempt--
+					} else {
+						f.logger.Warn("agent-a backpressure retry cap reached", "key", obj.Key, "status", putResp.StatusCode, "bp_retries", bpRetries)
 					}
-					continue
+				} else {
+					f.logger.Warn("agent-a PUT non-200, retrying", "key", obj.Key, "status", putResp.StatusCode, "body", strings.TrimSpace(string(bodySnippet)), "attempt", attempt)
 				}
-				f.logger.Warn("agent-a PUT non-200, retrying", "key", obj.Key, "status", putResp.StatusCode, "body", strings.TrimSpace(string(bodySnippet)), "attempt", attempt)
 			}
 		}
 
@@ -359,10 +370,13 @@ func (f *feeder) runPass(ctx context.Context) error {
 
 	var (
 		token      string
-		startAfter = f.store.ResumeStartAfter(f.prefix, 128)
+		startAfter string
 		dispatched int64
 		listErr    error
 	)
+	if f.fastResume {
+		startAfter = f.store.ResumeStartAfter(f.prefix, 128)
+	}
 	if startAfter != "" {
 		f.logger.Info("resuming S3 listing via start-after cursor", "start_after", startAfter)
 	}
@@ -452,8 +466,9 @@ func main() {
 		maxQueueFiles  = flag.Int("max-queue-files", 400, "pause feeding when Agent A spool reaches this many files")
 		maxQueueGB     = flag.Float64("max-queue-gb", 15.0, "pause feeding when Agent A spool reaches this many GB")
 		minAgeSec      = flag.Int("min-age-sec", 0, "skip objects newer than N seconds")
-		limit          = flag.Int64("limit", 0, "optional cap on number of newly pushed objects (0 = unlimited)")
-		pollInterval   = flag.Int("poll-interval-sec", 0, "if >0, re-scan S3 every N seconds after pass finishes")
+		limit         = flag.Int64("limit", 0, "optional cap on number of newly pushed objects (0 = unlimited)")
+		pollInterval  = flag.Int("poll-interval-sec", 0, "if >0, re-scan S3 every N seconds after pass finishes")
+		fastResume    = flag.Bool("fast-resume", false, "opt-in S3 start-after resume (only safe when keys are strictly append-only in lexicographical order)")
 	)
 	flag.Parse()
 
@@ -509,9 +524,20 @@ func main() {
 	}
 	defer st.Close()
 
+	localDialer := &net.Dialer{Timeout: 10 * time.Second, KeepAlive: 30 * time.Second}
 	f := &feeder{
-		s3:            s3c,
-		httpClient:    &http.Client{Transport: &http.Transport{MaxIdleConns: 64, MaxIdleConnsPerHost: 64, IdleConnTimeout: 90 * time.Second, WriteBufferSize: 1 << 20}},
+		s3: s3c,
+		httpClient: &http.Client{
+			Transport: &http.Transport{
+				Proxy:                 nil,
+				DialContext:           localDialer.DialContext,
+				MaxIdleConns:          64,
+				MaxIdleConnsPerHost:   64,
+				IdleConnTimeout:       90 * time.Second,
+				ResponseHeaderTimeout: 30 * time.Second,
+				WriteBufferSize:       1 << 20,
+			},
+		},
 		store:         st,
 		logger:        logger,
 		bucket:        *s3Bucket,
@@ -524,6 +550,7 @@ func main() {
 		maxQueueBytes: int64(*maxQueueGB * 1024 * 1024 * 1024),
 		minAge:        time.Duration(*minAgeSec) * time.Second,
 		limit:         *limit,
+		fastResume:    *fastResume,
 	}
 
 	ctx, stop := signal.NotifyContext(context.Background(), syscall.SIGINT, syscall.SIGTERM)

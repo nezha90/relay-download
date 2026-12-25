@@ -5331,6 +5331,12 @@ function setupEvents() {
       showToast('请先完成环境预检并确认通过', 'error');
       return;
     }
+    if (lastPrecheck.host_info && lastPrecheck.host_info.host_fingerprint) {
+      payload.expected_host_fingerprint = lastPrecheck.host_info.host_fingerprint;
+    }
+    if (!payload.release_id && lastPrecheck.matched_release && lastPrecheck.matched_release.id) {
+      payload.release_id = lastPrecheck.matched_release.id;
+    }
     document.getElementById('btn-confirm-deploy-a').disabled = true;
     try {
       const task = await api('/api/v1/admin/deploy/agent-a', {

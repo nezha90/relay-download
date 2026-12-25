@@ -26,9 +26,10 @@ import (
 )
 
 type mockSSHServer struct {
-	addr       string
-	privKeyPEM string
-	ln         net.Listener
+	addr        string
+	privKeyPEM  string
+	fingerprint string
+	ln          net.Listener
 
 	mu           sync.Mutex
 	probeOut     string
@@ -78,11 +79,12 @@ func startMockSSH(t *testing.T, probeOut string) *mockSSHServer {
 	}
 
 	m := &mockSSHServer{
-		addr:       ln.Addr().String(),
-		privKeyPEM: privPEM,
-		ln:         ln,
-		probeOut:   probeOut,
-		uploaded:   make(map[string][]byte),
+		addr:        ln.Addr().String(),
+		privKeyPEM:  privPEM,
+		fingerprint: ssh.FingerprintSHA256(hostSigner.PublicKey()),
+		ln:          ln,
+		probeOut:    probeOut,
+		uploaded:    make(map[string][]byte),
 	}
 
 	go func() {
@@ -159,6 +161,19 @@ func (m *mockSSHServer) handleConn(nConn net.Conn, cfg *ssh.ServerConfig) {
 				case strings.HasSuffix(cmd, " -version"):
 					_, _ = io.WriteString(ch, "relay-agent-a v1.2.0 (linux/amd64)\n")
 				case strings.Contains(cmd, "systemctl is-active relay-agent-a"):
+					// Simulate atomic cutover mv -f '<bin>.new' '<bin>' when present.
+					m.mu.Lock()
+					for path, b := range m.uploaded {
+						if strings.HasSuffix(path, ".new") {
+							dst := strings.TrimSuffix(path, ".new")
+							if strings.Contains(cmd, path) && strings.Contains(cmd, dst) {
+								m.uploaded[dst] = b
+								delete(m.uploaded, path)
+								break
+							}
+						}
+					}
+					m.mu.Unlock()
 					_, _ = io.WriteString(ch, "active\n")
 				}
 				_, _ = ch.SendRequest("exit-status", false, ssh.Marshal(struct{ Status uint32 }{exitCode}))
@@ -181,9 +196,14 @@ func TestValidationSecurity(t *testing.T) {
 			t.Fatalf("expected invalid host %q to fail", badHost)
 		}
 	}
-	for _, badDir := range []string{"", "relative/dir", "/", "/etc", "/usr", "/opt/../etc", "/opt/a;id"} {
+	for _, badDir := range []string{"", "relative/dir", "/", "/etc", "/etc/cron.d", "/root/.ssh", "/usr", "/usr/bin", "/opt/../etc", "/opt/a;id"} {
 		if err := ValidateAbsDir(badDir); err == nil {
 			t.Fatalf("expected unsafe dir %q to fail", badDir)
+		}
+	}
+	for _, badID := range []string{"", ".", "..", "a..b", "bad/id"} {
+		if err := ValidateID(badID); err == nil {
+			t.Fatalf("expected invalid id %q to fail", badID)
 		}
 	}
 	if err := ValidateAbsDir("/opt/relay-agent-a"); err != nil {
@@ -329,29 +349,79 @@ func TestInstallAgentAOverMockSSH(t *testing.T) {
 		CenterSecret:    "shared-center-secret",
 	})
 
-	var logs []string
-	err := d.InstallAgentA(context.Background(), InstallAgentAParams{
+	// 1. Missing ExpectedHostFingerprint MUST fail closed without running BeforeStart.
+	beforeCalled := false
+	if err := d.InstallAgentA(context.Background(), InstallAgentAParams{
 		Req: protocol.DeployAgentAReq{
 			Host:          "127.0.0.1",
 			SSHPort:       srv.port(),
 			SSHUser:       "root",
 			SSHPrivateKey: srv.privKeyPEM,
 			NodeID:        "a1",
-			NodeName:      "Node A1",
-			Projects:      []string{"proj-alpha"},
-			PublicPort:    8443,
-			LocalPort:     18081,
-			InstallDir:    "/opt/relay-agent-a",
-			DataDir:       "/data/relay-a",
 		},
 		BinaryPath:  binPath,
 		Release:     rel,
 		CenterToken: "tok-center-123",
 		LocalToken:  "tok-local-456",
+		BeforeStart: func() error { beforeCalled = true; return nil },
+	}); err == nil {
+		t.Fatalf("expected InstallAgentA without ExpectedHostFingerprint to fail closed")
+	}
+	if beforeCalled {
+		t.Fatalf("BeforeStart must not run when ExpectedHostFingerprint is missing")
+	}
+
+	// 2. Wrong ExpectedHostFingerprint (MITM) MUST fail closed before upload or BeforeStart.
+	if err := d.InstallAgentA(context.Background(), InstallAgentAParams{
+		Req: protocol.DeployAgentAReq{
+			Host:                    "127.0.0.1",
+			SSHPort:                 srv.port(),
+			SSHUser:                 "root",
+			SSHPrivateKey:           srv.privKeyPEM,
+			ExpectedHostFingerprint: "SHA256:wrongfingerprintvalue",
+			NodeID:                  "a1",
+		},
+		BinaryPath:  binPath,
+		Release:     rel,
+		CenterToken: "tok-center-123",
+		LocalToken:  "tok-local-456",
+		BeforeStart: func() error { beforeCalled = true; return nil },
+	}); err == nil || !strings.Contains(err.Error(), "fingerprint mismatch") {
+		t.Fatalf("expected MITM fingerprint mismatch error, got %v", err)
+	}
+	if beforeCalled {
+		t.Fatalf("BeforeStart must not run on SSH host key fingerprint mismatch")
+	}
+
+	// 3. Matching ExpectedHostFingerprint succeeds, invokes BeforeStart, uploads sysctl, and sets heartbeat=2s.
+	var logs []string
+	err := d.InstallAgentA(context.Background(), InstallAgentAParams{
+		Req: protocol.DeployAgentAReq{
+			Host:                    "127.0.0.1",
+			SSHPort:                 srv.port(),
+			SSHUser:                 "root",
+			SSHPrivateKey:           srv.privKeyPEM,
+			ExpectedHostFingerprint: srv.fingerprint,
+			NodeID:                  "a1",
+			NodeName:                "Node A1",
+			Projects:                []string{"proj-alpha"},
+			PublicPort:              8443,
+			LocalPort:               18081,
+			InstallDir:              "/opt/relay-agent-a",
+			DataDir:                 "/data/relay-a",
+		},
+		BinaryPath:  binPath,
+		Release:     rel,
+		CenterToken: "tok-center-123",
+		LocalToken:  "tok-local-456",
+		BeforeStart: func() error { beforeCalled = true; return nil },
 		Log:         func(step, msg string) { logs = append(logs, step+": "+msg) },
 	})
 	if err != nil {
 		t.Fatalf("InstallAgentA failed: %v\nlogs=%v", err, logs)
+	}
+	if !beforeCalled {
+		t.Fatalf("expected BeforeStart hook to be invoked before service cutover")
 	}
 
 	srv.mu.Lock()
@@ -370,8 +440,11 @@ func TestInstallAgentAOverMockSSH(t *testing.T) {
 	if err := parsed.Validate(); err != nil {
 		t.Fatalf("generated agent-a.yaml failed Validate(): %v", err)
 	}
-	if parsed.NodeID != "a1" || parsed.LocalToken != "tok-local-456" || parsed.CenterToken != "tok-center-123" || parsed.PublicAddr != "https://127.0.0.1:8443" {
+	if parsed.NodeID != "a1" || parsed.LocalToken != "tok-local-456" || parsed.CenterToken != "tok-center-123" || parsed.PublicAddr != "https://127.0.0.1:8443" || parsed.HeartbeatIntervalSec != 2 {
 		t.Fatalf("unexpected generated config: %+v", parsed)
+	}
+	if len(srv.uploaded["/etc/sysctl.d/99-relay-download.conf"]) == 0 {
+		t.Fatalf("expected sysctl tuning conf to be uploaded")
 	}
 	unit := string(srv.uploaded["/etc/systemd/system/relay-agent-a.service"])
 	if !strings.Contains(unit, "Restart=always") || !strings.Contains(unit, "/opt/relay-agent-a/relay-agent-a -config /opt/relay-agent-a/agent-a.yaml") {

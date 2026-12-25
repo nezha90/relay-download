@@ -24,7 +24,8 @@ type Config struct {
 	Projects             []string `yaml:"projects"` // empty = allow any project
 	LocalListen          string   `yaml:"local_listen"`
 	LocalToken           string   `yaml:"local_token,omitempty"`
-	RequireLocalToken    bool     `yaml:"require_local_token,omitempty"` // default false: loopback 127.0.0.1/::1 requests do not require X-Local-Token
+	RequireLocalToken    bool     `yaml:"require_local_token,omitempty"`   // default false: loopback 127.0.0.1/::1 PUT /local/v1/files does not require X-Local-Token
+	AllowedRegisterDirs  []string `yaml:"allowed_register_dirs,omitempty"` // optional directory allowlist for POST /local/v1/register{,-batch}
 	PublicListen         string   `yaml:"public_listen"`
 	TLSCert              string   `yaml:"tls_cert"`
 	TLSKey               string   `yaml:"tls_key"`

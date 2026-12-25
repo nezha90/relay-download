@@ -872,8 +872,8 @@ func (a *Agent) localRoutes() http.Handler {
 	mux.HandleFunc("POST /local/v1/upload", a.requireLocalAuth(a.handleLocalUpload))
 	mux.HandleFunc("PUT /local/v1/upload", a.requireLocalAuth(a.handleLocalUpload))
 	mux.HandleFunc("PUT /local/v1/files/{project}/{filename...}", a.requireLocalAuth(a.handleLocalPutFile))
-	mux.HandleFunc("POST /local/v1/register", a.requireLocalAuth(a.handleLocalRegister))
-	mux.HandleFunc("POST /local/v1/register-batch", a.requireLocalAuth(a.handleLocalRegisterBatch))
+	mux.HandleFunc("POST /local/v1/register", a.requireLocalRegisterAuth(a.handleLocalRegister))
+	mux.HandleFunc("POST /local/v1/register-batch", a.requireLocalRegisterAuth(a.handleLocalRegisterBatch))
 	mux.HandleFunc("GET /local/v1/status", a.requireLocalAuth(a.handleLocalStatus))
 	return mux
 }
@@ -1072,18 +1072,94 @@ func (a *Agent) requireLocalAuth(next http.HandlerFunc) http.HandlerFunc {
 	}
 }
 
-func isValidProjectID(id string) bool {
-	p := strings.TrimSpace(id)
-	if len(p) == 0 || len(p) > 64 || p == "." || p == ".." || strings.Contains(p, "..") {
-		return false
+// requireLocalRegisterAuth hardens /local/v1/register{,-batch} (which reads/moves arbitrary local
+// host paths) beyond requireLocalAuth: even when require_local_token is false for loopback PUT
+// uploads, register endpoints ALWAYS require X-Local-Token (if configured) or explicit
+// allowed_register_dirs so unauthenticated loopback callers cannot exfiltrate host files.
+func (a *Agent) requireLocalRegisterAuth(next http.HandlerFunc) http.HandlerFunc {
+	return a.requireLocalAuth(func(w http.ResponseWriter, r *http.Request) {
+		if a.cfg.LocalToken != "" {
+			tok := r.Header.Get(protocol.HeaderLocalToken)
+			if !auth.EqualConstantTime(tok, a.cfg.LocalToken) {
+				protocol.WriteError(w, http.StatusUnauthorized, "local register requires valid X-Local-Token")
+				return
+			}
+		} else if len(a.cfg.AllowedRegisterDirs) == 0 {
+			protocol.WriteError(w, http.StatusForbidden, "local register disabled without local_token or allowed_register_dirs")
+			return
+		}
+		next(w, r)
+	})
+}
+
+var forbiddenRegisterPrefixes = []string{
+	"/etc", "/root", "/proc", "/sys", "/dev", "/boot",
+	"/usr", "/bin", "/sbin", "/lib", "/lib64", "/run",
+	"/var/lib/systemd", "/var/spool", "/var/run",
+}
+
+// validateLocalRegisterPath ensures local_path is a clean absolute path outside sensitive OS
+// directories, outside Agent A's own data/cert files, and inside allowed_register_dirs if set.
+func (a *Agent) validateLocalRegisterPath(rawPath string) error {
+	if rawPath == "" || strings.ContainsRune(rawPath, 0) {
+		return errors.New("valid local_path is required")
 	}
-	for i := 0; i < len(p); i++ {
-		c := p[i]
-		if !((c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9') || c == '.' || c == '_' || c == '-') {
-			return false
+	if !filepath.IsAbs(rawPath) {
+		return errors.New("local_path must be an absolute path")
+	}
+	for _, seg := range strings.Split(filepath.ToSlash(rawPath), "/") {
+		if seg == ".." {
+			return errors.New("local_path must not contain '..'")
 		}
 	}
-	return true
+	clean := filepath.Clean(rawPath)
+	for _, pfx := range forbiddenRegisterPrefixes {
+		if clean == pfx || strings.HasPrefix(clean, pfx+"/") {
+			return fmt.Errorf("local_path inside forbidden system directory %s", pfx)
+		}
+	}
+	// Never allow registering Agent A's own spool/DB directory or TLS credentials.
+	if a.cfg.DataDir != "" {
+		if absData, err := filepath.Abs(a.cfg.DataDir); err == nil {
+			if clean == absData || strings.HasPrefix(clean, absData+string(filepath.Separator)) {
+				return errors.New("local_path cannot reside inside agent-a data_dir")
+			}
+		}
+	}
+	for _, secretPath := range []string{a.cfg.TLSCert, a.cfg.TLSKey, a.cfg.CACert} {
+		if secretPath == "" {
+			continue
+		}
+		if absSecret, err := filepath.Abs(secretPath); err == nil && clean == absSecret {
+			return errors.New("local_path cannot reference agent-a TLS material")
+		}
+	}
+	if len(a.cfg.AllowedRegisterDirs) > 0 {
+		allowed := false
+		for _, dir := range a.cfg.AllowedRegisterDirs {
+			dir = strings.TrimSpace(dir)
+			if dir == "" {
+				continue
+			}
+			absDir, err := filepath.Abs(dir)
+			if err != nil {
+				continue
+			}
+			rel, err := filepath.Rel(absDir, clean)
+			if err == nil && rel != "." && rel != ".." && !strings.HasPrefix(rel, ".."+string(filepath.Separator)) {
+				allowed = true
+				break
+			}
+		}
+		if !allowed {
+			return errors.New("local_path is outside allowed_register_dirs")
+		}
+	}
+	return nil
+}
+
+func isValidProjectID(id string) bool {
+	return protocol.IsValidID(id)
 }
 
 func parseCustomerIDList(raws ...string) []string {
@@ -1579,6 +1655,10 @@ func (a *Agent) handleLocalRegister(w http.ResponseWriter, r *http.Request) {
 		protocol.WriteError(w, http.StatusBadRequest, "valid project_id ([A-Za-z0-9._-]) and local_path are required")
 		return
 	}
+	if err := a.validateLocalRegisterPath(req.LocalPath); err != nil {
+		protocol.WriteError(w, http.StatusForbidden, err.Error())
+		return
+	}
 	if !a.cfg.AllowsProject(req.ProjectID) {
 		protocol.WriteError(w, http.StatusForbidden, "project not allowed on this node")
 		return
@@ -1844,6 +1924,10 @@ func (a *Agent) handleLocalRegisterBatch(w http.ResponseWriter, r *http.Request)
 		results[i].Index = i
 		if !isValidProjectID(it.ProjectID) || it.LocalPath == "" || strings.ContainsRune(it.LocalPath, 0) {
 			results[i].Error = "valid project_id ([A-Za-z0-9._-]) and local_path are required"
+			continue
+		}
+		if err := a.validateLocalRegisterPath(it.LocalPath); err != nil {
+			results[i].Error = err.Error()
 			continue
 		}
 		if !a.cfg.AllowsProject(it.ProjectID) {

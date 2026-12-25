@@ -160,6 +160,15 @@ func newCDNHTTPClient(readIdleTimeout time.Duration) *http.Client {
 		Timeout:   20 * time.Second,
 		KeepAlive: 30 * time.Second,
 	}
+	// Keep idle connection pool timeout strictly shorter than readIdleTimeout so
+	// stallTimeoutConn's read deadline never prematurely errors an idle keep-alive socket.
+	idleTimeout := 90 * time.Second
+	if readIdleTimeout > 0 && readIdleTimeout/2 < idleTimeout {
+		idleTimeout = readIdleTimeout / 2
+		if idleTimeout < 5*time.Second {
+			idleTimeout = 5 * time.Second
+		}
+	}
 	tr := &http.Transport{
 		DialContext: func(ctx context.Context, network, addr string) (net.Conn, error) {
 			conn, err := dialer.DialContext(ctx, network, addr)
@@ -175,7 +184,7 @@ func newCDNHTTPClient(readIdleTimeout time.Duration) *http.Client {
 		ForceAttemptHTTP2:     false, // HTTP/1.1 avoids single-conn HTTP/2 HOL blocking across large parallel video streams
 		MaxIdleConns:          64,
 		MaxIdleConnsPerHost:   64,
-		IdleConnTimeout:       90 * time.Second,
+		IdleConnTimeout:       idleTimeout,
 		TLSHandshakeTimeout:   20 * time.Second,
 		ResponseHeaderTimeout: 30 * time.Second,
 		ReadBufferSize:        1 << 20,
@@ -184,12 +193,18 @@ func newCDNHTTPClient(readIdleTimeout time.Duration) *http.Client {
 }
 
 func newLocalHTTPClient() *http.Client {
+	dialer := &net.Dialer{
+		Timeout:   10 * time.Second,
+		KeepAlive: 30 * time.Second,
+	}
 	tr := &http.Transport{
-		Proxy:               nil, // strictly never route 127.0.0.1 through system http_proxy
-		MaxIdleConns:        64,
-		MaxIdleConnsPerHost: 64,
-		IdleConnTimeout:     90 * time.Second,
-		WriteBufferSize:     1 << 20,
+		Proxy:                 nil, // strictly never route 127.0.0.1 through system http_proxy
+		DialContext:           dialer.DialContext,
+		MaxIdleConns:          64,
+		MaxIdleConnsPerHost:   64,
+		IdleConnTimeout:       90 * time.Second,
+		ResponseHeaderTimeout: 30 * time.Second,
+		WriteBufferSize:       1 << 20,
 	}
 	return &http.Client{Transport: tr}
 }
@@ -301,7 +316,8 @@ func (r *resumableCDNReader) reopenAtOffset() error {
 			return err
 		}
 		req.Header.Set("Range", fmt.Sprintf("bytes=%d-", r.offset))
-		if r.etag != "" {
+		// RFC 9110 §13.1.1 forbids weak ETags (W/"...") in If-Match (returns 412 on strict CDNs).
+		if r.etag != "" && !strings.HasPrefix(r.etag, "W/") && !strings.HasPrefix(r.etag, "w/") {
 			req.Header.Set("If-Match", r.etag)
 		}
 		resp, err := r.client.Do(req)
@@ -439,7 +455,10 @@ func (f *feeder) queryAgentAStatus(ctx context.Context) (*protocol.LiveFilesResp
 	if err != nil {
 		return nil, err
 	}
-	defer resp.Body.Close()
+	defer func() {
+		_, _ = io.Copy(io.Discard, io.LimitReader(resp.Body, 4096))
+		_ = resp.Body.Close()
+	}()
 	if resp.StatusCode != http.StatusOK {
 		return nil, fmt.Errorf("agent-a status HTTP %d", resp.StatusCode)
 	}
@@ -515,6 +534,8 @@ func (f *feeder) pushItem(ctx context.Context, item ManifestItem) error {
 		maxAttempts = 6
 	}
 	backoff := 2 * time.Second
+	bpRetries := 0
+	const maxBackpressureRetries = 30
 	for attempt := 1; attempt <= maxAttempts; attempt++ {
 		if ctx.Err() != nil {
 			return ctx.Err()
@@ -599,13 +620,15 @@ func (f *feeder) pushItem(ctx context.Context, item ManifestItem) error {
 					}
 				} else if putResp.StatusCode == http.StatusInsufficientStorage || putResp.StatusCode == http.StatusServiceUnavailable {
 					f.logger.Warn("agent-a backpressure, pausing before retry", "filename", item.Filename, "status", putResp.StatusCode, "body", strings.TrimSpace(string(respBody)))
-					if err := f.waitForBackpressure(ctx, item.Size); err != nil {
-						return err
-					}
-					if attempt > 1 {
+					bpRetries++
+					if bpRetries <= maxBackpressureRetries {
+						if err := f.waitForBackpressure(ctx, item.Size); err != nil {
+							return err
+						}
 						attempt--
+					} else {
+						f.logger.Warn("agent-a backpressure retry cap reached", "filename", item.Filename, "status", putResp.StatusCode, "bp_retries", bpRetries)
 					}
-					continue
 				} else {
 					f.logger.Warn("agent-a PUT non-200, retrying", "filename", item.Filename, "status", putResp.StatusCode, "body", strings.TrimSpace(string(respBody)), "attempt", attempt)
 				}

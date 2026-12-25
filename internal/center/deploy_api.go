@@ -514,6 +514,11 @@ func (s *Server) handleAdminDeployAgentA(w http.ResponseWriter, r *http.Request)
 		protocol.WriteError(w, http.StatusBadRequest, "data_dir: "+err.Error())
 		return
 	}
+	req.ExpectedHostFingerprint = strings.TrimSpace(req.ExpectedHostFingerprint)
+	if req.ExpectedHostFingerprint == "" {
+		protocol.WriteError(w, http.StatusBadRequest, "expected_host_fingerprint is required: run precheck first to pin target SSH host key")
+		return
+	}
 
 	var rel *protocol.ReleaseRecord
 	var err error
@@ -586,29 +591,15 @@ func (s *Server) runDeployAgentATask(taskID string, req protocol.DeployAgentAReq
 		s.deployMu.Unlock()
 	}
 
-	// Register / update node record in Center DB before pushing config so first heartbeat authenticates immediately.
+	// Prepare fresh credentials; persist into Center DB ONLY via BeforeStart (after SSH host key
+	// verification, binary SHA256/self-check, and config upload succeed) so a failed SSH deploy
+	// never clobbers an already-running node's active Center token.
 	centerTok := auth.GenerateRandomToken(24)
 	localTok := auth.GenerateRandomToken(24)
 	name := req.NodeName
 	if name == "" {
 		name = req.NodeID
 	}
-	appendLog("register_node", fmt.Sprintf("在中心注册/更新节点 %s (%s)...", req.NodeID, pubAddr))
-	if err := s.store.UpsertNode(ctx, protocol.NodeRecord{
-		ID:              req.NodeID,
-		Name:            name,
-		Role:            protocol.RoleAgentA,
-		Projects:        req.Projects,
-		MaxDiskUsagePct: req.MaxDiskUsagePct,
-		PublicAddr:      pubAddr,
-		CreatedAt:       time.Now().UTC(),
-	}, centerTok); err != nil {
-		finish("failed", "register node in center db: "+err.Error(), "")
-		return
-	}
-
-	// Clear any stale upgrade marker for this node since we are installing a fresh version directly.
-	_ = s.store.DeleteNodeUpgrade(ctx, req.NodeID)
 
 	err := s.deployer.InstallAgentA(ctx, deployer.InstallAgentAParams{
 		Req:         req,
@@ -616,7 +607,23 @@ func (s *Server) runDeployAgentATask(taskID string, req protocol.DeployAgentAReq
 		Release:     rel,
 		CenterToken: centerTok,
 		LocalToken:  localTok,
-		Log:         appendLog,
+		BeforeStart: func() error {
+			appendLog("register_node", fmt.Sprintf("在中心注册/更新节点 %s (%s)...", req.NodeID, pubAddr))
+			if uErr := s.store.UpsertNode(ctx, protocol.NodeRecord{
+				ID:              req.NodeID,
+				Name:            name,
+				Role:            protocol.RoleAgentA,
+				Projects:        req.Projects,
+				MaxDiskUsagePct: req.MaxDiskUsagePct,
+				PublicAddr:      pubAddr,
+				CreatedAt:       time.Now().UTC(),
+			}, centerTok); uErr != nil {
+				return fmt.Errorf("register node in center db: %w", uErr)
+			}
+			_ = s.store.DeleteNodeUpgrade(ctx, req.NodeID)
+			return nil
+		},
+		Log: appendLog,
 	})
 	if err != nil {
 		finish("failed", err.Error(), "")

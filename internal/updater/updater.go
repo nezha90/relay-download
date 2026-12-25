@@ -56,16 +56,6 @@ func (u *Updater) Status() (attemptID, status, errMsg string) {
 	return u.lastVer, u.status, u.errMsg
 }
 
-func (u *Updater) setState(status, errMsg string) {
-	u.mu.Lock()
-	u.status = status
-	u.errMsg = errMsg
-	u.mu.Unlock()
-	if u.opts.OnStatusSync != nil {
-		u.opts.OnStatusSync()
-	}
-}
-
 // HandleDirective inspects a heartbeat UpgradeDirective and launches an async self-upgrade if needed.
 func (u *Updater) HandleDirective(ctx context.Context, d *protocol.UpgradeDirective) {
 	if d == nil || d.Version == "" || d.DownloadURL == "" || d.SHA256 == "" {
@@ -161,7 +151,17 @@ func (u *Updater) apply(ctx context.Context, d protocol.UpgradeDirective) error 
 	req.Header.Set(protocol.HeaderNodeID, u.opts.NodeID)
 	req.Header.Set(protocol.HeaderNodeToken, u.opts.CenterToken)
 
-	resp, err := u.opts.HTTPClient.Do(req)
+	dlClient := *u.opts.HTTPClient
+	dlClient.CheckRedirect = func(req *http.Request, via []*http.Request) error {
+		if len(via) >= 5 {
+			return errors.New("too many upgrade redirects")
+		}
+		if len(via) > 0 && (!strings.EqualFold(req.URL.Host, via[0].URL.Host) || !strings.EqualFold(req.URL.Scheme, via[0].URL.Scheme)) {
+			return fmt.Errorf("refusing cross-host upgrade redirect to %s://%s", req.URL.Scheme, req.URL.Host)
+		}
+		return nil
+	}
+	resp, err := dlClient.Do(req)
 	if err != nil {
 		return fmt.Errorf("download release: %w", err)
 	}
@@ -171,11 +171,13 @@ func (u *Updater) apply(ctx context.Context, d protocol.UpgradeDirective) error 
 		return fmt.Errorf("download release returned HTTP %d: %s", resp.StatusCode, strings.TrimSpace(string(body)))
 	}
 
-	tmpPath := filepath.Join(filepath.Dir(exePath), fmt.Sprintf(".%s.upgrade.%d.tmp", u.opts.Component, os.Getpid()))
-	f, err := os.OpenFile(tmpPath, os.O_CREATE|os.O_WRONLY|os.O_TRUNC, 0o755)
+	// Stage into an unpredictable O_EXCL 0600 temp file (never executable while downloading),
+	// verify SHA256 FIRST, then chmod 0755, then self-check component + exact version.
+	f, err := os.CreateTemp(filepath.Dir(exePath), fmt.Sprintf(".%s.upgrade.*.tmp", u.opts.Component))
 	if err != nil {
 		return fmt.Errorf("create staging binary: %w", err)
 	}
+	tmpPath := f.Name()
 	_, actualSHA, copyErr := transfer.CopyStream(dlCtx, f, resp.Body, nil, nil)
 	syncErr := f.Sync()
 	closeErr := f.Close()
@@ -193,7 +195,7 @@ func (u *Updater) apply(ctx context.Context, d protocol.UpgradeDirective) error 
 		return fmt.Errorf("chmod staging binary: %w", err)
 	}
 
-	// Self-check new binary before atomic swap to guarantee arch/binary integrity and prevent bricking.
+	// Self-check new binary before atomic swap to guarantee arch/binary/version integrity and prevent bricking.
 	checkCtx, checkCancel := context.WithTimeout(ctx, 10*time.Second)
 	defer checkCancel()
 	out, err := exec.CommandContext(checkCtx, tmpPath, "-version").CombinedOutput()
@@ -201,9 +203,14 @@ func (u *Updater) apply(ctx context.Context, d protocol.UpgradeDirective) error 
 		_ = os.Remove(tmpPath)
 		return fmt.Errorf("new binary self-check (-version) failed: %v (%s)", err, strings.TrimSpace(string(out)))
 	}
-	if u.opts.Component != "" && !strings.Contains(string(out), u.opts.Component) {
+	outStr := string(out)
+	if u.opts.Component != "" && !strings.Contains(outStr, u.opts.Component) {
 		_ = os.Remove(tmpPath)
 		return errors.New("new binary self-check output does not match component " + u.opts.Component)
+	}
+	if d.Version != "" && !strings.Contains(outStr, d.Version) {
+		_ = os.Remove(tmpPath)
+		return fmt.Errorf("new binary self-check version mismatch: expected %q in %q", d.Version, strings.TrimSpace(outStr))
 	}
 
 	if err := os.Rename(tmpPath, exePath); err != nil {

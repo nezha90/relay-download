@@ -759,12 +759,13 @@ type DeployPrecheckResp struct {
 }
 
 type DeployAgentAReq struct {
-	Host                   string   `json:"host"`
-	SSHPort                int      `json:"ssh_port,omitempty"`
-	SSHUser                string   `json:"ssh_user,omitempty"`
-	SSHPassword            string   `json:"ssh_password,omitempty"`
-	SSHPrivateKey          string   `json:"ssh_private_key,omitempty"`
-	NodeID                 string   `json:"node_id"`
+	Host                    string   `json:"host"`
+	SSHPort                 int      `json:"ssh_port,omitempty"`
+	SSHUser                 string   `json:"ssh_user,omitempty"`
+	SSHPassword             string   `json:"ssh_password,omitempty"`
+	SSHPrivateKey           string   `json:"ssh_private_key,omitempty"`
+	ExpectedHostFingerprint string   `json:"expected_host_fingerprint,omitempty"`
+	NodeID                  string   `json:"node_id"`
 	NodeName               string   `json:"node_name,omitempty"`
 	Projects               []string `json:"projects,omitempty"`
 	PublicPort             int      `json:"public_port,omitempty"`

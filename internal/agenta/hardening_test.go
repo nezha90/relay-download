@@ -182,4 +182,52 @@ func transferErrEIO() error {
 	return &os.PathError{Op: "stat", Path: "/mnt/ext1", Err: unix.EIO}
 }
 
+func TestLocalRegisterAuthAndPathHardening(t *testing.T) {
+	ag, dir := newTestAgentAForHardening(t, false)
+	mux := ag.localRoutes()
+
+	goodFile := filepath.Join(dir, "ok.bin")
+	if err := os.WriteFile(goodFile, []byte("hello"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+
+	// 1. Even with RequireLocalToken=false, /local/v1/register MUST require X-Local-Token when LocalToken is set.
+	body, _ := json.Marshal(protocol.LocalRegisterReq{ProjectID: "p1", LocalPath: goodFile, Filename: "ok.bin", Mode: "hardlink"})
+	reqNoTok := httptest.NewRequest(http.MethodPost, "http://127.0.0.1:18081/local/v1/register", bytes.NewReader(body))
+	reqNoTok.RemoteAddr = "127.0.0.1:54321"
+	recNoTok := httptest.NewRecorder()
+	mux.ServeHTTP(recNoTok, reqNoTok)
+	if recNoTok.Code != http.StatusUnauthorized {
+		t.Fatalf("expected 401 without X-Local-Token on /local/v1/register, got %d body=%s", recNoTok.Code, recNoTok.Body.String())
+	}
+
+	// 2. Even WITH X-Local-Token, forbidden system paths and Agent A's own TLS key / DataDir MUST be rejected (403).
+	for _, forbidden := range []string{"/etc/hosts", "/root/.ssh/id_rsa", ag.cfg.TLSKey, filepath.Join(ag.cfg.DataDir, "agent-a.db")} {
+		fb, _ := json.Marshal(protocol.LocalRegisterReq{ProjectID: "p1", LocalPath: forbidden, Filename: "x.bin", Mode: "hardlink"})
+		req := httptest.NewRequest(http.MethodPost, "http://127.0.0.1:18081/local/v1/register", bytes.NewReader(fb))
+		req.RemoteAddr = "127.0.0.1:54321"
+		req.Header.Set(protocol.HeaderLocalToken, "local-tok")
+		rec := httptest.NewRecorder()
+		mux.ServeHTTP(rec, req)
+		if rec.Code != http.StatusForbidden {
+			t.Fatalf("expected 403 for forbidden local_path %q, got %d body=%s", forbidden, rec.Code, rec.Body.String())
+		}
+	}
+
+	// 3. AllowedRegisterDirs restricts registration strictly to configured directories.
+	allowedDir := filepath.Join(dir, "allowed")
+	if err := os.MkdirAll(allowedDir, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	ag.cfg.AllowedRegisterDirs = []string{allowedDir}
+	reqOutside := httptest.NewRequest(http.MethodPost, "http://127.0.0.1:18081/local/v1/register", bytes.NewReader(body))
+	reqOutside.RemoteAddr = "127.0.0.1:54321"
+	reqOutside.Header.Set(protocol.HeaderLocalToken, "local-tok")
+	recOutside := httptest.NewRecorder()
+	mux.ServeHTTP(recOutside, reqOutside)
+	if recOutside.Code != http.StatusForbidden {
+		t.Fatalf("expected 403 for path outside AllowedRegisterDirs, got %d body=%s", recOutside.Code, recOutside.Body.String())
+	}
+}
+
 var _ = transfer.BufSize
