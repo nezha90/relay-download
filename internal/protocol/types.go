@@ -23,6 +23,9 @@ const (
 	HeaderTitanAuthEmail = "X-Titan-Auth-Email"
 	HeaderTitanAuthRole  = "X-Titan-Auth-Role"
 	HeaderTitanAuthName  = "X-Titan-Auth-Name"
+	HeaderOpsToken       = "X-Ops-Token"
+	HeaderOpsActor       = "X-Ops-Actor"
+	HeaderOpsReason      = "X-Ops-Reason"
 )
 
 const (

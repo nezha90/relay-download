@@ -32,6 +32,8 @@ type Config struct {
 	SSOProxySecret       string   `yaml:"sso_proxy_secret"`        // required when sso_proxy_cidrs is set: shared secret sent by SSO reverse proxy
 	SSOOnlyAdminConsole  bool     `yaml:"sso_only_admin_console"`  // when true, disables legacy static admin_token & admin_trusted_cidrs on /api/v1/admin/* (customer tokens & /api/v1/internal/* unaffected)
 	SSOLoginURL          string   `yaml:"sso_login_url"`           // optional: public SSO URL (e.g. "https://www.encaqad653.com/relay/") used for strict origin check & direct-access hint
+	OpsSocketPath        string   `yaml:"ops_socket_path"`         // optional: dedicated local-only Unix socket path (also loaded from RELAY_OPS_SOCKET_PATH)
+	OpsToken             string   `yaml:"ops_token"`               // required when ops_socket_path is set (also loaded from RELAY_OPS_INTERNAL_TOKEN); must be >=16 chars and distinct from all other secrets
 	NodeOfflineSec       int      `yaml:"node_offline_sec"`
 	JWTTTLSec            int      `yaml:"jwt_ttl_sec"`
 }
@@ -45,11 +47,24 @@ func LoadConfig(path string) (*Config, error) {
 	if err := yaml.Unmarshal(b, &cfg); err != nil {
 		return nil, fmt.Errorf("parse center config: %w", err)
 	}
+	cfg.ApplyEnvDefaults()
 	cfg.ApplyDefaults()
 	if err := cfg.Validate(); err != nil {
 		return nil, err
 	}
 	return &cfg, nil
+}
+
+// ApplyEnvDefaults populates optional local ops Unix socket settings from environment
+// variables when omitted from center.yaml, keeping ops credentials isolated in a
+// dedicated 0600 env file (e.g. /etc/relay/relay-ops.env).
+func (c *Config) ApplyEnvDefaults() {
+	if strings.TrimSpace(c.OpsSocketPath) == "" {
+		c.OpsSocketPath = strings.TrimSpace(os.Getenv("RELAY_OPS_SOCKET_PATH"))
+	}
+	if strings.TrimSpace(c.OpsToken) == "" {
+		c.OpsToken = strings.TrimSpace(os.Getenv("RELAY_OPS_INTERNAL_TOKEN"))
+	}
 }
 
 func (c *Config) ApplyDefaults() {
@@ -120,7 +135,24 @@ func (c *Config) Validate() error {
 			return fmt.Errorf("public_url must be a valid https:// URL when sso_proxy_cidrs is configured")
 		}
 	}
+	if _, err := ValidateOpsSocketConfig(c.opsSocketConfig()); err != nil {
+		return err
+	}
 	return nil
+}
+
+func (c *Config) opsSocketConfig() OpsSocketConfig {
+	return OpsSocketConfig{
+		SocketPath: c.OpsSocketPath,
+		Token:      c.OpsToken,
+		ForbiddenReuseTokens: map[string]string{
+			"admin_token":      c.AdminToken,
+			"internal_token":   c.InternalToken,
+			"center_secret":    c.CenterSecret,
+			"jwt_secret":       c.JWTSecret,
+			"sso_proxy_secret": c.SSOProxySecret,
+		},
+	}
 }
 
 func parseCIDRList(rawList []string, fieldName string) ([]netip.Prefix, error) {
