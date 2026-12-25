@@ -86,6 +86,8 @@ type Agent struct {
 	makeAPICli    func() *http.Client
 	claimClient   *http.Client
 	makeClaimCli  func() *http.Client
+	ackClient     *http.Client
+	makeAckCli    func() *http.Client
 	hbClient      *http.Client
 	sseClient     *http.Client
 	streamMu             sync.RWMutex
@@ -307,6 +309,40 @@ func New(cfg *Config, logger *slog.Logger) (*Agent, error) {
 		}
 	}
 
+	makeAckClient := func() *http.Client {
+		// Dedicated HTTP/1.1 client for batch-ack RPCs so a warm CGNAT 5-tuple is isolated from
+		// discover/renew traffic, blackholed handshakes fail fast (2.5s), and idle-conn eviction
+		// on ACK transport error never disrupts claimClient or data-plane streams.
+		ackTLS := clientTLS.Clone()
+		ackTLS.NextProtos = []string{"http/1.1"}
+		ackTLS.ClientSessionCache = tls.NewLRUClientSessionCache(32)
+		ackDialer := &net.Dialer{
+			Timeout:   2500 * time.Millisecond,
+			KeepAlive: 15 * time.Second,
+		}
+		ackIdle := 120 * time.Second
+		if cfg.StreamConnMaxAgeSec > 0 && time.Duration(cfg.StreamConnMaxAgeSec)*time.Second < ackIdle {
+			ackIdle = time.Duration(cfg.StreamConnMaxAgeSec) * time.Second
+			if ackIdle < 5*time.Second {
+				ackIdle = 5 * time.Second
+			}
+		}
+		return &http.Client{
+			Timeout: 15 * time.Second,
+			Transport: &http.Transport{
+				DialContext:           ackDialer.DialContext,
+				TLSClientConfig:       ackTLS,
+				ForceAttemptHTTP2:     false,
+				TLSNextProto:          make(map[string]func(authority string, c *tls.Conn) http.RoundTripper),
+				MaxIdleConns:          16,
+				MaxIdleConnsPerHost:   4,
+				IdleConnTimeout:       ackIdle,
+				TLSHandshakeTimeout:   2500 * time.Millisecond,
+				ResponseHeaderTimeout: 8 * time.Second,
+			},
+		}
+	}
+
 	makeHBClient := func() *http.Client {
 		// Dedicated HTTP/1.1 client for Center heartbeats so a stalled/half-open keep-alive
 		// socket can be evicted and retried on a fresh TCP/CGNAT 5-tuple without disturbing
@@ -370,6 +406,8 @@ func New(cfg *Config, logger *slog.Logger) (*Agent, error) {
 		makeAPICli:      makeAPIClient,
 		claimClient:     makeClaimClient(),
 		makeClaimCli:    makeClaimClient,
+		ackClient:       makeAckClient(),
+		makeAckCli:      makeAckClient,
 		hbClient:        makeHBClient(),
 		sseClient:       makeSSEClient(),
 		streamClients:   streamClients,
@@ -448,6 +486,27 @@ func (a *Agent) getClaimClient() *http.Client {
 	return cli
 }
 
+func (a *Agent) getAckClient() *http.Client {
+	a.apiMu.RLock()
+	cli := a.ackClient
+	if cli == nil || (a.ownedAPICli != nil && a.apiClient != a.ownedAPICli) {
+		cli = a.apiClient
+	}
+	a.apiMu.RUnlock()
+	return cli
+}
+
+func (a *Agent) evictAckIdleConns() {
+	a.apiMu.RLock()
+	cli := a.ackClient
+	a.apiMu.RUnlock()
+	if cli != nil {
+		if tr, ok := cli.Transport.(*http.Transport); ok {
+			tr.CloseIdleConnections()
+		}
+	}
+}
+
 func (a *Agent) getHBClient() *http.Client {
 	a.apiMu.RLock()
 	cli := a.hbClient
@@ -474,14 +533,18 @@ func (a *Agent) rotateAPIClient(expected *http.Client) {
 	freshAPI := a.makeAPICli()
 	a.apiClient = freshAPI
 	a.ownedAPICli = freshAPI
-	var oldClaim *http.Client
+	var oldClaim, oldAck *http.Client
 	if a.makeClaimCli != nil {
 		oldClaim = a.claimClient
 		a.claimClient = a.makeClaimCli()
 	}
+	if a.makeAckCli != nil {
+		oldAck = a.ackClient
+		a.ackClient = a.makeAckCli()
+	}
 	a.apiMu.Unlock()
 
-	for _, retired := range []*http.Client{old, oldClaim} {
+	for _, retired := range []*http.Client{old, oldClaim, oldAck} {
 		if retired != nil {
 			if tr, ok := retired.Transport.(*http.Transport); ok {
 				tr.CloseIdleConnections()
@@ -501,6 +564,10 @@ func (a *Agent) doAPI(req *http.Request) (*http.Response, error) {
 
 func (a *Agent) doClaim(req *http.Request) (*http.Response, error) {
 	return a.getClaimClient().Do(req)
+}
+
+func (a *Agent) doAck(req *http.Request) (*http.Response, error) {
+	return a.getAckClient().Do(req)
 }
 
 func defaultStreamTransportSpec(cfg *Config) streamTransportSpec {
@@ -2086,7 +2153,7 @@ var (
 	discoverStaleFallbackTTL = 10 * time.Minute
 	heartbeatAttemptTimeout  = 6 * time.Second
 	solePeerClaimCooldown    = 2 * time.Second
-	batchAckRPCTimeout       = 6 * time.Second
+	batchAckRPCTimeout       = 10 * time.Second
 )
 
 func (a *Agent) invalidateDiscover(projectID string) {
@@ -3436,7 +3503,7 @@ func (a *Agent) sendAck(ctx context.Context, ack PendingAck) error {
 	req.Header.Set("Content-Type", "application/json")
 	req.Header.Set(protocol.HeaderLeaseToken, ack.LeaseToken)
 
-	resp, err := a.doAPI(a.withTLSTrace(req, ctx, ""))
+	resp, err := a.doAck(a.withTLSTrace(req, ctx, ack.ANodeID))
 	if err != nil {
 		return err
 	}
@@ -3513,7 +3580,11 @@ func (a *Agent) sendBatchAck(ctx context.Context, publicAddr string, acks []Pend
 	}
 	req.Header.Set("Content-Type", "application/json")
 
-	resp, err := a.doAPI(a.withTLSTrace(req, ctx, ""))
+	aNodeID := ""
+	if len(acks) > 0 {
+		aNodeID = acks[0].ANodeID
+	}
+	resp, err := a.doAck(a.withTLSTrace(req, ctx, aNodeID))
 	if err != nil {
 		return nil, false, 0, err
 	}
@@ -3566,6 +3637,10 @@ func (a *Agent) shouldRetryAckPeer(pubAddr string, now time.Time) bool {
 }
 
 func (a *Agent) recordAckPeerResult(pubAddr string, ok bool) {
+	a.recordAckPeerResultForNode(pubAddr, "", ok)
+}
+
+func (a *Agent) recordAckPeerResultForNode(pubAddr, aNodeID string, ok bool) {
 	a.peerMu.Lock()
 	defer a.peerMu.Unlock()
 	if a.ackPeerBackoff == nil {
@@ -3578,7 +3653,10 @@ func (a *Agent) recordAckPeerResult(pubAddr string, ok bool) {
 	st := a.ackPeerBackoff[pubAddr]
 	st.failures++
 	// Keep retry backoff well below the 300s lease TTL so transient WAN loss never
-	// causes dispatch nodes to reap already-landed files back to READY.
+	// causes dispatch nodes to reap already-landed files back to READY. When data is
+	// actively streaming from this exact dispatch node (CGNAT transient control drop),
+	// cap backoff at 2s so batch-ack never stalls for 60-146s and empties Center's 60s
+	// live speed ring to phantom 0 B/s.
 	delay := 5 * time.Second
 	switch {
 	case st.failures == 2:
@@ -3587,6 +3665,9 @@ func (a *Agent) recordAckPeerResult(pubAddr string, ok bool) {
 		delay = 30 * time.Second
 	case st.failures >= 4:
 		delay = 60 * time.Second
+	}
+	if aNodeID != "" && a.peerRecentlyHealthy(aNodeID, 30*time.Second) && delay > 2*time.Second {
+		delay = 2 * time.Second
 	}
 	st.nextRetry = time.Now().Add(delay)
 	a.ackPeerBackoff[pubAddr] = st
@@ -3657,13 +3738,22 @@ func (a *Agent) flushPendingAcks(ctx context.Context) {
 					end = len(items)
 				}
 				chunk := items[start:end]
-				reqCtx, cancel := context.WithTimeout(ctx, batchAckRPCTimeout)
-				doneIDs, fallback, status, err := a.sendBatchAck(reqCtx, addr, chunk)
-				cancel()
-				if err != nil && status == 0 && ctx.Err() == nil {
-					retryCtx, retryCancel := context.WithTimeout(ctx, batchAckRPCTimeout)
-					doneIDs, fallback, _, err = a.sendBatchAck(retryCtx, addr, chunk)
-					retryCancel()
+				var (
+					doneIDs  []string
+					fallback bool
+					status   int
+					err      error
+				)
+				for attempt := 0; attempt < 3; attempt++ {
+					reqCtx, cancel := context.WithTimeout(ctx, batchAckRPCTimeout)
+					doneIDs, fallback, status, err = a.sendBatchAck(reqCtx, addr, chunk)
+					cancel()
+					if err == nil || status != 0 || ctx.Err() != nil {
+						break
+					}
+					// Transport failure (CGNAT blackholed socket / TLS timeout): evict idle
+					// ackClient sockets immediately so the next attempt dials a fresh 5-tuple.
+					a.evictAckIdleConns()
 				}
 				if err != nil {
 					peerFailed = true
@@ -3692,7 +3782,11 @@ func (a *Agent) flushPendingAcks(ctx context.Context) {
 				}
 				peerDone = append(peerDone, doneIDs...)
 			}
-			a.recordAckPeerResult(addr, !peerFailed)
+			aNodeID := ""
+			if len(items) > 0 {
+				aNodeID = items[0].ANodeID
+			}
+			a.recordAckPeerResultForNode(addr, aNodeID, !peerFailed)
 			if len(peerDone) > 0 {
 				allDoneMu.Lock()
 				allDone = append(allDone, peerDone...)

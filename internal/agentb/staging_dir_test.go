@@ -340,4 +340,24 @@ func TestBatchAckDropsTerminalRejectionsAndClearsBackoff(t *testing.T) {
 	if got := ag.pendingAckCount.Load(); got != 0 {
 		t.Fatalf("expected atomic pendingAckCount=0, got %d", got)
 	}
+
+	// Negative spec: when a dispatch peer is actively streaming downloads (peerRecentlyHealthy),
+	// repeated CGNAT batch-ack transport failures MUST cap backoff at <= 2s (never 60s -> phantom 0 B/s!).
+	ag.recordPeerProgress("a-1")
+	for i := 0; i < 5; i++ {
+		ag.recordAckPeerResultForNode(srv.URL, "a-1", false)
+	}
+	if ag.shouldRetryAckPeer(srv.URL, time.Now().Add(500*time.Millisecond)) {
+		t.Fatal("expected brief <=2s backoff immediately after failure")
+	}
+	if !ag.shouldRetryAckPeer(srv.URL, time.Now().Add(2500*time.Millisecond)) {
+		t.Fatal("active streaming peer MUST NOT back off batch-ack beyond 2s (prevents 61-146s 0 B/s UI drop)")
+	}
+	// Whereas an inactive/offline peer (no recent download progress) MUST still back off to 60s.
+	for i := 0; i < 4; i++ {
+		ag.recordAckPeerResultForNode("https://dead-peer.invalid:8443", "a-dead", false)
+	}
+	if ag.shouldRetryAckPeer("https://dead-peer.invalid:8443", time.Now().Add(30*time.Second)) {
+		t.Fatal("genuinely offline peer without recent stream progress must keep 60s backoff")
+	}
 }
