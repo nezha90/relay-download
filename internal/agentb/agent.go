@@ -7,7 +7,6 @@ import (
 	"crypto/sha256"
 	"crypto/tls"
 	"encoding/base64"
-	"encoding/binary"
 	"encoding/hex"
 	"encoding/json"
 	"errors"
@@ -162,10 +161,8 @@ type Agent struct {
 	diskRRIdx atomic.Uint64
 	projRRIdx atomic.Uint64
 
-	activeCount      atomic.Int32
-	activeLargeCount atomic.Int32
-	pendingAckCount  atomic.Int64
-	hashRAMBytes    atomic.Int64
+	activeCount     atomic.Int32
+	pendingAckCount atomic.Int64
 	paused          atomic.Bool
 
 	// Optional metrics & test hooks.
@@ -1874,23 +1871,16 @@ func (a *Agent) resumePersistedDownloads(ctx context.Context) {
 		if err := a.workGate.Acquire(ctx); err != nil {
 			return
 		}
-		isLarge := dlCopy.Size >= workloadLargeMinBytes
-		if isLarge {
-			a.activeLargeCount.Add(1)
-		}
 		a.incProjectInFlight(dlCopy.ProjectID)
 		a.wg.Add(1)
-		go func(large bool) {
+		go func() {
 			defer func() {
-				if large {
-					a.activeLargeCount.Add(-1)
-				}
 				a.decProjectInFlight(dlCopy.ProjectID)
 				a.workGate.Release()
 				a.wg.Done()
 			}()
 			a.runDownload(ctx, dlCopy)
-		}(isLarge)
+		}()
 	}
 }
 
@@ -2801,9 +2791,7 @@ func (a *Agent) scanProjectWithLimit(ctx context.Context, projectID string, maxS
 			for _, dl := range dls {
 				if dl.Size > tinyCompanionMaxBytes {
 					batchHasNonTiny = true
-				}
-				if dl.Size >= workloadLargeMinBytes {
-					a.activeLargeCount.Add(1)
+					break
 				}
 			}
 			for i, dl := range dls {
@@ -2820,14 +2808,10 @@ func (a *Agent) scanProjectWithLimit(ctx context.Context, projectID string, maxS
 					// acquire an extra slot if free; otherwise run unslotted without over-releasing.
 					holdsSlot = a.workGate.TryAcquire()
 				}
-				isLarge := dl.Size >= workloadLargeMinBytes
 				a.incProjectInFlight(dl.ProjectID)
 				a.wg.Add(1)
-				go func(item ActiveDownload, releaseWorkSlot, releaseCompSlot, decLarge bool) {
+				go func(item ActiveDownload, releaseWorkSlot, releaseCompSlot bool) {
 					defer func() {
-						if decLarge {
-							a.activeLargeCount.Add(-1)
-						}
 						a.decProjectInFlight(item.ProjectID)
 						if releaseWorkSlot {
 							a.workGate.Release()
@@ -2844,7 +2828,7 @@ func (a *Agent) scanProjectWithLimit(ctx context.Context, projectID string, maxS
 						}
 					}()
 					a.runDownload(ctx, item)
-				}(dl, holdsSlot, useCompanionLane, isLarge)
+				}(dl, holdsSlot, useCompanionLane)
 			}
 
 			if len(claimed) < reserved {
@@ -3021,92 +3005,18 @@ func (a *Agent) runDownload(ctx context.Context, dl ActiveDownload) {
 		backoff       = 100 * time.Millisecond
 	)
 
-	activeDisks := len(a.enabledDestDirsFor(dl.ProjectID))
-	streamLim := 0
-	if a.streamGate != nil {
-		streamLim = a.streamGate.Limit()
-	}
-	totalInFlight := 1
-	if a.workGate != nil {
-		if inf := a.workGate.InFlight(); inf > totalInFlight {
-			totalInFlight = inf
-		}
-	}
-	chunkWorkers := computeElasticChunkWorkers(
-		dl.Size,
-		a.cfg.ChunkConcurrency,
-		a.cfg.ChunkSizeMB,
-		a.cfg.ChunkThresholdMB,
-		streamLim,
-		totalInFlight,
-		int(a.activeLargeCount.Load()),
-		activeDisks,
-		a.activeNetProfile(),
-	)
-	useChunked := chunkWorkers > 1
+	// Multi-range chunking is strictly disabled (single-stream per file + adaptive concurrency only).
+	// If an orphaned legacy .part.bitmap exists from a pre-upgrade chunked download, remove both
+	// .part.bitmap and the sparse out-of-order .part so single-stream restarts cleanly from offset 0.
 	bitmapPath := dl.PartPath + ".bitmap"
-	if useChunked {
-		// If a prior single-stream partial file exists WITHOUT a chunk bitmap, preserve single-stream resume compatibility.
-		if st, err := os.Stat(dl.PartPath); err == nil && st.Size() > 0 && st.Size() < dl.Size {
-			if _, bmErr := os.Stat(bitmapPath); errors.Is(bmErr, os.ErrNotExist) {
-				useChunked = false
-			}
-		}
-	}
-
-	if useChunked {
-		pipelinedSHA, statusCode, chunkErr := a.downloadChunked(ctx, dl, chunkWorkers)
-		if chunkErr != nil {
-			if ctx.Err() != nil {
-				// Preserve .part and .part.bitmap so restart resumes only unfinished chunks!
-				return
-			}
-			if errors.Is(chunkErr, errPeerDraining) {
-				a.logger.Warn("dispatch node shutting down during chunked download, releasing slot cleanly", "file_id", dl.FileID, "a_node", dl.ANodeID)
-				a.markPeerDead(dl.ANodeID, 20*time.Second)
-				a.expireDiscover(dl.ProjectID)
-				_ = os.Remove(dl.PartPath)
-				_ = os.Remove(bitmapPath)
-				_ = a.store.DeleteActive(dl.FileID)
-				return
-			}
-			if statusCode == http.StatusConflict || statusCode == http.StatusNotFound || statusCode == http.StatusGone {
-				a.logger.Warn("lease expired or file gone on A during chunked download, abandoning", "file_id", dl.FileID, "status", statusCode)
-				_ = os.Remove(dl.PartPath)
-				_ = os.Remove(bitmapPath)
-				_ = a.store.DeleteActive(dl.FileID)
-				return
-			}
-			if a.handleLocalDiskErr(diskRoot, chunkErr) {
-				_ = os.Remove(dl.PartPath)
-				_ = os.Remove(bitmapPath)
-				_ = a.store.DeleteActive(dl.FileID)
-				_ = a.sendNack(ctx, dl, "receiver disk detached/io fault")
-				return
-			}
-			if !dl.LeaseExpiresAt.IsZero() && time.Now().After(dl.LeaseExpiresAt) {
-				a.logger.Warn("chunked download failed past lease expiry, releasing slot", "file_id", dl.FileID, "a_node", dl.ANodeID, "err", chunkErr)
-				a.markPeerUnreachable(dl.ProjectID, dl.ANodeID)
-				_ = os.Remove(dl.PartPath)
-				_ = os.Remove(bitmapPath)
-				_ = a.store.DeleteActive(dl.FileID)
-				return
-			}
-			a.logger.Warn("chunked download failed, falling back to resumable single-stream", "file_id", dl.FileID, "err", chunkErr)
-			_ = os.Remove(dl.PartPath)
-			_ = os.Remove(bitmapPath)
-			useChunked = false
-		} else {
-			if pipelinedSHA != "" {
-				continuousSHA = pipelinedSHA
-			}
-			_ = os.Remove(bitmapPath)
-		}
+	if _, bmErr := os.Stat(bitmapPath); bmErr == nil {
+		_ = os.Remove(bitmapPath)
+		_ = os.Remove(dl.PartPath)
 	}
 
 	const maxConsecutiveNoProgress = 5
 	consecutiveNoProgress := 0
-	for !useChunked {
+	for {
 		if ctx.Err() != nil {
 			// Keep .part and BoltDB record intact so next startup can resume!
 			return
@@ -3302,521 +3212,6 @@ func (a *Agent) runDownload(ctx context.Context, dl ActiveDownload) {
 		a.netTracker.RecordCompletedFile(time.Now(), dl.Size, time.Since(startTime))
 	}
 	a.logger.Info("download verified and committed", "file_id", dl.FileID, "project", dl.ProjectID, "target", targetPath, "size", dl.Size)
-}
-
-const chunkBitmapHeaderSize = 24
-
-var chunkBitmapMagic = [8]byte{'R', 'C', 'H', 'K', '0', '0', '0', '1'}
-
-// effectiveChunkSize adapts chunk size cleanly across KB..hundreds-of-GB file sizes so
-// multi-100GB files keep sequential disk writes and tiny (<10KB) resume bitmaps.
-func effectiveChunkSize(fileSize int64, baseMB int) int64 {
-	base := int64(baseMB) << 20
-	if base <= 0 {
-		base = 4 << 20
-	}
-	switch {
-	case fileSize >= workloadHugeMinBytes && base < 32<<20:
-		return 32 << 20 // >= 2 GiB (up to 100s of GiB): 32 MiB sequential chunks
-	case fileSize >= workloadLargeMinBytes && base < 16<<20:
-		return 16 << 20 // 100 MiB .. 2 GiB: 16 MiB sequential chunks
-	default:
-		return base
-	}
-}
-
-type chunkBitmap struct {
-	mu   sync.Mutex
-	f    *os.File
-	bits []byte
-}
-
-func openOrInitChunkBitmap(partPath, bitmapPath string, fileSize, chunkSize int64, numChunks int) (*os.File, *chunkBitmap, bool, error) {
-	bitBytes := (numChunks + 7) / 8
-	expectedBMSize := int64(chunkBitmapHeaderSize + bitBytes)
-
-	// Try resuming from existing pre-sized .part + matching .bitmap.
-	if pSt, pErr := os.Stat(partPath); pErr == nil && pSt.Size() == fileSize {
-		if raw, bErr := os.ReadFile(bitmapPath); bErr == nil && int64(len(raw)) == expectedBMSize {
-			if bytes.Equal(raw[:8], chunkBitmapMagic[:]) &&
-				int64(binary.BigEndian.Uint64(raw[8:16])) == fileSize &&
-				int64(binary.BigEndian.Uint64(raw[16:24])) == chunkSize {
-				pf, err := os.OpenFile(partPath, os.O_RDWR, 0o644)
-				if err == nil {
-					bf, bOpenErr := os.OpenFile(bitmapPath, os.O_RDWR, 0o644)
-					if bOpenErr == nil {
-						bits := make([]byte, bitBytes)
-						copy(bits, raw[chunkBitmapHeaderSize:])
-						return pf, &chunkBitmap{f: bf, bits: bits}, true, nil
-					}
-					_ = pf.Close()
-				}
-			}
-		}
-	}
-
-	// Fresh chunked download: create pre-sized .part and zeroed .bitmap header.
-	pf, err := os.OpenFile(partPath, os.O_CREATE|os.O_RDWR|os.O_TRUNC, 0o644)
-	if err != nil {
-		return nil, nil, false, err
-	}
-	if err := pf.Truncate(fileSize); err != nil {
-		_ = pf.Close()
-		return nil, nil, false, err
-	}
-	bf, err := os.OpenFile(bitmapPath, os.O_CREATE|os.O_RDWR|os.O_TRUNC, 0o644)
-	if err != nil {
-		_ = pf.Close()
-		return nil, nil, false, err
-	}
-	initBuf := make([]byte, expectedBMSize)
-	copy(initBuf[:8], chunkBitmapMagic[:])
-	binary.BigEndian.PutUint64(initBuf[8:16], uint64(fileSize))
-	binary.BigEndian.PutUint64(initBuf[16:24], uint64(chunkSize))
-	if _, err := bf.WriteAt(initBuf, 0); err != nil {
-		_ = bf.Close()
-		_ = pf.Close()
-		return nil, nil, false, err
-	}
-	return pf, &chunkBitmap{f: bf, bits: make([]byte, bitBytes)}, false, nil
-}
-
-func (cb *chunkBitmap) isDone(idx int) bool {
-	cb.mu.Lock()
-	done := (cb.bits[idx/8] & (1 << uint(idx%8))) != 0
-	cb.mu.Unlock()
-	return done
-}
-
-func (cb *chunkBitmap) markDone(idx int) {
-	cb.mu.Lock()
-	bIdx := idx / 8
-	cb.bits[bIdx] |= 1 << uint(idx%8)
-	val := [1]byte{cb.bits[bIdx]}
-	_, _ = cb.f.WriteAt(val[:], int64(chunkBitmapHeaderSize+bIdx))
-	cb.mu.Unlock()
-}
-
-func (cb *chunkBitmap) close() {
-	if cb != nil && cb.f != nil {
-		// Temp resume bitmap is deleted right after commit; avoid extra HDD fsync barriers here.
-		_ = cb.f.Close()
-	}
-}
-
-func (a *Agent) downloadChunked(ctx context.Context, dl ActiveDownload, workers int) (string, int, error) {
-	chunkSize := effectiveChunkSize(dl.Size, a.cfg.ChunkSizeMB)
-	numChunks := int((dl.Size + chunkSize - 1) / chunkSize)
-	bitmapPath := dl.PartPath + ".bitmap"
-
-	f, bm, resumed, err := openOrInitChunkBitmap(dl.PartPath, bitmapPath, dl.Size, chunkSize, numChunks)
-	if err != nil {
-		return "", 0, err
-	}
-	defer bm.close()
-
-	type byteRange struct {
-		idx   int
-		start int64
-		end   int64
-	}
-
-	var (
-		completedBytes int64
-		pendingCount   int
-	)
-	for i := 0; i < numChunks; i++ {
-		start := int64(i) * chunkSize
-		end := start + chunkSize - 1
-		if end >= dl.Size {
-			end = dl.Size - 1
-		}
-		if bm.isDone(i) {
-			completedBytes += end - start + 1
-		} else {
-			pendingCount++
-		}
-	}
-	if resumed && completedBytes > 0 {
-		a.ResumeCount.Add(1)
-		a.logger.Info("resuming chunked download from bitmap", "file_id", dl.FileID, "done_bytes", completedBytes, "total_bytes", dl.Size, "pending_chunks", pendingCount)
-	}
-	if pendingCount == 0 {
-		if err := f.Close(); err != nil {
-			return "", 0, err
-		}
-		return "", http.StatusOK, nil
-	}
-
-	chunkCtx, cancelChunks := context.WithCancel(ctx)
-	defer cancelChunks()
-
-	// Pipelined prefix SHA256 hasher (for fresh downloads): hashes completed sequential prefix chunks
-	// directly from bounded in-RAM buffers (zero disk readback on spinning HDDs and 10Gbps NVMe!),
-	// falling back to SectionReader only if out-of-order lag exceeds the 32MiB RAM cache budget.
-	type hashedChunk struct {
-		idx  int
-		data []byte // nil if omitted to stay within RAM budget
-	}
-	var (
-		hashCh       chan hashedChunk
-		hashDone     chan struct{}
-		pipelinedSHA string
-		hashErr      error
-	)
-	const maxGlobalHashRAM = 512 << 20
-	if !resumed {
-		chCap := numChunks
-		if chCap > 256 {
-			chCap = 256
-		}
-		hashCh = make(chan hashedChunk, chCap)
-		hashDone = make(chan struct{})
-		go func() {
-			defer close(hashDone)
-			ready := make([]bool, numChunks)
-			cached := make([][]byte, numChunks)
-			defer func() {
-				// Release any remaining budgeted RAM on early exit/cancel.
-				for i, mem := range cached {
-					if mem != nil {
-						a.hashRAMBytes.Add(-int64(len(mem)))
-						cached[i] = nil
-					}
-				}
-			}()
-			nextIdx := 0
-			h := sha256.New()
-			bufPtr := transfer.GetBuf()
-			defer transfer.PutBuf(bufPtr)
-			buf := *bufPtr
-
-			for item := range hashCh {
-				ready[item.idx] = true
-				cached[item.idx] = item.data
-				for nextIdx < numChunks && ready[nextIdx] {
-					if chunkCtx.Err() != nil {
-						return
-					}
-					if mem := cached[nextIdx]; mem != nil {
-						_, _ = h.Write(mem)
-						cached[nextIdx] = nil
-						a.hashRAMBytes.Add(-int64(len(mem)))
-					} else {
-						st := int64(nextIdx) * chunkSize
-						ln := chunkSize
-						if st+ln > dl.Size {
-							ln = dl.Size - st
-						}
-						sr := io.NewSectionReader(f, st, ln)
-						if _, err := io.CopyBuffer(h, sr, buf); err != nil {
-							hashErr = err
-							return
-						}
-					}
-					nextIdx++
-				}
-			}
-			if nextIdx == numChunks && hashErr == nil {
-				pipelinedSHA = hex.EncodeToString(h.Sum(nil))
-			}
-		}()
-	}
-
-	if workers < 1 {
-		workers = 1
-	}
-	if workers > pendingCount {
-		workers = pendingCount
-	}
-
-	// Bounded channel fed lazily so even a multi-TB file uses O(1) memory.
-	jobs := make(chan byteRange, workers*2)
-	go func() {
-		defer close(jobs)
-		for i := 0; i < numChunks; i++ {
-			if bm.isDone(i) {
-				continue
-			}
-			start := int64(i) * chunkSize
-			end := start + chunkSize - 1
-			if end >= dl.Size {
-				end = dl.Size - 1
-			}
-			select {
-			case jobs <- byteRange{idx: i, start: start, end: end}:
-			case <-chunkCtx.Done():
-				return
-			}
-		}
-	}()
-
-	var (
-		firstErrMu  sync.Mutex
-		firstErr    error
-		firstStatus int
-		wg          sync.WaitGroup
-	)
-	recordErr := func(status int, err error) {
-		firstErrMu.Lock()
-		if firstErr == nil {
-			firstErr = err
-			firstStatus = status
-		}
-		firstErrMu.Unlock()
-		cancelChunks()
-	}
-
-	for i := 0; i < workers; i++ {
-		wg.Add(1)
-		go func() {
-			defer wg.Done()
-			for rg := range jobs {
-				if chunkCtx.Err() != nil {
-					return
-				}
-				var memBuf []byte
-				cLen := rg.end - rg.start + 1
-				if hashCh != nil && cLen <= 16<<20 && a.hashRAMBytes.Add(cLen) <= maxGlobalHashRAM {
-					memBuf = make([]byte, cLen)
-				} else if hashCh != nil && cLen <= 16<<20 {
-					a.hashRAMBytes.Add(-cLen)
-				}
-				status, err := a.fetchRangeWithRetry(chunkCtx, dl, f, rg.start, rg.end, memBuf)
-				if err != nil {
-					if memBuf != nil {
-						a.hashRAMBytes.Add(-int64(len(memBuf)))
-					}
-					recordErr(status, err)
-					return
-				}
-				bm.markDone(rg.idx)
-				if hashCh != nil {
-					select {
-					case hashCh <- hashedChunk{idx: rg.idx, data: memBuf}:
-					case <-chunkCtx.Done():
-						if memBuf != nil {
-							a.hashRAMBytes.Add(-int64(len(memBuf)))
-						}
-					case <-hashDone:
-						if memBuf != nil {
-							a.hashRAMBytes.Add(-int64(len(memBuf)))
-						}
-					}
-				}
-			}
-		}()
-	}
-	wg.Wait()
-	if hashCh != nil {
-		close(hashCh)
-		<-hashDone
-	}
-
-	if firstErr != nil {
-		_ = f.Close()
-		return "", firstStatus, firstErr
-	}
-	// Rely on kernel background writeback after Close + SHA256 verify + atomic Rename
-	// so spinning HDDs are never stalled by per-file fsync or whole-mount SyncFS barriers.
-	if err := f.Close(); err != nil {
-		return "", 0, err
-	}
-	if hashErr != nil {
-		// Fall back safely to post-download full-file HashFile in runDownload.
-		pipelinedSHA = ""
-	}
-	return pipelinedSHA, http.StatusOK, nil
-}
-
-func (a *Agent) fetchRangeWithRetry(ctx context.Context, dl ActiveDownload, f *os.File, start, end int64, memBuf []byte) (int, error) {
-	u := strings.TrimRight(dl.PublicAddr, "/") + "/api/v1/files/" + url.PathEscape(dl.FileID) + "/stream"
-	cur := start
-	backoff := 100 * time.Millisecond
-
-	for attempt := 0; attempt < 8; attempt++ {
-		if ctx.Err() != nil {
-			return 0, ctx.Err()
-		}
-		if err := a.streamGate.Acquire(ctx); err != nil {
-			return 0, err
-		}
-
-		// Per-attempt stall & slow-flow watchdog: if a single WAN TCP flow stalls for >8s
-		// OR degrades below 32 KB/s after 6s of body transfer (excluding TLS handshake time),
-		// abort this range attempt and immediately retry on a fresh TCP socket from the pool.
-		reqCtx, reqCancel := context.WithCancel(ctx)
-		attemptStart := time.Now()
-		var lastActivity atomic.Int64
-		var bodyStart atomic.Int64
-		var attemptBytes atomic.Int64
-		var watchdogCanceled atomic.Bool
-		lastActivity.Store(attemptStart.UnixNano())
-		watchDone := make(chan struct{})
-		go func() {
-			t := time.NewTicker(streamWatchdogTick)
-			defer t.Stop()
-			for {
-				select {
-				case <-watchDone:
-					return
-				case <-reqCtx.Done():
-					return
-				case <-t.C:
-					if time.Since(time.Unix(0, lastActivity.Load())) > streamStallTimeout {
-						watchdogCanceled.Store(true)
-						reqCancel()
-						return
-					}
-					if a.limiter == nil || a.limiter.Rate() <= 0 {
-						if bs := bodyStart.Load(); bs > 0 {
-							if elapsed := time.Since(time.Unix(0, bs)); elapsed > 6*time.Second {
-								if float64(attemptBytes.Load())/elapsed.Seconds() < 32*1024 {
-									watchdogCanceled.Store(true)
-									reqCancel()
-									return
-								}
-							}
-						}
-					}
-				}
-			}
-		}()
-
-		var subMem []byte
-		if memBuf != nil {
-			subMem = memBuf[cur-start:]
-		}
-		if a.netTracker != nil {
-			a.netTracker.RecordStreamAttempt(time.Now())
-		}
-		written, status, streamErr, usedCli := a.streamRangeOnce(reqCtx, ctx, dl.ANodeID, u, dl.LeaseToken, f, cur, end, subMem, &lastActivity, &bodyStart, &attemptBytes)
-		close(watchDone)
-		reqCancel()
-		a.streamGate.Release()
-		if streamErr != nil && watchdogCanceled.Load() {
-			if a.netTracker != nil {
-				a.netTracker.RecordStallEvict(time.Now())
-			}
-			a.evictStalledStreamClient(usedCli)
-		}
-
-		if written > 0 {
-			a.recordPeerProgress(dl.ANodeID)
-		}
-		cur += written
-		if streamErr == nil && cur > end {
-			return http.StatusPartialContent, nil
-		}
-		if errors.Is(streamErr, errPeerDraining) {
-			return status, errPeerDraining
-		}
-		if status == http.StatusServiceUnavailable {
-			a.recordPeerBackpressure(dl.ProjectID, dl.ANodeID)
-		} else if streamErr != nil && ctx.Err() == nil && !watchdogCanceled.Load() && status != http.StatusConflict && status != http.StatusNotFound && status != http.StatusGone {
-			a.adaptive.RecordError()
-		}
-		if status == http.StatusConflict || status == http.StatusNotFound || status == http.StatusGone {
-			return status, streamErr
-		}
-		if written > 0 {
-			backoff = 100 * time.Millisecond
-			if attempt > 0 {
-				attempt-- // made forward progress -> don't burn retry budget
-			}
-		}
-		timer := time.NewTimer(backoff)
-		select {
-		case <-ctx.Done():
-			timer.Stop()
-			return 0, ctx.Err()
-		case <-timer.C:
-		}
-		backoff *= 2
-		if backoff > 3*time.Second {
-			backoff = 3 * time.Second
-		}
-	}
-	return 0, fmt.Errorf("range %d-%d exhausted retries at offset %d", start, end, cur)
-}
-
-func (a *Agent) streamRangeOnce(ctx, parentCtx context.Context, aNodeID, streamURL, leaseToken string, f *os.File, start, end int64, memBuf []byte, lastActivity, bodyStart, attemptBytes *atomic.Int64) (int64, int, error, *http.Client) {
-	req, err := http.NewRequestWithContext(ctx, http.MethodGet, streamURL, nil)
-	if err != nil {
-		return 0, 0, err, nil
-	}
-	req.Header.Set(protocol.HeaderLeaseToken, leaseToken)
-	req.Header.Set("Range", fmt.Sprintf("bytes=%d-%d", start, end))
-	if hint := a.effectiveConnHint(); hint != "" {
-		req.Header.Set(protocol.HeaderConnHint, hint)
-	}
-
-	cli := a.nextStreamClient()
-	resp, err := cli.Do(a.withTLSTrace(req, parentCtx, aNodeID))
-	if err != nil {
-		return 0, 0, err, cli
-	}
-	defer resp.Body.Close()
-
-	if resp.StatusCode != http.StatusPartialContent && !(start == 0 && resp.StatusCode == http.StatusOK) {
-		if resp.Header.Get(protocol.HeaderDraining) == "1" {
-			return 0, resp.StatusCode, errPeerDraining, cli
-		}
-		return 0, resp.StatusCode, fmt.Errorf("range stream returned HTTP %d", resp.StatusCode), cli
-	}
-	nowNano := time.Now().UnixNano()
-	lastActivity.Store(nowNano)
-	bodyStart.Store(nowNano)
-
-	bufPtr := transfer.GetBuf()
-	defer transfer.PutBuf(bufPtr)
-	buf := *bufPtr
-
-	want := end - start + 1
-	var written int64
-	for written < want {
-		if err := ctx.Err(); err != nil {
-			return written, resp.StatusCode, err, cli
-		}
-		toRead := len(buf)
-		if rem := want - written; int64(toRead) > rem {
-			toRead = int(rem)
-		}
-		nr, rErr := resp.Body.Read(buf[:toRead])
-		if nr > 0 {
-			lastActivity.Store(time.Now().UnixNano())
-			if a.limiter != nil {
-				if err := a.limiter.Wait(ctx, nr); err != nil {
-					return written, resp.StatusCode, err, cli
-				}
-			}
-			nw, wErr := f.WriteAt(buf[:nr], start+written)
-			if nw > 0 {
-				if memBuf != nil && written+int64(nw) <= int64(len(memBuf)) {
-					copy(memBuf[written:written+int64(nw)], buf[:nw])
-				}
-				written += int64(nw)
-				attemptBytes.Add(int64(nw))
-				a.adaptive.RecordBytes(int64(nw))
-			}
-			if wErr != nil {
-				return written, resp.StatusCode, wErr, cli
-			}
-			if nw != nr {
-				return written, resp.StatusCode, io.ErrShortWrite, cli
-			}
-		}
-		if rErr == io.EOF {
-			if written < want {
-				return written, resp.StatusCode, io.ErrUnexpectedEOF, cli
-			}
-			return written, resp.StatusCode, nil, cli
-		}
-		if rErr != nil {
-			return written, resp.StatusCode, rErr, cli
-		}
-	}
-	return written, resp.StatusCode, nil, cli
 }
 
 func (a *Agent) streamOnce(ctx context.Context, dl ActiveDownload, offset int64) (written int64, shaFromZero string, statusCode int, err error) {

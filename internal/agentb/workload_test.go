@@ -63,47 +63,20 @@ func TestDynamicClaimBatchSizing(t *testing.T) {
 	}
 }
 
-func TestElasticChunkWorkersOrthogonalSizingAndHDDProtection(t *testing.T) {
-	// 1. Default cfgChunkConc=1: medium files (<100 MiB) ALWAYS stay single-stream (zero HDD seek overhead).
-	if got := computeElasticChunkWorkers(40<<20, 1, 4, 4, 128, 1, 1, 1, protocol.NetProfileHighRTTLossy); got != 1 {
-		t.Fatalf("40 MiB medium file with default chunk_conc=1 must stay 1, got %d", got)
+func TestChunkingStrictlyDisabledByConfigDefaults(t *testing.T) {
+	// Even if legacy YAML specifies chunk_concurrency > 1 or max_total_streams > max_concurrent,
+	// ApplyDefaults strictly disables Range chunking (1:1 stream-to-file concurrency only).
+	cfg := Config{
+		MaxConcurrent:    200,
+		ChunkConcurrency: 6,
+		MaxTotalStreams:  300,
 	}
-
-	// 2. Scarce 10 GiB huge file (totalInFlight=1, activeLarge=1) on high_rtt_lossy:
-	//    - 1 HDD -> capped at 16 sequential 32MiB chunks (HDD protection).
-	//    - 2 HDDs -> scales up to 32 chunks to saturate 1 Gbps!
-	if got := computeElasticChunkWorkers(10<<30, 1, 4, 4, 100, 1, 1, 1, protocol.NetProfileHighRTTLossy); got != 16 {
-		t.Fatalf("10 GiB single file on 1 HDD expected 16 chunks, got %d", got)
+	cfg.ApplyDefaults()
+	if cfg.ChunkConcurrency != 1 {
+		t.Fatalf("ChunkConcurrency must always be forced to 1 (no chunking), got %d", cfg.ChunkConcurrency)
 	}
-	if got := computeElasticChunkWorkers(10<<30, 1, 4, 4, 100, 1, 1, 2, protocol.NetProfileHighRTTLossy); got != 32 {
-		t.Fatalf("10 GiB single file on 2 HDDs expected 32 chunks, got %d", got)
-	}
-
-	// 3. Scarce 10 GiB huge file on cgnat_fragile (2 HDDs) stays gentle <= 16 chunks.
-	if got := computeElasticChunkWorkers(10<<30, 1, 4, 4, 28, 1, 1, 2, protocol.NetProfileCGNATFragile); got != 16 {
-		t.Fatalf("10 GiB single file on cgnat_fragile expected 16 chunks, got %d", got)
-	}
-
-	// 4. Busy mixed podcast queue (reproduces live b-nas5sf/nas3sf regression!):
-	//    200 files in flight (only 10 are >= 100 MiB, 190 are medium), streamLimit=300:
-	//    MUST stay single-stream (1) instead of spawning 80 extra TCP sockets & random HDD seeks!
-	if got := computeElasticChunkWorkers(120<<20, 1, 4, 4, 300, 200, 10, 1, protocol.NetProfileHighRTTLossy); got != 1 {
-		t.Fatalf("busy 200-file mixed podcast queue must keep 120MiB file single-stream (1), got %d", got)
-	}
-	if got := computeElasticChunkWorkers(120<<20, 1, 4, 4, 28, 28, 3, 1, protocol.NetProfileCGNATFragile); got != 1 {
-		t.Fatalf("busy 28-file CGNAT podcast queue must keep 120MiB file single-stream (1), got %d", got)
-	}
-
-	// 4b. Scarce 200 MiB files (only 2 files in flight, ample spare streamLimit=64):
-	//     STILL elastically chunks to 8 workers so scarce large files saturate 1 Gbps!
-	if got := computeElasticChunkWorkers(200<<20, 1, 4, 4, 64, 2, 2, 1, protocol.NetProfileHighRTTLossy); got != 8 {
-		t.Fatalf("scarce 2x 200MiB files with 64 streamLimit expected 8 chunks, got %d", got)
-	}
-
-	// 5. Explicit legacy cfgChunkConc=4, chunk_size=4 MiB, thresh=16 MiB preserved for 16 MiB file (4 chunks,
-	//    verifying chunkSizeMB != chunkThreshMB is handled accurately!).
-	if got := computeElasticChunkWorkers(16<<20, 4, 4, 16, 64, 10, 10, 1, protocol.NetProfileStandard); got != 4 {
-		t.Fatalf("explicit cfgChunkConc=4 on 16MiB file with chunkSize=4MiB thresh=16MiB must preserve 4 chunks, got %d", got)
+	if cfg.MaxTotalStreams != 200 {
+		t.Fatalf("MaxTotalStreams must match MaxConcurrent (200) with 1:1 streams, got %d", cfg.MaxTotalStreams)
 	}
 }
 

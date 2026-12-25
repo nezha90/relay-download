@@ -135,27 +135,16 @@ func (c *Config) ApplyDefaults() {
 	if c.StreamConns > 512 {
 		c.StreamConns = 512
 	}
-	if c.ChunkConcurrency < 1 {
-		c.ChunkConcurrency = 1
-	}
-	if c.ChunkConcurrency > 128 {
-		c.ChunkConcurrency = 128
-	}
+	// Multi-range chunking is strictly disabled: downloads always run single-stream per file
+	// with adaptive file-level concurrency (1:1 stream-to-file ratio, zero HDD random seeks).
+	c.ChunkConcurrency = 1
 	if c.ChunkSizeMB <= 0 {
 		c.ChunkSizeMB = 4
 	}
 	if c.ChunkThresholdMB <= 0 {
 		c.ChunkThresholdMB = c.ChunkSizeMB
 	}
-	if c.MaxTotalStreams <= 0 {
-		c.MaxTotalStreams = c.MaxConcurrent * c.ChunkConcurrency
-		if c.MaxTotalStreams > 1024 {
-			c.MaxTotalStreams = 1024
-		}
-		if c.MaxTotalStreams < c.MaxConcurrent {
-			c.MaxTotalStreams = c.MaxConcurrent
-		}
-	}
+	c.MaxTotalStreams = c.MaxConcurrent
 	if c.MaxTotalStreams > 1024 {
 		c.MaxTotalStreams = 1024
 	}
