@@ -750,7 +750,9 @@ func (s *Store) RenewLease(fileID, leaseID, leaseToken, bNodeID string, leaseTTL
 
 	s.idxMu.Lock()
 	if existing, ok := s.records[fileID]; ok && existing.LeaseID == updated.LeaseID {
-		s.records[fileID] = cloneFileRecord(updated)
+		if existing.LeaseExpiresAt == nil || (updated.LeaseExpiresAt != nil && updated.LeaseExpiresAt.After(*existing.LeaseExpiresAt)) {
+			s.records[fileID] = cloneFileRecord(updated)
+		}
 	}
 	s.idxMu.Unlock()
 	return newExp, nil
@@ -808,6 +810,7 @@ func (s *Store) BatchAckAndRemove(
 	var verified []verifiedItem
 
 	needTx := false
+	var missingIdx []int
 	for i, it := range items {
 		results[i].FileID = it.FileID
 		if it.FileID == "" || it.LeaseID == "" || it.LeaseToken == "" {
@@ -819,7 +822,45 @@ func (s *Store) BatchAckAndRemove(
 			results[i].Status = "already_deleted"
 			continue
 		}
+	}
+
+	// Fast O(1) RAM lease pre-validation BEFORE acquiring BoltDB's exclusive write lock so
+	// invalid/forged/expired batch-ack payloads on public :8443 never stall live uploads/claims.
+	s.idxMu.RLock()
+	for i, it := range items {
+		if results[i].Status != "" {
+			continue
+		}
+		cur, ok := s.records[it.FileID]
+		if !ok {
+			missingIdx = append(missingIdx, i)
+			continue
+		}
+		if cur.Status != protocol.FileStatusClaimed ||
+			!auth.EqualConstantTime(it.LeaseToken, cur.LeaseToken) ||
+			cur.LeaseID != it.LeaseID ||
+			cur.ClaimedBy != bNodeID {
+			results[i].Status = "lease_invalid"
+			results[i].Error = "lease invalid or expired"
+			continue
+		}
+		if !strings.EqualFold(strings.TrimSpace(it.SHA256), cur.SHA256) {
+			results[i].Status = "checksum_failed"
+			results[i].Error = "sha256 mismatch"
+			continue
+		}
 		needTx = true
+	}
+	s.idxMu.RUnlock()
+
+	for _, i := range missingIdx {
+		it := items[i]
+		if s.IsRecentlyDeletedFor(it.FileID, it.LeaseID, it.LeaseToken, bNodeID) {
+			results[i].Status = "already_deleted"
+		} else {
+			results[i].Status = "not_found"
+			results[i].Error = "file not found"
+		}
 	}
 
 	if needTx {
@@ -902,13 +943,33 @@ func (s *Store) BatchAckAndRemove(
 	return results, deletedRecs, nil
 }
 
-// AckAndRemove validates the lease & SHA256, invokes removeFile to unlink the backing file,
+// AckAndRemove validates the lease & SHA256, optionally invokes removeFile to unlink the backing file,
 // then deletes the active record and enqueues the summary event in BoltDB atomically
 // (or returns nil, true if already deleted).
 func (s *Store) AckAndRemove(fileID, leaseID, leaseToken, bNodeID, sha256Hex string, removeFile func(fileID string) error, buildEvent func(rec FileRecord) *protocol.SummaryEvent) (*FileRecord, bool, error) {
 	if s.IsRecentlyDeletedFor(fileID, leaseID, leaseToken, bNodeID) {
 		return nil, true, nil
 	}
+	// Fast O(1) RAM lease pre-validation BEFORE taking BoltDB's exclusive write lock.
+	s.idxMu.RLock()
+	cur, ok := s.records[fileID]
+	s.idxMu.RUnlock()
+	if !ok {
+		if s.IsRecentlyDeletedFor(fileID, leaseID, leaseToken, bNodeID) {
+			return nil, true, nil
+		}
+		return nil, false, ErrFileNotFound
+	}
+	if cur.Status != protocol.FileStatusClaimed ||
+		!auth.EqualConstantTime(leaseToken, cur.LeaseToken) ||
+		cur.LeaseID != leaseID ||
+		cur.ClaimedBy != bNodeID {
+		return nil, false, ErrLeaseInvalid
+	}
+	if !strings.EqualFold(strings.TrimSpace(sha256Hex), cur.SHA256) {
+		return nil, false, ErrChecksumFailed
+	}
+
 	var deletedRec FileRecord
 	err := s.db.Update(func(tx *bolt.Tx) error {
 		b := tx.Bucket(bucketFiles)
@@ -955,6 +1016,20 @@ func (s *Store) AckAndRemove(fileID, leaseID, leaseToken, bNodeID, sha256Hex str
 }
 
 func (s *Store) Nack(fileID, leaseID, leaseToken, bNodeID string, buildEvent func(rec FileRecord) *protocol.SummaryEvent) (*FileRecord, error) {
+	// Fast O(1) RAM lease pre-validation BEFORE taking BoltDB's exclusive write lock.
+	s.idxMu.RLock()
+	cur, ok := s.records[fileID]
+	s.idxMu.RUnlock()
+	if !ok {
+		return nil, ErrFileNotFound
+	}
+	if cur.Status != protocol.FileStatusClaimed ||
+		!auth.EqualConstantTime(leaseToken, cur.LeaseToken) ||
+		cur.LeaseID != leaseID ||
+		cur.ClaimedBy != bNodeID {
+		return nil, ErrLeaseInvalid
+	}
+
 	var rec FileRecord
 	now := time.Now().UTC()
 	err := s.db.Update(func(tx *bolt.Tx) error {
@@ -1005,7 +1080,9 @@ func (s *Store) Nack(fileID, leaseID, leaseToken, bNodeID string, buildEvent fun
 		return nil, err
 	}
 	s.idxMu.Lock()
-	s.records[fileID] = cloneFileRecord(rec)
+	if existing, ok := s.records[fileID]; ok && existing.LeaseID == leaseID {
+		s.records[fileID] = cloneFileRecord(rec)
+	}
 	s.idxMu.Unlock()
 	s.affMu.Lock()
 	delete(s.groupAffinity, rec.ProjectID+"\x00"+transfer.MediaAffinityKey(rec.Filename))
@@ -1091,11 +1168,6 @@ func (s *Store) ReapExpiredLeases(now time.Time) (int, error) {
 		s.affMu.Unlock()
 	}
 	return reaped, nil
-}
-
-func (s *Store) ListLive(projectFilter string) ([]protocol.LiveFileItem, error) {
-	items, _, _, err := s.ListLiveLimit(projectFilter, 0)
-	return items, err
 }
 
 func (s *Store) ListLiveLimit(projectFilter string, limit int) ([]protocol.LiveFileItem, int, bool, error) {
@@ -1194,26 +1266,6 @@ func (s *Store) DeleteRecord(fileID string) error {
 	delete(s.records, fileID)
 	s.idxMu.Unlock()
 	return nil
-}
-
-func (s *Store) AllFileIDs() (map[string]struct{}, error) {
-	s.idxMu.RLock()
-	ids := make(map[string]struct{}, len(s.records))
-	for id := range s.records {
-		ids[id] = struct{}{}
-	}
-	s.idxMu.RUnlock()
-	return ids, nil
-}
-
-func (s *Store) EnqueueEvent(ev protocol.SummaryEvent) error {
-	return s.db.Update(func(tx *bolt.Tx) error {
-		raw, err := json.Marshal(ev)
-		if err != nil {
-			return err
-		}
-		return tx.Bucket(bucketPendingEvents).Put([]byte(ev.EventID), raw)
-	})
 }
 
 func (s *Store) ListPendingEvents(limit int) ([]protocol.SummaryEvent, error) {

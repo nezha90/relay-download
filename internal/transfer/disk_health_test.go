@@ -163,3 +163,57 @@ func TestDiskHealthUnplugLatchSwapAndSafeEject(t *testing.T) {
 		t.Fatalf("expected explicit system disk /data/relay-delivery to be healthy, got %+v", pSys)
 	}
 }
+
+func TestDiskHealthProbeRootVsConcurrentApplyConfigGenRace(t *testing.T) {
+	// Negative spec: if ProbeRoot starts with old knownMount (mountID=10, gen=1),
+	// sees remounted mountID=20 during OS statfs, and ApplyConfig advances diskGen 1->2
+	// concurrently while ProbeRoot is doing OS I/O, ProbeRoot MUST NOT re-latch the
+	// operator-confirmed disk using the stale pre-ApplyConfig prevIdent!
+	const (
+		rootDev uint64 = 100
+		sdaDev  uint64 = 200
+	)
+	mounts := []MountEntry{
+		{MountID: 28, Device: "/dev/nvme0n1p2", MountPoint: "/", FSType: "ext4"},
+		{MountID: 10, Device: "/dev/sda", MountPoint: "/mnt/sda", FSType: "ext4"},
+	}
+	devs := map[string]uint64{"/": rootDev, "/mnt/sda": sdaDev}
+
+	tr := NewDiskHealthTracker()
+	tr.readMountsFn = func() ([]MountEntry, bool) { return append([]MountEntry(nil), mounts...), true }
+	tr.statDevFn = func(p string) (uint64, error) {
+		if d, ok := devs[p]; ok {
+			return d, nil
+		}
+		return rootDev, nil
+	}
+	tr.accessWriteFn = func(p string) bool { return true }
+
+	injectApplyConfig := false
+	tr.diskUsageFn = func(p string) (uint64, uint64, float64, error) {
+		if injectApplyConfig {
+			injectApplyConfig = false
+			// Operator clicks Save / Re-confirm mid-probe -> diskGen advances 1 -> 2!
+			tr.ApplyConfig(nil, 2)
+		}
+		return 1000 << 30, 800 << 30, 20.0, nil
+	}
+
+	// Seed knownMount at gen=1, mountID=10, then swap to mountID=20 which latches at gen=1.
+	tr.ApplyConfig(nil, 1)
+	if p := tr.ProbeRoot("/mnt/sda/relay-cache", true, 90, 0, 0); !p.Mounted || p.UnplugLatched {
+		t.Fatalf("expected initial healthy probe, got %+v", p)
+	}
+	mounts[1].MountID = 20
+	if p := tr.ProbeRoot("/mnt/sda/relay-cache", true, 90, 0, 0); !p.UnplugLatched || p.LatchedGen != 1 {
+		t.Fatalf("expected swap to latch at gen=1, got %+v", p)
+	}
+
+	// Now a concurrent ProbeRoot starts BEFORE operator confirmation (startGen=1, stale prevIdent=10
+	// and stale isLatched=true), and ApplyConfig(nil, 2) confirms the disk mid-probe!
+	injectApplyConfig = true
+	p := tr.ProbeRoot("/mnt/sda/relay-cache", true, 90, 0, 0)
+	if p.UnplugLatched || !p.Writable {
+		t.Fatalf("concurrent ApplyConfig gen advance must prevent stale prevIdent/latch from re-latching confirmed disk, got %+v", p)
+	}
+}

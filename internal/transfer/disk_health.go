@@ -324,15 +324,6 @@ func (t *DiskHealthTracker) EndIO(root string) {
 	t.mu.Unlock()
 }
 
-// InFlight returns the current number of active transfers/writes targeting root.
-func (t *DiskHealthTracker) InFlight(root string) int {
-	clean := filepath.Clean(strings.TrimSpace(root))
-	t.mu.Lock()
-	n := int(t.inFlight[clean])
-	t.mu.Unlock()
-	return n
-}
-
 // ReportIOError immediately latches a disk root as detached/faulted when a live file operation
 // returns a hardware/mount I/O error (EIO, ENODEV, EROFS, ESTALE, ENXIO).
 // Returns true if this newly tripped the unplug latch.
@@ -395,7 +386,8 @@ func (t *DiskHealthTracker) ProbeRoot(root string, enabled bool, maxUsedPct floa
 	}
 
 	t.mu.Lock()
-	curGen := t.diskGen
+	startGen := t.diskGen
+	curGen := startGen
 	prevIdent, hadIdent := t.knownMount[clean]
 	lGen, isLatched := t.latchedGen[clean]
 	lReason := t.latchedReason[clean]
@@ -498,8 +490,23 @@ func (t *DiskHealthTracker) ProbeRoot(root string, enabled bool, maxUsedPct floa
 	}
 
 	t.mu.Lock()
-	// Re-read diskGen in case ApplyConfig ran concurrently.
+	// Re-read diskGen in case ApplyConfig ran concurrently while probing OS mounts.
+	// If diskGen advanced (operator explicitly re-confirmed/re-enabled this disk), refresh
+	// latch & knownMount state so a stale pre-ApplyConfig prevIdent never re-latches it.
 	curGen = t.diskGen
+	if curGen != startGen {
+		lGen, isLatched = t.latchedGen[clean]
+		lReason = t.latchedReason[clean]
+		prevIdent, hadIdent = t.knownMount[clean]
+		swapped = false
+		if mountOK && hasIdent && hadIdent {
+			if prevIdent.mountPoint != curIdent.mountPoint ||
+				(prevIdent.mountID > 0 && curIdent.mountID > 0 && prevIdent.mountID != curIdent.mountID) ||
+				(prevIdent.hasDev && curIdent.hasDev && prevIdent.devID != curIdent.devID) {
+				swapped = true
+			}
+		}
+	}
 	if !mountOK {
 		res.Mounted = false
 		res.Detached = true

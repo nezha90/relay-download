@@ -22,6 +22,7 @@ import (
 	"time"
 
 	"github.com/google/uuid"
+	"golang.org/x/sys/unix"
 
 	"relay-download/internal/auth"
 	"relay-download/internal/pki"
@@ -38,8 +39,7 @@ type Agent struct {
 	httpClient *http.Client
 	limiter    *transfer.RateLimiter
 
-	uploadDir string
-	readyDir  string
+	readyDir string
 
 	storageMu       sync.RWMutex
 	storageDirs     []string
@@ -68,7 +68,7 @@ type Agent struct {
 	eventWakeCh  chan struct{}
 	deleteWakeCh chan struct{}
 	deleteMu     sync.Mutex
-	deleteQueue  []string
+	deleteQueue  []deleteRetryItem
 	updater      *updater.Updater
 
 	// Optional test hooks (unused in production).
@@ -131,11 +131,10 @@ func New(cfg *Config, logger *slog.Logger) (*Agent, error) {
 	}
 
 	a := &Agent{
-		cfg:           cfg,
-		store:         store,
-		logger:        logger.With("component", "agent-a", "node_id", cfg.NodeID),
-		uploadDir:     uploadDir,
-		readyDir:      readyDir,
+		cfg:             cfg,
+		store:           store,
+		logger:          logger.With("component", "agent-a", "node_id", cfg.NodeID),
+		readyDir:        readyDir,
 		storageDirs:     initStorage,
 		disabledDisks:   make(map[string]struct{}),
 		maxDiskUsagePct: transfer.NormalizeMaxDiskUsagePct(cfg.MaxDiskUsagePct),
@@ -326,9 +325,7 @@ func (a *Agent) Start(ctx context.Context) error {
 	launchBG(a.reapLoop)
 	launchBG(a.heartbeatLoop)
 	launchBG(a.eventFlushLoop)
-	if a.cfg.DeleteBatchIntervalSec > 0 {
-		launchBG(a.deleteFlushLoop)
-	}
+	launchBG(a.deleteFlushLoop)
 
 	select {
 	case <-runCtx.Done():
@@ -414,7 +411,7 @@ func (a *Agent) Shutdown(ctx context.Context) error {
 		a.bgWG.Wait()
 
 		// 5. Final best-effort flush of pending summary events & ACK-verified spool deletions
-		//    before closing SQLite cleanly.
+		//    before closing BoltDB cleanly.
 		if a.store != nil {
 			evCtx, cancelEv := context.WithTimeout(ctx, 2*time.Second)
 			a.flushPendingEvents(evCtx)
@@ -503,6 +500,10 @@ func (a *Agent) applyDiskConfig(dirs, disabled []string, diskGen int64, maxDiskU
 	}
 
 	a.storageMu.Lock()
+	prevSet := make(map[string]struct{}, len(a.storageDirs))
+	for _, sd := range a.storageDirs {
+		prevSet[sd] = struct{}{}
+	}
 	changed := a.diskGen != diskGen || len(a.disabledDisks) != len(disSet)
 	if maxDiskUsagePct > 0 {
 		normPct := transfer.NormalizeMaxDiskUsagePct(maxDiskUsagePct)
@@ -519,7 +520,8 @@ func (a *Agent) applyDiskConfig(dirs, disabled []string, diskGen int64, maxDiskU
 			}
 		}
 	}
-	if len(clean) > 0 {
+	var newlyActivated []string
+	if len(clean) > 0 || (diskGen > a.diskGen && a.cfg.AwaitDiskSelection) {
 		if len(a.storageDirs) != len(clean) {
 			changed = true
 		} else {
@@ -527,6 +529,13 @@ func (a *Agent) applyDiskConfig(dirs, disabled []string, diskGen int64, maxDiskU
 				if a.storageDirs[i] != clean[i] {
 					changed = true
 					break
+				}
+			}
+		}
+		for _, sd := range clean {
+			if _, existed := prevSet[sd]; !existed {
+				if _, isDis := disSet[sd]; !isDis {
+					newlyActivated = append(newlyActivated, sd)
 				}
 			}
 		}
@@ -538,9 +547,65 @@ func (a *Agent) applyDiskConfig(dirs, disabled []string, diskGen int64, maxDiskU
 	}
 	effWM := a.maxDiskUsagePct
 	a.storageMu.Unlock()
+	if len(newlyActivated) > 0 {
+		a.cleanStaleOrphansInRoots(newlyActivated, 5*time.Minute)
+	}
 	if changed {
 		a.logger.Info("updated dispatch cache disk config from center", "storage_dirs", a.activeCacheDirs(), "disabled_disks", len(disSet), "disk_gen", diskGen, "max_disk_usage_pct", effWM)
 	}
+}
+
+// cleanStaleOrphansInRoots removes aged crash-leftover files in newly activated dynamic storage
+// roots without racing against in-flight uploads (only files older than minAge are eligible).
+func (a *Agent) cleanStaleOrphansInRoots(roots []string, minAge time.Duration) {
+	cutoff := time.Now().Add(-minAge)
+	maxPct := a.effectiveMaxDiskUsagePct()
+	knownPaths := a.store.AllFilePaths()
+	for _, root := range roots {
+		probe := a.diskHealth.ProbeRoot(root, !a.isDiskDisabled(root), maxPct, a.cfg.MinFreeDiskBytes, 0)
+		if probe.Detached || !probe.Mounted || probe.UnplugLatched || !probe.Writable {
+			continue
+		}
+		uDir := filepath.Join(root, "uploading")
+		if entries, err := os.ReadDir(uDir); err == nil {
+			for _, e := range entries {
+				if e.IsDir() {
+					continue
+				}
+				if fi, err := e.Info(); err == nil && fi.ModTime().Before(cutoff) {
+					_ = os.Remove(filepath.Join(uDir, e.Name()))
+				}
+			}
+		}
+		rDir := filepath.Join(root, "ready")
+		if entries, err := os.ReadDir(rDir); err == nil {
+			for _, e := range entries {
+				if e.IsDir() {
+					continue
+				}
+				id := strings.TrimSuffix(e.Name(), ".dat")
+				if _, ok := knownPaths[id]; ok {
+					continue
+				}
+				if fi, err := e.Info(); err == nil && fi.ModTime().Before(cutoff) {
+					_ = os.Remove(filepath.Join(rDir, e.Name()))
+				}
+			}
+		}
+	}
+}
+
+func storageRootForDataPath(p string, roots []string) string {
+	matched := transfer.MatchRootForPath(p, roots)
+	cleanP := filepath.Clean(strings.TrimSpace(p))
+	if matched != cleanP {
+		return matched
+	}
+	parent := filepath.Dir(cleanP)
+	if filepath.Base(parent) == "ready" || filepath.Base(parent) == "uploading" {
+		return filepath.Dir(parent)
+	}
+	return parent
 }
 
 func (a *Agent) reconcileOnStartup() error {
@@ -550,15 +615,18 @@ func (a *Agent) reconcileOnStartup() error {
 		roots = []string{a.cfg.DataDir}
 	}
 	detachedRoots := make(map[string]bool, len(roots))
+	probedRoots := make(map[string]bool, len(roots))
 	maxPct := a.effectiveMaxDiskUsagePct()
 	for _, root := range roots {
-		probe := a.diskHealth.ProbeRoot(root, !a.isDiskDisabled(root), maxPct, a.cfg.MinFreeDiskBytes, 0)
+		cleanRoot := filepath.Clean(root)
+		probe := a.diskHealth.ProbeRoot(cleanRoot, !a.isDiskDisabled(cleanRoot), maxPct, a.cfg.MinFreeDiskBytes, 0)
+		probedRoots[cleanRoot] = true
 		if probe.Detached || !probe.Mounted {
-			detachedRoots[filepath.Clean(root)] = true
-			a.logger.Warn("skipping startup reconcile for detached cache disk", "root", root, "reason", probe.StatusReason)
+			detachedRoots[cleanRoot] = true
+			a.logger.Warn("skipping startup reconcile for detached cache disk", "root", cleanRoot, "reason", probe.StatusReason)
 			continue
 		}
-		uDir := filepath.Join(root, "uploading")
+		uDir := filepath.Join(cleanRoot, "uploading")
 		if entries, err := os.ReadDir(uDir); err == nil {
 			for _, e := range entries {
 				if !e.IsDir() {
@@ -569,14 +637,24 @@ func (a *Agent) reconcileOnStartup() error {
 	}
 
 	knownPaths := a.store.AllFilePaths()
-	// Remove DB records whose backing file is missing (ONLY when its backing disk is mounted!).
+	// Remove DB records whose backing file is missing (ONLY when its backing disk is mounted!
+	// For dynamic Center-assigned disks not yet in startup roots, probe the record's storage root
+	// first so an unmounted external disk never loses its queued BoltDB metadata on restart).
 	for id, dp := range knownPaths {
 		p := dp
 		if p == "" {
 			p = a.readyFilePath(id)
 		}
-		root := transfer.MatchRootForPath(p, roots)
-		if detachedRoots[filepath.Clean(root)] {
+		root := filepath.Clean(storageRootForDataPath(p, roots))
+		if !probedRoots[root] {
+			probe := a.diskHealth.ProbeRoot(root, !a.isDiskDisabled(root), maxPct, a.cfg.MinFreeDiskBytes, 0)
+			probedRoots[root] = true
+			if probe.Detached || !probe.Mounted || probe.UnplugLatched {
+				detachedRoots[root] = true
+				a.logger.Warn("preserving records for detached dynamic cache disk at startup", "root", root, "reason", probe.StatusReason)
+			}
+		}
+		if detachedRoots[root] {
 			continue
 		}
 		if _, err := os.Stat(p); errors.Is(err, os.ErrNotExist) {
@@ -812,21 +890,54 @@ func (a *Agent) publicRoutes() http.Handler {
 	return mux
 }
 
+const (
+	maxDeleteQueueLen = 50000
+	maxDeleteRetries  = 10
+)
+
+type deleteRetryItem struct {
+	path    string
+	retries int
+}
+
 func (a *Agent) enqueueDeletePaths(paths ...string) {
 	if len(paths) == 0 {
 		return
 	}
 	if a.cfg.DeleteBatchIntervalSec <= 0 {
+		var failed []deleteRetryItem
 		for _, p := range paths {
 			if rmErr := os.Remove(p); rmErr != nil && !errors.Is(rmErr, os.ErrNotExist) {
-				a.logger.Warn("remove verified spool file failed", "path", p, "err", rmErr)
+				a.reportDiskWriteErr(transfer.MatchRootForPath(p, a.activeCacheDirs()), rmErr)
+				a.logger.Warn("remove verified spool file failed, queuing retry", "path", p, "err", rmErr)
+				failed = append(failed, deleteRetryItem{path: p, retries: 1})
 			}
+		}
+		if len(failed) > 0 {
+			a.appendDeleteQueue(failed)
 		}
 		return
 	}
+	items := make([]deleteRetryItem, len(paths))
+	for i, p := range paths {
+		items[i] = deleteRetryItem{path: p}
+	}
+	a.appendDeleteQueue(items)
+}
+
+func (a *Agent) appendDeleteQueue(items []deleteRetryItem) {
+	if len(items) == 0 {
+		return
+	}
 	a.deleteMu.Lock()
-	a.deleteQueue = append(a.deleteQueue, paths...)
-	shouldWake := len(a.deleteQueue) >= a.cfg.DeleteBatchSize
+	space := maxDeleteQueueLen - len(a.deleteQueue)
+	if space > 0 {
+		if len(items) > space {
+			items = items[:space]
+		}
+		a.deleteQueue = append(a.deleteQueue, items...)
+	}
+	shouldWake := a.cfg.DeleteBatchIntervalSec > 0 && len(a.deleteQueue) >= a.cfg.DeleteBatchSize
 	a.deleteMu.Unlock()
 	if shouldWake {
 		select {
@@ -846,19 +957,31 @@ func (a *Agent) flushDeleteQueue() {
 	a.deleteQueue = nil
 	a.deleteMu.Unlock()
 
-	var retry []string
+	var retry []deleteRetryItem
 	removed := 0
-	for _, p := range batch {
-		if err := os.Remove(p); err != nil && !errors.Is(err, os.ErrNotExist) {
-			a.logger.Warn("batched spool unlink failed, will retry", "path", p, "err", err)
-			retry = append(retry, p)
+	for _, it := range batch {
+		if err := os.Remove(it.path); err != nil && !errors.Is(err, os.ErrNotExist) {
+			a.reportDiskWriteErr(transfer.MatchRootForPath(it.path, a.activeCacheDirs()), err)
+			it.retries++
+			if it.retries < maxDeleteRetries {
+				a.logger.Warn("batched spool unlink failed, will retry", "path", it.path, "attempt", it.retries, "err", err)
+				retry = append(retry, it)
+			} else {
+				a.logger.Error("batched spool unlink exceeded max retries, dropping from queue", "path", it.path, "err", err)
+			}
 		} else {
 			removed++
 		}
 	}
 	if len(retry) > 0 {
 		a.deleteMu.Lock()
-		a.deleteQueue = append(retry, a.deleteQueue...)
+		avail := maxDeleteQueueLen - len(a.deleteQueue)
+		if avail > 0 {
+			if len(retry) > avail {
+				retry = retry[:avail]
+			}
+			a.deleteQueue = append(retry, a.deleteQueue...)
+		}
 		a.deleteMu.Unlock()
 	}
 	if removed > 0 {
@@ -867,9 +990,12 @@ func (a *Agent) flushDeleteQueue() {
 }
 
 func (a *Agent) deleteFlushLoop(ctx context.Context) {
-	interval := time.Duration(a.cfg.DeleteBatchIntervalSec) * time.Second
-	if interval < 200*time.Millisecond {
-		interval = 200 * time.Millisecond
+	interval := 5 * time.Second
+	if a.cfg.DeleteBatchIntervalSec > 0 {
+		interval = time.Duration(a.cfg.DeleteBatchIntervalSec) * time.Second
+		if interval < 200*time.Millisecond {
+			interval = 200 * time.Millisecond
+		}
 	}
 	ticker := time.NewTicker(interval)
 	defer ticker.Stop()
@@ -1128,15 +1254,20 @@ func (a *Agent) ingestRawBody(w http.ResponseWriter, r *http.Request, projectID,
 		protocol.WriteError(w, http.StatusBadRequest, fmt.Sprintf("sha256 mismatch: expected %s got %s", expectedSHA256, actualSHA))
 		return
 	}
-	if _, _, _, _, postAlarm, err := a.checkSingleDiskWatermark(cacheRoot, 0); err == nil && postAlarm {
+	if _, _, _, _, postAlarm, err := a.checkSingleDiskWatermark(cacheRoot, 0); err != nil || postAlarm {
 		_ = os.Remove(tmpPath)
 		a.triggerHeartbeat()
-		protocol.WriteError(w, http.StatusInsufficientStorage, "disk watermark exceeded after upload")
+		if err != nil {
+			protocol.WriteError(w, http.StatusServiceUnavailable, "disk unavailable after upload: "+err.Error())
+		} else {
+			protocol.WriteError(w, http.StatusInsufficientStorage, "disk watermark exceeded after upload")
+		}
 		return
 	}
 
 	readyPath := filepath.Join(cacheRoot, "ready", fileID+".dat")
 	if err := os.Rename(tmpPath, readyPath); err != nil {
+		a.reportDiskWriteErr(cacheRoot, err)
 		_ = os.Remove(tmpPath)
 		protocol.WriteError(w, http.StatusInternalServerError, "commit file: "+err.Error())
 		return
@@ -1282,6 +1413,7 @@ func (a *Agent) handleLocalUpload(w http.ResponseWriter, r *http.Request) {
 				partFilename = strings.TrimSpace(part.FileName())
 				f, createErr := os.OpenFile(tmpPath, os.O_CREATE|os.O_WRONLY|os.O_TRUNC, 0o600)
 				if createErr != nil {
+					a.reportDiskWriteErr(cacheRoot, createErr)
 					_ = part.Close()
 					protocol.WriteError(w, http.StatusInternalServerError, "create temp file: "+createErr.Error())
 					return
@@ -1337,6 +1469,7 @@ func (a *Agent) handleLocalUpload(w http.ResponseWriter, r *http.Request) {
 		}
 		f, err := os.OpenFile(tmpPath, os.O_CREATE|os.O_WRONLY|os.O_TRUNC, 0o600)
 		if err != nil {
+			a.reportDiskWriteErr(cacheRoot, err)
 			protocol.WriteError(w, http.StatusInternalServerError, "create temp file: "+err.Error())
 			return
 		}
@@ -1370,15 +1503,20 @@ func (a *Agent) handleLocalUpload(w http.ResponseWriter, r *http.Request) {
 	}
 
 	// Re-check disk watermark post-write (in case chunked upload had no Content-Length).
-	if _, _, _, _, postAlarm, err := a.checkSingleDiskWatermark(cacheRoot, 0); err == nil && postAlarm {
+	if _, _, _, _, postAlarm, err := a.checkSingleDiskWatermark(cacheRoot, 0); err != nil || postAlarm {
 		_ = os.Remove(tmpPath)
 		a.triggerHeartbeat()
-		protocol.WriteError(w, http.StatusInsufficientStorage, "disk watermark exceeded after upload")
+		if err != nil {
+			protocol.WriteError(w, http.StatusServiceUnavailable, "disk unavailable after upload: "+err.Error())
+		} else {
+			protocol.WriteError(w, http.StatusInsufficientStorage, "disk watermark exceeded after upload")
+		}
 		return
 	}
 
 	readyPath := filepath.Join(cacheRoot, "ready", fileID+".dat")
 	if err := os.Rename(tmpPath, readyPath); err != nil {
+		a.reportDiskWriteErr(cacheRoot, err)
 		_ = os.Remove(tmpPath)
 		protocol.WriteError(w, http.StatusInternalServerError, "commit file: "+err.Error())
 		return
@@ -1482,37 +1620,88 @@ func (a *Agent) handleLocalRegister(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	size, actualSHA, err := transfer.HashFile(r.Context(), req.LocalPath)
-	if err != nil {
-		protocol.WriteError(w, http.StatusInternalServerError, "hash local file: "+err.Error())
-		return
-	}
-	if req.ExpectedSHA256 != "" && !strings.EqualFold(strings.TrimSpace(req.ExpectedSHA256), actualSHA) {
-		protocol.WriteError(w, http.StatusBadRequest, fmt.Sprintf("sha256 mismatch: expected %s got %s", req.ExpectedSHA256, actualSHA))
-		return
-	}
+	a.diskHealth.BeginIO(cacheRoot)
+	defer a.diskHealth.EndIO(cacheRoot)
 
 	fileID := uuid.NewString()
 	readyPath := filepath.Join(cacheRoot, "ready", fileID+".dat")
+	var (
+		size            int64
+		actualSHA       string
+		movedSameFS     bool
+		crossDeviceCopy bool
+	)
+	rollbackStaged := func() {
+		if movedSameFS {
+			if rErr := os.Rename(readyPath, req.LocalPath); rErr != nil {
+				a.logger.Error("failed to restore moved file after register rollback", "src", readyPath, "dst", req.LocalPath, "err", rErr)
+			}
+			return
+		}
+		_ = os.Remove(readyPath)
+	}
+
+	// Stage into readyPath BEFORE hashing to eliminate Lstat->HashFile->Rename/Link TOCTOU.
 	if mode == "hardlink" {
 		if err := os.Link(req.LocalPath, readyPath); err != nil {
+			a.reportDiskWriteErr(cacheRoot, err)
 			protocol.WriteError(w, http.StatusInternalServerError, "hardlink failed: "+err.Error())
 			return
 		}
+		rst, rErr := os.Lstat(readyPath)
+		if rErr != nil || !rst.Mode().IsRegular() {
+			_ = os.Remove(readyPath)
+			protocol.WriteError(w, http.StatusBadRequest, "local_path must be a regular file (symlinks not allowed)")
+			return
+		}
+		size, actualSHA, err = transfer.HashFile(r.Context(), readyPath)
+		if err != nil {
+			a.reportDiskWriteErr(cacheRoot, err)
+			_ = os.Remove(readyPath)
+			protocol.WriteError(w, http.StatusInternalServerError, "hash local file: "+err.Error())
+			return
+		}
 	} else {
-		if err := os.Rename(req.LocalPath, readyPath); err != nil {
-			// Cross-device fallback requires extra space on cache disk: enforce disk watermark before copying.
-			if _, _, _, _, xAlarm, wErr := a.checkSingleDiskWatermark(cacheRoot, uint64(size)); wErr == nil && xAlarm {
-				a.triggerHeartbeat()
-				protocol.WriteError(w, http.StatusInsufficientStorage, "disk watermark exceeded on agent-a")
+		if err := os.Rename(req.LocalPath, readyPath); err == nil {
+			movedSameFS = true
+			rst, rErr := os.Lstat(readyPath)
+			if rErr != nil || !rst.Mode().IsRegular() {
+				rollbackStaged()
+				protocol.WriteError(w, http.StatusBadRequest, "local_path must be a regular file (symlinks not allowed)")
 				return
 			}
-			// Cross-device fallback: stream copy into tmp then rename and delete source.
-			if err := a.crossDeviceMove(r.Context(), req.LocalPath, readyPath, actualSHA); err != nil {
+			size, actualSHA, err = transfer.HashFile(r.Context(), readyPath)
+			if err != nil {
+				a.reportDiskWriteErr(cacheRoot, err)
+				rollbackStaged()
+				protocol.WriteError(w, http.StatusInternalServerError, "hash local file: "+err.Error())
+				return
+			}
+		} else {
+			// Cross-device fallback requires extra space on cache disk: fail closed on watermark/disk error.
+			if _, _, _, _, xAlarm, wErr := a.checkSingleDiskWatermark(cacheRoot, uint64(st.Size())); wErr != nil || xAlarm {
+				a.triggerHeartbeat()
+				if wErr != nil {
+					protocol.WriteError(w, http.StatusServiceUnavailable, "disk unavailable on agent-a: "+wErr.Error())
+				} else {
+					protocol.WriteError(w, http.StatusInsufficientStorage, "disk watermark exceeded on agent-a")
+				}
+				return
+			}
+			// Copy using O_NOFOLLOW + fstat regular check; source is NOT removed until BoltDB commits!
+			size, actualSHA, err = a.copyFileNoFollow(r.Context(), cacheRoot, req.LocalPath, readyPath)
+			if err != nil {
 				protocol.WriteError(w, http.StatusInternalServerError, "move failed: "+err.Error())
 				return
 			}
+			crossDeviceCopy = true
 		}
+	}
+
+	if req.ExpectedSHA256 != "" && !strings.EqualFold(strings.TrimSpace(req.ExpectedSHA256), actualSHA) {
+		rollbackStaged()
+		protocol.WriteError(w, http.StatusBadRequest, fmt.Sprintf("sha256 mismatch: expected %s got %s", req.ExpectedSHA256, actualSHA))
+		return
 	}
 
 	rec := FileRecord{
@@ -1541,9 +1730,12 @@ func (a *Agent) handleLocalRegister(w http.ResponseWriter, r *http.Request) {
 		Timestamp:   rec.UploadedAt,
 	}
 	if err := a.store.PutReady(rec, uplEv); err != nil {
-		_ = os.Remove(readyPath)
+		rollbackStaged()
 		protocol.WriteError(w, http.StatusInternalServerError, "persist file metadata: "+err.Error())
 		return
+	}
+	if crossDeviceCopy {
+		_ = os.Remove(req.LocalPath)
 	}
 	a.recordProjectHint(req.ProjectID, reqProjName, regCustomers)
 
@@ -1562,34 +1754,45 @@ func (a *Agent) handleLocalRegister(w http.ResponseWriter, r *http.Request) {
 	})
 }
 
-func (a *Agent) crossDeviceMove(ctx context.Context, srcPath, dstPath, expectedSHA string) error {
-	src, err := os.Open(srcPath)
+// copyFileNoFollow opens srcPath with O_NOFOLLOW, verifies via fstat that it is a regular file,
+// streams it to a temp file in dstPath's directory computing its SHA256, fsyncs, and atomically
+// renames to dstPath WITHOUT deleting srcPath (callers remove srcPath only after durable DB commit).
+func (a *Agent) copyFileNoFollow(ctx context.Context, cacheRoot, srcPath, dstPath string) (int64, string, error) {
+	fd, err := unix.Open(srcPath, unix.O_RDONLY|unix.O_NOFOLLOW|unix.O_CLOEXEC, 0)
 	if err != nil {
-		return err
+		return 0, "", err
 	}
+	src := os.NewFile(uintptr(fd), srcPath)
 	defer src.Close()
+	fi, err := src.Stat()
+	if err != nil {
+		return 0, "", err
+	}
+	if !fi.Mode().IsRegular() {
+		return 0, "", errors.New("local_path must be a regular file (symlinks not allowed)")
+	}
 	tmpPath := dstPath + ".copy"
 	dst, err := os.OpenFile(tmpPath, os.O_CREATE|os.O_WRONLY|os.O_TRUNC, 0o600)
 	if err != nil {
-		return err
+		a.reportDiskWriteErr(cacheRoot, err)
+		return 0, "", err
 	}
-	_, sha, copyErr := transfer.CopyStream(ctx, dst, src, nil, nil)
+	written, sha, copyErr := transfer.CopyStream(ctx, dst, src, nil, nil)
 	syncErr := dst.Sync()
 	closeErr := dst.Close()
 	if copyErr != nil || syncErr != nil || closeErr != nil {
+		a.reportDiskWriteErr(cacheRoot, copyErr)
+		a.reportDiskWriteErr(cacheRoot, syncErr)
+		a.reportDiskWriteErr(cacheRoot, closeErr)
 		_ = os.Remove(tmpPath)
-		return fmt.Errorf("cross-device copy failed: %v %v %v", copyErr, syncErr, closeErr)
-	}
-	if !strings.EqualFold(sha, expectedSHA) {
-		_ = os.Remove(tmpPath)
-		return ErrChecksumFailed
+		return 0, "", fmt.Errorf("cross-device copy failed: %v %v %v", copyErr, syncErr, closeErr)
 	}
 	if err := os.Rename(tmpPath, dstPath); err != nil {
+		a.reportDiskWriteErr(cacheRoot, err)
 		_ = os.Remove(tmpPath)
-		return err
+		return 0, "", err
 	}
-	_ = os.Remove(srcPath)
-	return nil
+	return written, sha, nil
 }
 
 func (a *Agent) handleLocalRegisterBatch(w http.ResponseWriter, r *http.Request) {
@@ -1624,11 +1827,17 @@ func (a *Agent) handleLocalRegisterBatch(w http.ResponseWriter, r *http.Request)
 
 	reqProjName, reqCustomers := extractProjectHintFromRequest(r)
 	results := make([]protocol.LocalRegisterBatchItemResult, len(req.Items))
+	type stagedBatchItem struct {
+		readyPath       string
+		srcPath         string
+		movedSameFS     bool
+		crossDeviceCopy bool
+	}
 	var (
-		recs       []FileRecord
-		evs        []*protocol.SummaryEvent
-		readyPaths []string
-		recIdx     []int
+		recs   []FileRecord
+		evs    []*protocol.SummaryEvent
+		staged []stagedBatchItem
+		recIdx []int
 	)
 
 	for i, it := range req.Items {
@@ -1663,15 +1872,6 @@ func (a *Agent) handleLocalRegisterBatch(w http.ResponseWriter, r *http.Request)
 			results[i].Error = "local_path must exist and be a regular file (symlinks not allowed)"
 			continue
 		}
-		size, actualSHA, err := transfer.HashFile(r.Context(), it.LocalPath)
-		if err != nil {
-			results[i].Error = "hash local file: " + err.Error()
-			continue
-		}
-		if it.ExpectedSHA256 != "" && !strings.EqualFold(strings.TrimSpace(it.ExpectedSHA256), actualSHA) {
-			results[i].Error = fmt.Sprintf("sha256 mismatch: expected %s got %s", it.ExpectedSHA256, actualSHA)
-			continue
-		}
 
 		cacheRoot, _, cAlarm, cErr := a.pickCacheDir(0)
 		if cErr != nil || cAlarm {
@@ -1679,25 +1879,76 @@ func (a *Agent) handleLocalRegisterBatch(w http.ResponseWriter, r *http.Request)
 			results[i].Error = "disk watermark exceeded on agent-a"
 			continue
 		}
+
+		a.diskHealth.BeginIO(cacheRoot)
 		fileID := uuid.NewString()
 		readyPath := filepath.Join(cacheRoot, "ready", fileID+".dat")
+		var (
+			size            int64
+			actualSHA       string
+			movedSameFS     bool
+			crossDeviceCopy bool
+			stageErr        string
+		)
+		rollbackItem := func() {
+			if movedSameFS {
+				_ = os.Rename(readyPath, it.LocalPath)
+			} else {
+				_ = os.Remove(readyPath)
+			}
+		}
 		if mode == "hardlink" {
 			if err := os.Link(it.LocalPath, readyPath); err != nil {
-				results[i].Error = "hardlink failed: " + err.Error()
-				continue
+				a.reportDiskWriteErr(cacheRoot, err)
+				stageErr = "hardlink failed: " + err.Error()
+			} else if rst, rErr := os.Lstat(readyPath); rErr != nil || !rst.Mode().IsRegular() {
+				_ = os.Remove(readyPath)
+				stageErr = "local_path must be a regular file (symlinks not allowed)"
+			} else if sz, sha, hErr := transfer.HashFile(r.Context(), readyPath); hErr != nil {
+				a.reportDiskWriteErr(cacheRoot, hErr)
+				_ = os.Remove(readyPath)
+				stageErr = "hash local file: " + hErr.Error()
+			} else {
+				size, actualSHA = sz, sha
 			}
 		} else {
-			if err := os.Rename(it.LocalPath, readyPath); err != nil {
-				if _, _, _, _, xAlarm, wErr := a.checkSingleDiskWatermark(cacheRoot, uint64(size)); wErr == nil && xAlarm {
-					a.triggerHeartbeat()
-					results[i].Error = "disk watermark exceeded on agent-a"
-					continue
+			if err := os.Rename(it.LocalPath, readyPath); err == nil {
+				movedSameFS = true
+				if rst, rErr := os.Lstat(readyPath); rErr != nil || !rst.Mode().IsRegular() {
+					rollbackItem()
+					stageErr = "local_path must be a regular file (symlinks not allowed)"
+				} else if sz, sha, hErr := transfer.HashFile(r.Context(), readyPath); hErr != nil {
+					a.reportDiskWriteErr(cacheRoot, hErr)
+					rollbackItem()
+					stageErr = "hash local file: " + hErr.Error()
+				} else {
+					size, actualSHA = sz, sha
 				}
-				if err := a.crossDeviceMove(r.Context(), it.LocalPath, readyPath, actualSHA); err != nil {
-					results[i].Error = "move failed: " + err.Error()
-					continue
+			} else {
+				if _, _, _, _, xAlarm, wErr := a.checkSingleDiskWatermark(cacheRoot, uint64(st.Size())); wErr != nil || xAlarm {
+					a.triggerHeartbeat()
+					if wErr != nil {
+						stageErr = "disk unavailable on agent-a: " + wErr.Error()
+					} else {
+						stageErr = "disk watermark exceeded on agent-a"
+					}
+				} else if sz, sha, cpErr := a.copyFileNoFollow(r.Context(), cacheRoot, it.LocalPath, readyPath); cpErr != nil {
+					stageErr = "move failed: " + cpErr.Error()
+				} else {
+					size, actualSHA = sz, sha
+					crossDeviceCopy = true
 				}
 			}
+		}
+		a.diskHealth.EndIO(cacheRoot)
+		if stageErr != "" {
+			results[i].Error = stageErr
+			continue
+		}
+		if it.ExpectedSHA256 != "" && !strings.EqualFold(strings.TrimSpace(it.ExpectedSHA256), actualSHA) {
+			rollbackItem()
+			results[i].Error = fmt.Sprintf("sha256 mismatch: expected %s got %s", it.ExpectedSHA256, actualSHA)
+			continue
 		}
 
 		now := time.Now().UTC()
@@ -1728,17 +1979,33 @@ func (a *Agent) handleLocalRegisterBatch(w http.ResponseWriter, r *http.Request)
 			Timestamp:   now,
 		})
 		a.recordProjectHint(it.ProjectID, itProjName, itCustomers)
-		readyPaths = append(readyPaths, readyPath)
+		staged = append(staged, stagedBatchItem{
+			readyPath:       readyPath,
+			srcPath:         it.LocalPath,
+			movedSameFS:     movedSameFS,
+			crossDeviceCopy: crossDeviceCopy,
+		})
 		recIdx = append(recIdx, i)
 	}
 
 	if len(recs) > 0 {
 		if err := a.store.PutReadyBatch(recs, evs); err != nil {
-			for _, p := range readyPaths {
-				_ = os.Remove(p)
+			for _, stItem := range staged {
+				if stItem.movedSameFS {
+					if rErr := os.Rename(stItem.readyPath, stItem.srcPath); rErr != nil {
+						a.logger.Error("failed to restore moved batch file after rollback", "src", stItem.readyPath, "dst", stItem.srcPath, "err", rErr)
+					}
+				} else {
+					_ = os.Remove(stItem.readyPath)
+				}
 			}
 			protocol.WriteError(w, http.StatusInternalServerError, "persist batch metadata: "+err.Error())
 			return
+		}
+		for _, stItem := range staged {
+			if stItem.crossDeviceCopy {
+				_ = os.Remove(stItem.srcPath)
+			}
 		}
 		for k, rec := range recs {
 			results[recIdx[k]].File = &protocol.LocalUploadResp{
@@ -1826,6 +2093,20 @@ func (a *Agent) validateLeaseTTL(requestedSec int) (time.Duration, error) {
 	return time.Duration(requestedSec) * time.Second, nil
 }
 
+const publicJSONReadTimeout = 15 * time.Second
+
+// decodePublicJSON bounds slowloris POST body reads on public :8443 without setting a global
+// ReadTimeout that would break long-lived uploads or idle keep-alive sockets.
+func decodePublicJSON(w http.ResponseWriter, r *http.Request, dst any) error {
+	rc := http.NewResponseController(w)
+	_ = rc.SetReadDeadline(time.Now().Add(publicJSONReadTimeout))
+	err := protocol.DecodeJSON(r.Body, dst)
+	if err == nil {
+		_ = rc.SetReadDeadline(time.Time{})
+	}
+	return err
+}
+
 func (a *Agent) handleClaim(w http.ResponseWriter, r *http.Request) {
 	tok := auth.ExtractBearer(r.Header.Get("Authorization"))
 	claims, err := auth.VerifyAccessJWT(a.cfg.JWTSecret, tok)
@@ -1834,7 +2115,7 @@ func (a *Agent) handleClaim(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	var req protocol.ClaimReq
-	if err := protocol.DecodeJSON(r.Body, &req); err != nil {
+	if err := decodePublicJSON(w, r, &req); err != nil {
 		protocol.WriteError(w, http.StatusBadRequest, "invalid claim request")
 		return
 	}
@@ -1886,7 +2167,7 @@ func (a *Agent) handleClaimBatch(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	var req protocol.ClaimBatchReq
-	if err := protocol.DecodeJSON(r.Body, &req); err != nil {
+	if err := decodePublicJSON(w, r, &req); err != nil {
 		protocol.WriteError(w, http.StatusBadRequest, "invalid claim-batch request")
 		return
 	}
@@ -1939,11 +2220,10 @@ func (a *Agent) handleClaimBatch(w http.ResponseWriter, r *http.Request) {
 	protocol.WriteJSON(w, http.StatusOK, protocol.ClaimBatchResp{Items: items})
 }
 
-// streamWriteTimeoutNs bounds how long handleStream's HTTP/1.1 socket writes (and final
-// buffered flush) can block on a half-open client socket (e.g. CGNAT silently dropping a
-// receiver's FIN/RST) before aborting and releasing streamSem, activeStreams, file handle,
-// and kernel send-buffer memory. Stored atomically so tests can override safely under -race.
-// HTTP/2 half-open sockets are reaped natively at the transport layer via publicSrv.HTTP2.WriteByteTimeout.
+// streamWriteTimeoutNs bounds how long handleStream's socket/stream writes (and final
+// buffered flush) can block on a stalled client (HTTP/1.1 half-open socket or HTTP/2
+// zero-window stalled stream) before aborting and releasing streamSem, activeStreams,
+// file handle, and send-buffer memory. Stored atomically so tests can override safely under -race.
 var streamWriteTimeoutNs atomic.Int64
 
 func init() {
@@ -2074,17 +2354,15 @@ func (a *Agent) handleStream(w http.ResponseWriter, r *http.Request) {
 	}
 
 	rc := http.NewResponseController(w)
-	var writeTimeout, deadlineRefresh time.Duration
-	if r.ProtoMajor == 1 {
-		writeTimeout = time.Duration(streamWriteTimeoutNs.Load())
-		if writeTimeout > 0 {
-			deadlineRefresh = writeTimeout / 4
-			if deadlineRefresh < 10*time.Millisecond {
-				deadlineRefresh = 10 * time.Millisecond
-			}
-			if deadlineRefresh > 5*time.Second {
-				deadlineRefresh = 5 * time.Second
-			}
+	writeTimeout := time.Duration(streamWriteTimeoutNs.Load())
+	var deadlineRefresh time.Duration
+	if writeTimeout > 0 {
+		deadlineRefresh = writeTimeout / 4
+		if deadlineRefresh < 10*time.Millisecond {
+			deadlineRefresh = 10 * time.Millisecond
+		}
+		if deadlineRefresh > 5*time.Second {
+			deadlineRefresh = 5 * time.Second
 		}
 	}
 	var lastDeadlineSet time.Time
@@ -2185,7 +2463,7 @@ func (a *Agent) handleRenew(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	var req protocol.RenewReq
-	if err := protocol.DecodeJSON(r.Body, &req); err != nil {
+	if err := decodePublicJSON(w, r, &req); err != nil {
 		protocol.WriteError(w, http.StatusBadRequest, "invalid renew request")
 		return
 	}
@@ -2214,7 +2492,7 @@ func (a *Agent) handleAck(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	var req protocol.AckReq
-	if err := protocol.DecodeJSON(r.Body, &req); err != nil {
+	if err := decodePublicJSON(w, r, &req); err != nil {
 		protocol.WriteError(w, http.StatusBadRequest, "invalid ack request")
 		return
 	}
@@ -2223,17 +2501,9 @@ func (a *Agent) handleAck(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	var removeFn func(id string) error
-	if a.cfg.DeleteBatchIntervalSec <= 0 {
-		removeFn = func(id string) error {
-			if rmErr := os.Remove(a.filePathForID(id)); rmErr != nil && !errors.Is(rmErr, os.ErrNotExist) {
-				return rmErr
-			}
-			return nil
-		}
-	}
-
-	rec, alreadyDeleted, err := a.store.AckAndRemove(fileID, req.LeaseID, leaseToken, req.BNodeID, req.SHA256, removeFn, func(r FileRecord) *protocol.SummaryEvent {
+	// Commit BoltDB record deletion FIRST so filesystem os.Remove never runs inside BoltDB's
+	// exclusive write lock (and a failed DB commit never orphans/deletes a live spool file).
+	rec, alreadyDeleted, err := a.store.AckAndRemove(fileID, req.LeaseID, leaseToken, req.BNodeID, req.SHA256, nil, func(r FileRecord) *protocol.SummaryEvent {
 		return &protocol.SummaryEvent{
 			EventID:    "cmp-" + fileID,
 			ProjectID:  r.ProjectID,
@@ -2262,9 +2532,7 @@ func (a *Agent) handleAck(w http.ResponseWriter, r *http.Request) {
 		protocol.WriteJSON(w, http.StatusOK, protocol.AckResp{Status: "already_deleted"})
 		return
 	}
-	if a.cfg.DeleteBatchIntervalSec > 0 {
-		a.enqueueDeletePaths(a.readyPathForRecord(*rec))
-	}
+	a.enqueueDeletePaths(a.readyPathForRecord(*rec))
 
 	a.triggerEventFlush()
 	a.triggerHeartbeat()
@@ -2275,7 +2543,7 @@ func (a *Agent) handleAck(w http.ResponseWriter, r *http.Request) {
 
 func (a *Agent) handleBatchAck(w http.ResponseWriter, r *http.Request) {
 	var req protocol.BatchAckReq
-	if err := protocol.DecodeJSON(r.Body, &req); err != nil {
+	if err := decodePublicJSON(w, r, &req); err != nil {
 		protocol.WriteError(w, http.StatusBadRequest, "invalid batch-ack request")
 		return
 	}
@@ -2288,17 +2556,7 @@ func (a *Agent) handleBatchAck(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	var removeFn func(id string) error
-	if a.cfg.DeleteBatchIntervalSec <= 0 {
-		removeFn = func(id string) error {
-			if rmErr := os.Remove(a.filePathForID(id)); rmErr != nil && !errors.Is(rmErr, os.ErrNotExist) {
-				return rmErr
-			}
-			return nil
-		}
-	}
-
-	results, deletedRecs, err := a.store.BatchAckAndRemove(req.BNodeID, req.Items, removeFn, func(rec FileRecord, durationMs int64) *protocol.SummaryEvent {
+	results, deletedRecs, err := a.store.BatchAckAndRemove(req.BNodeID, req.Items, nil, func(rec FileRecord, durationMs int64) *protocol.SummaryEvent {
 		return &protocol.SummaryEvent{
 			EventID:    "cmp-" + rec.FileID,
 			ProjectID:  rec.ProjectID,
@@ -2316,13 +2574,11 @@ func (a *Agent) handleBatchAck(w http.ResponseWriter, r *http.Request) {
 	}
 
 	if len(deletedRecs) > 0 {
-		if a.cfg.DeleteBatchIntervalSec > 0 {
-			paths := make([]string, len(deletedRecs))
-			for i, rec := range deletedRecs {
-				paths[i] = a.readyPathForRecord(rec)
-			}
-			a.enqueueDeletePaths(paths...)
+		paths := make([]string, len(deletedRecs))
+		for i, rec := range deletedRecs {
+			paths[i] = a.readyPathForRecord(rec)
 		}
+		a.enqueueDeletePaths(paths...)
 		a.triggerEventFlush()
 		a.triggerHeartbeat()
 		var totalBytes int64
@@ -2343,7 +2599,7 @@ func (a *Agent) handleNack(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	var req protocol.NackReq
-	if err := protocol.DecodeJSON(r.Body, &req); err != nil {
+	if err := decodePublicJSON(w, r, &req); err != nil {
 		protocol.WriteError(w, http.StatusBadRequest, "invalid nack request")
 		return
 	}
@@ -2495,7 +2751,10 @@ func (a *Agent) sendHeartbeat(ctx context.Context) {
 		a.logger.Warn("center heartbeat failed", "err", err)
 		return
 	}
-	defer resp.Body.Close()
+	defer func() {
+		_, _ = io.Copy(io.Discard, io.LimitReader(resp.Body, 4096))
+		_ = resp.Body.Close()
+	}()
 	if resp.StatusCode >= 300 {
 		a.logger.Warn("center heartbeat non-2xx", "status", resp.StatusCode)
 		return
@@ -2557,8 +2816,10 @@ func (a *Agent) flushPendingEvents(ctx context.Context) {
 			a.logger.Warn("flush summary events failed", "err", err)
 			return
 		}
+		_, _ = io.Copy(io.Discard, io.LimitReader(resp.Body, 4096))
 		_ = resp.Body.Close()
 		if resp.StatusCode < 200 || resp.StatusCode >= 300 {
+			a.logger.Warn("flush summary events non-2xx", "status", resp.StatusCode, "count", len(events))
 			return
 		}
 		ids := make([]string, len(events))

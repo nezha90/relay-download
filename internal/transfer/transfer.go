@@ -250,7 +250,7 @@ func RendezvousOwner(projectID, groupKey string, candidates []string) string {
 	return bestNode
 }
 
-// CopyStream copies from src to dst using a pooled 256 KiB buffer, optionally updating a hasher,
+// CopyStream copies from src to dst using a pooled 1 MiB buffer, optionally updating a hasher,
 // applying rate limiting, and invoking onChunk after each written chunk.
 func CopyStream(ctx context.Context, dst io.Writer, src io.Reader, limiter *RateLimiter, onChunk func(n int64)) (int64, string, error) {
 	bufPtr := GetBuf()
@@ -296,7 +296,7 @@ func CopyStream(ctx context.Context, dst io.Writer, src io.Reader, limiter *Rate
 	}
 }
 
-// HashFile computes the size and SHA256 hex digest of a file using a fixed 256 KiB buffer.
+// HashFile computes the size and SHA256 hex digest of a file using a fixed 1 MiB buffer.
 func HashFile(ctx context.Context, filePath string) (int64, string, error) {
 	f, err := os.Open(filePath)
 	if err != nil {
@@ -386,15 +386,4 @@ func DiskUsage(dir string) (totalBytes uint64, freeBytes uint64, usedPct float64
 		pct = (float64(used) / float64(total)) * 100.0
 	}
 	return total, avail, pct, nil
-}
-
-// SyncDir fsyncs a directory entry so atomic renames inside it are durable against power loss.
-func SyncDir(dir string) error {
-	d, err := os.Open(dir)
-	if err != nil {
-		return err
-	}
-	err = d.Sync()
-	_ = d.Close()
-	return err
 }

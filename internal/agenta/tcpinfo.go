@@ -99,37 +99,34 @@ func shouldRetireStreamConn(wallAge time.Duration, info tcpConnInfo, sticky bool
 		avgGoodput = float64(info.BytesSent-info.BytesRetrans) / busySec
 	}
 
+	degradedBusySec := retireDegradedBusySec
+	degradedRateBps := uint64(retireDegradedRateBps)
+	degradedAvgBusySec := 10.0
+	degradedAvgRateBps := float64(300 * 1024)
+	agedBusySec := retireAgedBusySec
+	agedRateBps := uint64(retireAgedRateBps)
 	if sticky {
 		if liveRate >= retireAgedRateBps {
 			return false
 		}
-		if busySec >= retireStickyDegradedBusySec {
-			if liveRate > 0 && liveRate < retireStickyDegradedRateBps {
-				return true
-			}
-			if liveRate == 0 && busySec >= 20.0 && avgGoodput > 0 && avgGoodput < retireStickyDegradedRateBps {
-				return true
-			}
-		}
-		if busySec >= retireStickyAgedBusySec {
-			if liveRate == 0 || liveRate < retireStickyAgedRateBps {
-				return true
-			}
-		}
-		return false
+		degradedBusySec = retireStickyDegradedBusySec
+		degradedRateBps = retireStickyDegradedRateBps
+		degradedAvgBusySec = 20.0
+		degradedAvgRateBps = float64(retireStickyDegradedRateBps)
+		agedBusySec = retireStickyAgedBusySec
+		agedRateBps = retireStickyAgedRateBps
 	}
 
-	if busySec >= retireDegradedBusySec {
-		if liveRate > 0 && liveRate < retireDegradedRateBps {
+	if busySec >= degradedBusySec {
+		if liveRate > 0 && liveRate < degradedRateBps {
 			return true
 		}
-		if liveRate == 0 && busySec >= 10.0 && avgGoodput > 0 && avgGoodput < 300*1024 {
+		if liveRate == 0 && busySec >= degradedAvgBusySec && avgGoodput > 0 && avgGoodput < degradedAvgRateBps {
 			return true
 		}
 	}
-
-	if busySec >= retireAgedBusySec {
-		if liveRate == 0 || liveRate < retireAgedRateBps {
+	if busySec >= agedBusySec {
+		if liveRate == 0 || liveRate < agedRateBps {
 			return true
 		}
 	}
