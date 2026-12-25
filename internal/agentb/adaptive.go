@@ -668,8 +668,11 @@ func (c *AdaptiveController) Evaluate(dt time.Duration, inFlight int, pendingAck
 
 	// Currently in "probing" state: branch cleanly by direction (downward trim vs upward climb).
 	if c.probeDir < 0 {
-		if c.probeBaseGoodput > 0 && c.ewmaGoodput >= c.probeBaseGoodput*1.02 {
-			// Lower concurrency actually INCREASED throughput -> congestion relief confirmed!
+		// Evaluate downward trim against BOTH raw epoch goodput and EWMA so EWMA inertia
+		// (55% prior-epoch carry-over) can never mask a -5%..-6% real speed loss and ratchet
+		// concurrency down repeatedly.
+		if c.probeBaseGoodput > 0 && goodput >= c.probeBaseGoodput*1.03 && c.ewmaGoodput >= c.probeBaseGoodput*1.02 {
+			// Lower concurrency genuinely INCREASED throughput -> congestion relief confirmed!
 			if c.ewmaGoodput > c.bestGoodput {
 				c.bestGoodput = c.ewmaGoodput
 			}
@@ -686,11 +689,15 @@ func (c *AdaptiveController) Evaluate(dt time.Duration, inFlight int, pendingAck
 				c.state = "cruising"
 				c.probeDir = 0
 				c.cruiseEpochs = 0
-				c.trimCooldownEpochs = 6
+				c.trimCooldownEpochs = 18
 				c.reason = "已达最小最优并发，稳态巡航"
 			}
-		} else if c.probeBaseGoodput <= 0 || c.ewmaGoodput >= c.probeBaseGoodput*0.97 {
-			// Throughput held within 97% with fewer sockets -> accept leaner concurrency!
+		} else if c.probeBaseGoodput <= 0 ||
+			(goodput >= c.probeBaseGoodput*0.97 && c.ewmaGoodput >= c.probeBaseGoodput*0.985 &&
+				(prevBestGoodput <= 0 || goodput >= prevBestGoodput*0.90)) {
+			// Raw throughput held within 97% (and within 90% of peak) with fewer sockets -> accept!
+			// Set trimCooldownEpochs=18 (> reprobeEpochs=6) so below-ceiling links probe upward
+			// before attempting another downward trim instead of ratcheting downward indefinitely.
 			if c.ewmaGoodput > c.bestGoodput {
 				c.bestGoodput = c.ewmaGoodput
 			}
@@ -698,10 +705,10 @@ func (c *AdaptiveController) Evaluate(dt time.Duration, inFlight int, pendingAck
 			c.state = "cruising"
 			c.probeDir = 0
 			c.cruiseEpochs = 0
-			c.trimCooldownEpochs = 6
+			c.trimCooldownEpochs = 18
 			c.reason = "瘦身验证无降速，锁定更低并发巡航"
 		} else {
-			// Throughput dropped >3% -> true knee found, restore prior concurrency immediately.
+			// Real throughput dropped >3% -> true knee found, restore prior concurrency immediately.
 			restore := clampInt(c.probePrevConc, c.minConc, c.maxCap)
 			c.currentConc = restore
 			c.sweetSpot = restore

@@ -348,3 +348,68 @@ func TestAdaptiveSoftBandwidthCeilingFineTuneBreakoutAndHardRateLinkage(t *testi
 		t.Fatalf("expected fine-tune step when hitting 50 MiB/s hard rate limit, got +%d (%+v)", sr.EffectiveConcurrent-120, sr)
 	}
 }
+
+func TestAdaptiveDownwardTrimDoesNotRatchetDownUnderEWMALag(t *testing.T) {
+	// Regression test for live T+0 finding:
+	// A real -6% speed drop (e.g. 50 -> 47 MiB/s) looks like only -2.7% in 0.45-weighted EWMA
+	// (0.45*47 + 0.55*50 = 48.65 = 0.973 >= 0.97), which previously falsely accepted every trim
+	// and ratcheted concurrency down repeatedly (28 -> 23 -> 19 -> 13) while never re-probing up.
+	wg := NewDynamicGate(128)
+	sg := NewDynamicGate(128)
+	ac := NewAdaptiveController(protocol.ConcurrencyAuto, 128, 128, 64, wg, sg)
+
+	// Park in cruising at 76 with steady 50 MiB/s.
+	ac.RecordBytes(500 << 20)
+	ac.Evaluate(10*time.Second, 76, 0)
+	ac.RecordBytes(500 << 20)
+	parked := ac.Evaluate(10*time.Second, ac.Snapshot().EffectiveConcurrent, 0)
+	if parked.State != "cruising" || parked.EffectiveConcurrent != 76 {
+		t.Fatalf("expected cruising at 76, got %+v", parked)
+	}
+
+	// Cruise flat for 6 epochs -> triggers downward trim below 76.
+	for i := 0; i < 6; i++ {
+		ac.RecordBytes(500 << 20)
+		ac.Evaluate(10*time.Second, 74, 0)
+	}
+	trimSnap := ac.Snapshot()
+	if trimSnap.EffectiveConcurrent >= 76 {
+		t.Fatalf("expected downward trim start below 76, got %+v", trimSnap)
+	}
+
+	// Simulate real -6% throughput loss (50 -> 47 MiB/s): EWMA is ~48.65 (>= 0.97*50)
+	// but raw goodput is 47 (< 0.97*50) -> MUST reject trim and immediately restore 76!
+	ac.RecordBytes(470 << 20)
+	after := ac.Evaluate(10*time.Second, trimSnap.EffectiveConcurrent, 0)
+	if after.EffectiveConcurrent != 76 || after.State != "cruising" {
+		t.Fatalf("EWMA lag must not mask real -6%% speed drop during trim: got %+v", after)
+	}
+
+	// Also verify: after a successful flat trim, the next 6-epoch cycle probes UPWARD (not downward again)
+	// because trimCooldownEpochs (18) > reprobeEpochs (6).
+	wg2 := NewDynamicGate(128)
+	sg2 := NewDynamicGate(128)
+	ac2 := NewAdaptiveController(protocol.ConcurrencyAuto, 128, 128, 64, wg2, sg2)
+	ac2.RecordBytes(500 << 20)
+	ac2.Evaluate(10*time.Second, 76, 0)
+	ac2.RecordBytes(500 << 20)
+	ac2.Evaluate(10*time.Second, ac2.Snapshot().EffectiveConcurrent, 0) // cruising at 76
+	for i := 0; i < 6; i++ {
+		ac2.RecordBytes(500 << 20)
+		ac2.Evaluate(10*time.Second, 74, 0)
+	}
+	trimmedConc := ac2.Snapshot().EffectiveConcurrent
+	ac2.RecordBytes(500 << 20) // flat 100% -> accepts trimmedConc
+	accepted := ac2.Evaluate(10*time.Second, trimmedConc, 0)
+	if accepted.EffectiveConcurrent != trimmedConc || accepted.State != "cruising" {
+		t.Fatalf("expected flat trim acceptance at %d, got %+v", trimmedConc, accepted)
+	}
+	for i := 0; i < 6; i++ {
+		ac2.RecordBytes(500 << 20)
+		ac2.Evaluate(10*time.Second, trimmedConc, 0)
+	}
+	nextProbe := ac2.Snapshot()
+	if nextProbe.EffectiveConcurrent <= trimmedConc || nextProbe.State != "probing" {
+		t.Fatalf("expected upward re-probe (not another downward trim) 6 epochs after accepted trim: trimmed=%d next=%+v", trimmedConc, nextProbe)
+	}
+}
