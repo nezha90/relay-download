@@ -501,13 +501,13 @@ func TestDiscoverStaleWhileRevalidateNonBlockingAndInvalidationGuard(t *testing.
 func TestDedicatedClaimClientIsolationSlotRefillAndActivePeerGuard(t *testing.T) {
 	ag, _ := newTestAgentBForIsolation(t)
 
-	// 1. Verify claimClient is dedicated with fast CGNAT handshake/header timeouts and long keep-alive.
+	// 1. Verify claimClient is dedicated with CGNAT-resilient handshake/header timeouts and long keep-alive.
 	tr, ok := ag.getClaimClient().Transport.(*http.Transport)
 	if !ok {
 		t.Fatalf("expected *http.Transport on claimClient, got %T", ag.getClaimClient().Transport)
 	}
-	if tr.TLSHandshakeTimeout != 2500*time.Millisecond || tr.ResponseHeaderTimeout != 4*time.Second || tr.IdleConnTimeout != 120*time.Second {
-		t.Fatalf("unexpected claimClient timeouts: tls=%v hdr=%v idle=%v", tr.TLSHandshakeTimeout, tr.ResponseHeaderTimeout, tr.IdleConnTimeout)
+	if tr.TLSHandshakeTimeout != 4500*time.Millisecond || tr.ResponseHeaderTimeout != 6*time.Second || tr.IdleConnTimeout != 120*time.Second || tr.MaxIdleConnsPerHost != 6 {
+		t.Fatalf("unexpected claimClient timeouts/pool: tls=%v hdr=%v idle=%v maxIdleHost=%d", tr.TLSHandshakeTimeout, tr.ResponseHeaderTimeout, tr.IdleConnTimeout, tr.MaxIdleConnsPerHost)
 	}
 	if ag.getClaimClient() == ag.getAPIClient() {
 		t.Fatalf("claimClient must be isolated from shared apiClient")

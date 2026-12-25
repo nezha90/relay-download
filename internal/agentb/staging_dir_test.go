@@ -14,6 +14,7 @@ import (
 	"os"
 	"path/filepath"
 	"strings"
+	"sync"
 	"sync/atomic"
 	"testing"
 	"time"
@@ -359,5 +360,177 @@ func TestBatchAckDropsTerminalRejectionsAndClearsBackoff(t *testing.T) {
 	}
 	if ag.shouldRetryAckPeer("https://dead-peer.invalid:8443", time.Now().Add(30*time.Second)) {
 		t.Fatal("genuinely offline peer without recent stream progress must keep 60s backoff")
+	}
+}
+
+func TestBatchAckReusesClaimKeepAliveAndCGNATChunkCap(t *testing.T) {
+	dir := t.TempDir()
+	caCert := filepath.Join(dir, "ca.crt")
+	caKey := filepath.Join(dir, "ca.key")
+	if err := pki.InitCA(caCert, caKey, "test-ca", 365); err != nil {
+		t.Fatalf("InitCA: %v", err)
+	}
+	srvCert := filepath.Join(dir, "srv.crt")
+	srvKey := filepath.Join(dir, "srv.key")
+	if err := pki.IssueCert(caCert, caKey, srvCert, srvKey, "edge", []string{"127.0.0.1"}, nil, 365); err != nil {
+		t.Fatalf("IssueCert: %v", err)
+	}
+	srvTLS, err := pki.ServerTLSConfig(srvCert, srvKey)
+	if err != nil {
+		t.Fatalf("ServerTLSConfig: %v", err)
+	}
+
+	var (
+		mu          sync.Mutex
+		remoteAddrs []string
+		batchSizes  []int
+		failBatch2  atomic.Bool
+		batchCallN  atomic.Int32
+	)
+	mux := http.NewServeMux()
+	mux.HandleFunc("POST /api/v1/claim-batch", func(w http.ResponseWriter, r *http.Request) {
+		mu.Lock()
+		remoteAddrs = append(remoteAddrs, r.RemoteAddr)
+		mu.Unlock()
+		// Return a >4KB JSON payload with trailing '\n' (via protocol.WriteJSON) to prove
+		// drainAndCloseBody preserves HTTP/1.1 keep-alive even across json.Decoder buffer boundaries.
+		items := make([]protocol.ClaimResp, 20)
+		for i := range items {
+			items[i] = protocol.ClaimResp{
+				FileID:     fmt.Sprintf("f-%03d", i),
+				Filename:   fmt.Sprintf("podcast-episode-%03d-long-filename-padding.mp3", i),
+				Size:       1024,
+				SHA256:     "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef",
+				LeaseID:    fmt.Sprintf("lease-%03d", i),
+				LeaseToken: "tok-0123456789abcdef0123456789abcdef",
+			}
+		}
+		protocol.WriteJSON(w, http.StatusOK, protocol.ClaimBatchResp{Items: items})
+	})
+	mux.HandleFunc("POST /api/v1/files/batch-ack", func(w http.ResponseWriter, r *http.Request) {
+		var req protocol.BatchAckReq
+		if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
+			w.WriteHeader(http.StatusBadRequest)
+			return
+		}
+		mu.Lock()
+		remoteAddrs = append(remoteAddrs, r.RemoteAddr)
+		batchSizes = append(batchSizes, len(req.Items))
+		mu.Unlock()
+		if failBatch2.Load() && batchCallN.Add(1) == 2 {
+			w.WriteHeader(http.StatusInternalServerError)
+			return
+		}
+		res := make([]protocol.BatchAckItemResult, len(req.Items))
+		for i, it := range req.Items {
+			res[i] = protocol.BatchAckItemResult{FileID: it.FileID, Status: "deleted"}
+		}
+		protocol.WriteJSON(w, http.StatusOK, protocol.BatchAckResp{Results: res})
+	})
+	srv := httptest.NewUnstartedServer(mux)
+	srv.TLS = srvTLS
+	srv.StartTLS()
+	defer srv.Close()
+
+	cfg := &Config{
+		NodeID:      "b-cgnat-reuse",
+		CenterURL:   "https://127.0.0.1:1",
+		CenterToken: "test-tok",
+		StateDir:    filepath.Join(dir, "state"),
+		CACert:      caCert,
+		StorageDirs: []string{filepath.Join(dir, "dest")},
+		OnlyProject: "proj-1",
+	}
+	cfg.ApplyDefaults()
+	ag, err := New(cfg, slog.New(slog.NewTextHandler(io.Discard, nil)))
+	if err != nil {
+		t.Fatalf("New: %v", err)
+	}
+	defer ag.store.Close()
+
+	// 1. Warm the shared dispatch control-plane socket via claimBatchFromA (>4KB response),
+	//    then send batch-ack over the exact same agent. Both MUST reuse the identical TCP socket!
+	cand := protocol.DiscoverCandidate{ANodeID: "a-1", PublicAddr: srv.URL, AccessJWT: "jwt"}
+	claimed, status, err := ag.claimBatchFromA(context.Background(), cand, "proj-1", 1<<30, 300, 20)
+	if err != nil || status != http.StatusOK || len(claimed) != 20 {
+		t.Fatalf("claimBatchFromA failed: len=%d status=%d err=%v", len(claimed), status, err)
+	}
+
+	// Set cgnat_fragile profile and enqueue 35 pending ACKs -> MUST split into IW10-safe chunks (16 + 16 + 3)
+	// and reuse the exact same TCP client port from claimBatchFromA!
+	ag.streamMu.Lock()
+	ag.netProfileName = protocol.NetProfileCGNATFragile
+	ag.streamMu.Unlock()
+	for i := 0; i < 35; i++ {
+		id := fmt.Sprintf("ack-%03d", i)
+		if err := ag.store.CompleteActiveAndQueueAck(id, PendingAck{
+			FileID: id, ANodeID: "a-1", PublicAddr: srv.URL,
+			LeaseID: "l-" + id, LeaseToken: "t-" + id, SHA256: "abc", CreatedAt: time.Now().UTC(),
+		}); err != nil {
+			t.Fatal(err)
+		}
+	}
+	ag.flushPendingAcks(context.Background())
+
+	if got := ag.store.PendingAckCount(); got != 0 {
+		t.Fatalf("expected all 35 ACKs flushed, got %d remaining", got)
+	}
+	mu.Lock()
+	addrsCopy := append([]string(nil), remoteAddrs...)
+	sizesCopy := append([]int(nil), batchSizes...)
+	mu.Unlock()
+	if len(sizesCopy) != 3 || sizesCopy[0] != 16 || sizesCopy[1] != 16 || sizesCopy[2] != 3 {
+		t.Fatalf("cgnat_fragile must chunk 35 ACKs into [16, 16, 3], got %v", sizesCopy)
+	}
+	// All 4 requests (1 claim-batch + 3 batch-ack chunks) MUST share the exact same TCP 5-tuple!
+	if len(addrsCopy) != 4 {
+		t.Fatalf("expected 4 requests, got %d (%v)", len(addrsCopy), addrsCopy)
+	}
+	for i := 1; i < len(addrsCopy); i++ {
+		if addrsCopy[i] != addrsCopy[0] {
+			t.Fatalf("expected batch-ack to reuse claim-batch warm TCP socket %s, but req[%d] opened fresh socket %s", addrsCopy[0], i, addrsCopy[i])
+		}
+	}
+
+	// 2. Non-CGNAT (high_rtt_lossy) must send 35 ACKs in a single 35-item batch (no 16-cap regression),
+	//    and on partial chunk failure under CGNAT, chunk 1 MUST still be deleted from BoltDB!
+	mu.Lock()
+	batchSizes = nil
+	mu.Unlock()
+	ag.streamMu.Lock()
+	ag.netProfileName = protocol.NetProfileHighRTTLossy
+	ag.streamMu.Unlock()
+	for i := 0; i < 35; i++ {
+		id := fmt.Sprintf("hi-%03d", i)
+		_ = ag.store.CompleteActiveAndQueueAck(id, PendingAck{
+			FileID: id, ANodeID: "a-1", PublicAddr: srv.URL,
+			LeaseID: "l-" + id, LeaseToken: "t-" + id, SHA256: "abc", CreatedAt: time.Now().UTC(),
+		})
+	}
+	ag.flushPendingAcks(context.Background())
+	mu.Lock()
+	sizesCopy = append([]int(nil), batchSizes...)
+	mu.Unlock()
+	if len(sizesCopy) != 1 || sizesCopy[0] != 35 {
+		t.Fatalf("high_rtt_lossy must flush 35 ACKs in 1 batch, got %v", sizesCopy)
+	}
+
+	// 3. Partial chunk failure under CGNAT: chunk 1 (16 items) succeeds, chunk 2 returns 500 ->
+	//    the 16 already-ACKed items MUST still be deleted from BoltDB (only 4 remain).
+	ag.streamMu.Lock()
+	ag.netProfileName = protocol.NetProfileCGNATFragile
+	ag.streamMu.Unlock()
+	failBatch2.Store(true)
+	batchCallN.Store(0)
+	for i := 0; i < 20; i++ {
+		id := fmt.Sprintf("part-%03d", i)
+		_ = ag.store.CompleteActiveAndQueueAck(id, PendingAck{
+			FileID: id, ANodeID: "a-1", PublicAddr: srv.URL,
+			LeaseID: "l-" + id, LeaseToken: "t-" + id, SHA256: "abc", CreatedAt: time.Now().UTC(),
+		})
+	}
+	ag.flushPendingAcks(context.Background())
+	if got := ag.store.PendingAckCount(); got != 4 {
+		t.Fatalf("partial chunk success must delete chunk 1 (16 items) leaving 4, got %d", got)
 	}
 }
